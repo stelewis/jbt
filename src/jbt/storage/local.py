@@ -26,7 +26,7 @@ from jbt.contracts.schemas import descriptor_schema
 from jbt.domain.canonical import encode_json
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
     from pathlib import Path
 
 
@@ -288,7 +288,7 @@ def _sync_installed(parent: int, name: str) -> None:
 
 
 @contextmanager
-def writer_lock(root: Path) -> Iterator[WriterLock]:
+def writer_lock(root: Path) -> Generator[WriterLock]:
     """Refuse competing project writers; caller owns transaction scope."""
     if platform.system() not in {"Darwin", "Linux"}:
         raise StorageError(StorageCode.PLATFORM)

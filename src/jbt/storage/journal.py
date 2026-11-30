@@ -42,14 +42,14 @@ from jbt.storage.local import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
 
 @contextmanager
 def _journal(
     root: Path, *, lock: WriterLock | None = None, create: bool = False
-) -> Iterator[tuple[int, int, int]]:
+) -> Generator[tuple[int, int, int]]:
     owned = lock is None
     try:
         root_fd = _open_directory(root) if lock is None else _require_lock(root, lock)

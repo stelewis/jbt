@@ -10,7 +10,7 @@ from threading import RLock
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
 class NetworkAccessError(PermissionError):
@@ -62,7 +62,7 @@ def _audit(event: str, arguments: tuple[object, ...]) -> None:
 
 
 @contextmanager
-def processing() -> Iterator[NetworkGuard]:
+def processing() -> Generator[NetworkGuard]:
     """Scope the application policy without guarding external provisioning."""
     global _active, _scopes, _installed  # noqa: PLW0603 - process-wide audit scope
     with _scope_lock:

@@ -12,19 +12,19 @@ repos:
       - id: check-added-large-files
 
   - repo: https://github.com/streetsidesoftware/cspell-cli
-    rev: f5c5d72342f35643988a9ffa0705c05bd3ff8383  # frozen: v10.3.0
+    rev: 30de585c7ffa37640fa93b739f9cb442bbaad235  # frozen: v10.5.0
     hooks:
       - id: cspell
         language_version: 22.18.0
         files: ".*\\.md$"
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 2aeb804518b4373dbf5adb8dddc5466d9a6e6b21  # frozen: 0.12.19
+    rev: 81f5f4cd875cc74ecfdfae601ae47d3fd200ad8d  # frozen: 0.13.10
     hooks:
       - id: uv-lock
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: a56c0b927e6465d37cae3e97d35d4d18ab2b96cd  # frozen: v0.16.9
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
     hooks:
       - id: ruff-format
       - id: ruff-check
@@ -33,7 +33,7 @@ repos:
         require_serial: true
 
   - repo: https://github.com/betterleaks/betterleaks
-    rev: 5eab48332cc48565864514e3bc6de89df091a7c4  # frozen: v1.8.1
+    rev: 39d5bdcf34db54e944facac5cf6e8b03db5e2b99  # frozen: v1.10.1
     hooks:
       - id: betterleaks
       - id: betterleaks
@@ -43,13 +43,13 @@ repos:
         stages: [manual]
 
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: 3f5ccc87b27966d9ed21cf5ea8ec2fba38ca65ce  # frozen: v4.19.0
+    rev: fb3d172721d67324b2b85cce07abe9caa3cea492  # frozen: v4.20.1
     hooks:
       - id: commitizen
         stages: [commit-msg]
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: 6972e4c5a7e9f45f05a2f30b668f221f43b770c9  # frozen: v0.0.84
+    rev: d417594e79e318c91a554e907f6dafdbea7e3268  # frozen: v0.0.112
     hooks:
       - id: ty
         args: [--locked]

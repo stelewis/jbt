@@ -326,8 +326,8 @@ def test_checked_sql_decimal_operations_remain_exact() -> None:
     with _connection() as connection:
         result = connection.execute(
             """SELECT
-            84.20::DECIMAL(18,2) + (-2)::DECIMAL(18,2),
-            (-1.25)::DECIMAL(18,2) * 2::DECIMAL(18,2),
+            (84.20::DECIMAL(18,2) + (-2)::DECIMAL(18,2))::DECIMAL(18,2),
+            ((-1.25)::DECIMAL(18,2) * 2::DECIMAL(18,2))::DECIMAL(18,4),
             (SELECT sum(v) FROM (VALUES (1.25::DECIMAL(18,2)),
             (1.25::DECIMAL(18,2)), (1.25::DECIMAL(18,2))) AS amounts(v))"""
         )
