@@ -138,8 +138,9 @@ def test_preflight_validates_call_shape_without_evaluating_plugin_annotations(
         {"name": "jbt-synthetic-statements", "version": "1.2.3"}
     )
     release_execution = decode_execution(encode_json(document, integer_strings=False))
-    execution, plugins = select_importers(release_execution, (entry.name,))
-    assert plugins == {entry.name: importer}
+    selected = select_importers(release_execution, (entry.name,))
+    execution = selected.record
+    assert selected.importers == {entry.name: importer}
     assert execution.is_release
     assert execution.document()["importers"][0]["distribution"] == (
         "jbt-synthetic-statements"
@@ -170,8 +171,9 @@ def test_unselected_plugins_never_load_and_owner_controls_cacheability(
         load=lambda: pytest.fail("unselected plugin loaded"),
     )
     monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [selected, unused])
-    release, plugins = select_importers(release_execution, ("synthetic",))
-    assert plugins == {"synthetic": plugin}
+    selection = select_importers(release_execution, ("synthetic",))
+    release = selection.record
+    assert selection.importers == {"synthetic": plugin}
     assert release.is_release
     assert release.document()["importers"][0]["distribution"] == "jbt"
     assert release.document()["importers"][0]["profile_version"] == profile_version
@@ -180,7 +182,7 @@ def test_unselected_plugins_never_load_and_owner_controls_cacheability(
         '{"vcs_info":{"commit_id":"invented-commit"}}',
     ):
         selected.dist = Distribution("jbt", "0.1.0a1", direct_url=direct_url)
-        development, _ = select_importers(release_execution, ("synthetic",))
+        development = select_importers(release_execution, ("synthetic",)).record
         assert not development.is_release
         assert development.digest != release.digest
         assert development.producer_digest == release.producer_digest

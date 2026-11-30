@@ -23,6 +23,7 @@ from jbt.domain.identity import (
     source_record_digest,
 )
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.journal import JournalEntry, JournalOperation
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, FactKind
@@ -73,7 +74,11 @@ def movement(blob: str, key: str, amount: str = "-5") -> Movement:
         narration=None,
         legs=(
             SourceLeg(
-                SemanticKey("principal"), "USD", ExactDecimal.parse(amount), None
+                SemanticKey("principal"),
+                "USD",
+                ExactDecimal.parse(amount),
+                None,
+                role=PostingRole.CASH,
             ),
         ),
         is_transfer=False,

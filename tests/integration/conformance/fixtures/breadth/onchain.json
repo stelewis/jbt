@@ -160,6 +160,7 @@
         ],
         "method": "FIFO",
         "acquisition_date_role": "posted",
+        "result_category_id": null,
         "tie_break": "origin_key",
         "fee_attribution_declaration_id": "@declaration:fees",
         "rounding": {

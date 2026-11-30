@@ -234,7 +234,7 @@
             "commodity_id": "@R",
             "creation_step_id": "@step:merger",
             "parent_lot_id": "@parent",
-            "origin_key": "merger-stock-output",
+            "origin_key": "R-units",
             "acquisition_date": "2026-01-02",
             "book_commodity_id": "@USD"
           }
@@ -369,19 +369,28 @@
         "links": [
           {
             "link_id": "@merger-settlement-link",
-            "member_role": "trade",
+            "member_role": "action",
             "member_kind": "transaction",
             "member_id": "@merger",
-            "link_kind": "settlement",
+            "link_kind": "action_settlement",
             "origin": "derived"
           },
           {
             "link_id": "@merger-settlement-link",
-            "member_role": "settlement",
-            "member_kind": "transaction",
-            "member_id": "@merger-settlement",
-            "link_kind": "settlement",
+            "member_role": "cash",
+            "member_kind": "posting",
+            "member_id": "@settled-cash",
+            "link_kind": "action_settlement",
             "origin": "derived"
+          }
+        ],
+        "action_applications": [
+          {
+            "effect_id": "@merger-cash",
+            "target_kind": "posting",
+            "target_id": "@settled-cash",
+            "step_id": "@step:merger-settlement",
+            "application_role": "settlement"
           }
         ]
       }

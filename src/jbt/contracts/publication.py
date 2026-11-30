@@ -1,13 +1,12 @@
 """Cross-document validation for retained metadata and active decisions."""
 
 import itertools
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
-from datetime import date
 
 from jsonschema import ValidationError
 
-from jbt.contracts.catalog import Column, Table, catalog, tabular_schema
+from jbt.contracts.catalog import tabular_schema
 from jbt.contracts.declarations import decode_declaration, field_registry
 from jbt.contracts.primitives import ContractError, require
 from jbt.contracts.schemas import (
@@ -18,18 +17,9 @@ from jbt.contracts.schemas import (
     registry_schema,
     validate_document,
 )
-from jbt.contracts.validation import validate_tables
 from jbt.domain.errors import IdentityError, TemporalError
-from jbt.domain.guards import (
-    Guard,
-    GuardField,
-    GuardOutcome,
-    GuardReference,
-    GuardTarget,
-    evaluate_guard,
-)
 from jbt.domain.identity import AcquiredAnchor, source_record_digest
-from jbt.domain.ids import EntityId, SemanticKey
+from jbt.domain.ids import SemanticKey
 from jbt.domain.time import Precision, SourceTimeObservation
 
 type Tables = Mapping[str, list[dict]]
@@ -208,7 +198,32 @@ def _validate_source_time(value: dict) -> None:
         raise ContractError(code, "extraction.time") from None
 
 
-def validate_extraction(extract: dict) -> None:  # noqa: C901
+def _validate_source_leg(leg: dict) -> None:
+    _unique(leg["components"], ("component_key",), "extraction.leg.components")
+    require(
+        leg["posting_role"] != "book_result",
+        "derived_posting_role",
+        "extraction.legs",
+    )
+    require(
+        (leg["price_per_unit"] is None) == (leg["price_commodity_token"] is None),
+        "price_commodity_pair",
+        "extraction.legs",
+    )
+    require(
+        leg["original_amount"] is None or leg["original_commodity_token"] is not None,
+        "original_amount_commodity",
+        "extraction.legs",
+    )
+    for role in ("authorized", "traded", "posted", "settled", "value"):
+        require(
+            (leg[f"date_{role}"] is not None) == (leg[f"date_{role}_mode"] == "value"),
+            "date_override",
+            "extraction.legs",
+        )
+
+
+def validate_extraction(extract: dict) -> None:  # noqa: C901, PLR0912, PLR0915 - validate one closed extract
     """Validate source records without promoting status tokens to event state."""
     _validate(extract, extraction_schema(), "extraction")
     _unique(
@@ -319,7 +334,7 @@ def validate_extraction(extract: dict) -> None:  # noqa: C901
         correction = record["source_correction"]
         if correction is not None:
             require(
-                record["kind"] == "transaction"
+                record["kind"] in {"transaction", "corporate_action"}
                 and record["source_key"] is not None
                 and correction["source_key_domain"] == record["source_key_domain"],
                 "source_correction",
@@ -331,8 +346,14 @@ def validate_extraction(extract: dict) -> None:  # noqa: C901
         if record["kind"] == "transaction":
             for time in payload["times"]:
                 _validate_source_time(time)
-            _unique(payload["legs"], ("posting_key",), "extraction.legs")
             _unique(payload["times"], ("date_role",), "extraction.times")
+        if record["kind"] in {"transaction", "corporate_action"}:
+            legs = payload.get("legs", [])
+            _unique(legs, ("posting_key",), "extraction.legs")
+            for leg in legs:
+                _validate_source_leg(leg)
+        if record["kind"] == "corporate_action":
+            _unique(payload["effects"], ("effect_key",), "extraction.effects")
         if record["kind"] == "observation":
             subject = payload["subject_source_record_id"]
             require(
@@ -358,21 +379,9 @@ def validate_extraction(extract: dict) -> None:  # noqa: C901
 
 def _active_refs(value: object, entity: str, tables: Tables) -> None:
     if isinstance(value, dict):
-        if set(value) == {"target", "fields", "expected_digest"}:
-            _active_guard(value, entity, tables)
-            return
         if set(value) == {"table", "key"}:
             _resolve(value, entity, tables)
             return
-        if set(value) == {"txn_id", "step_key"}:
-            matches = [
-                r
-                for r in tables["book_steps"]
-                if r["entity_id"] == entity
-                and r["txn_id"] == value["txn_id"]
-                and r["step_key"] == value["step_key"]
-            ]
-            require(len(matches) == 1, "active_step_reference", "declarations")
         if set(value) == {"kind", "id"} and value["kind"] in {
             "source_record",
             "declaration",
@@ -388,139 +397,17 @@ def _active_refs(value: object, entity: str, tables: Tables) -> None:
             _active_refs(child, entity, tables)
 
 
-def _guard_field(column: Column, value: object) -> GuardField:
-    if value is None:
-        require(column.nullable, "guard_field_null", column.name)
-        parsed = None
-    elif column.kind == "date" and isinstance(value, str):
-        try:
-            parsed = date.fromisoformat(value)
-        except ValueError as error:
-            code = "guard_field_date"
-            raise ContractError(code, column.name) from error
-        require(parsed.isoformat() == value, "guard_field_date", column.name)
-    elif column.kind == "list" and isinstance(value, list):
-        require(
-            all(isinstance(item, str) for item in value),
-            "guard_field_value",
-            column.name,
-        )
-        parsed = tuple(value)
-    elif (
-        (column.kind == "string" and isinstance(value, str))
-        or (column.kind == "integer" and type(value) is int)
-        or (column.kind == "boolean" and type(value) is bool)
-    ):
-        parsed = value
-    else:
-        code = "guard_field_value"
-        raise ContractError(code, column.name)
-    return GuardField(column.name, column.kind, column.nullable, parsed)
-
-
-def _guard_key(value: object, column: Column) -> str | int | date:
-    parsed = _guard_field(column, value).value
-    if type(parsed) is bool or not isinstance(parsed, (str, int, date)):
-        code = "record_key_type"
-        raise ContractError(code, column.name)
-    return parsed
-
-
-def _guard_reference(entity: str, table: Table, key: list) -> GuardReference:
-    columns = {column.name: column for column in table.columns}
-    names = table.primary_key[1:]
-    require(len(key) == len(names), "record_key_arity", "reference")
-    return GuardReference(
-        EntityId(entity),
-        SemanticKey(table.name),
-        tuple(
-            _guard_key(value, columns[name])
-            for name, value in zip(names, key, strict=True)
-        ),
-    )
-
-
-def _guard_target(
-    reference: GuardReference, table: Table, row: dict, fields: tuple[str, ...]
-) -> GuardTarget:
-    columns = {column.name: column for column in table.columns}
-    return GuardTarget(
-        reference,
-        tuple(_guard_field(columns[name], row[name]) for name in fields if name in row),
-        active=True,
-    )
-
-
-def _active_guard(guard: dict, entity: str, tables: Tables) -> None:
-    target = guard["target"]
-    specs = {table.name: table for table in catalog()}
-    require(target["table"] in specs, "record_kind", "reference")
-    table = specs[target["table"]]
-    columns = {column.name: column for column in table.columns}
-    fields = guard["fields"]
-    require(
-        fields == sorted(set(fields), key=lambda field: field.encode("utf-8")),
-        "guard_field_order",
-        "declarations",
-    )
-    require(
-        all(field in columns for field in fields)
-        and not {"expected_digest", "guard_digest"}.intersection(fields),
-        "guard_field_reference",
-        "declarations",
-    )
-    reference = _guard_reference(entity, table, target["key"])
-    reviewed = Guard(reference, tuple(fields), guard["expected_digest"])
-    targets = []
-    for row in tables[table.name]:
-        if row["entity_id"] != entity:
-            continue
-        names = table.primary_key[1:]
-        require(
-            all(name in row for name in names), "record_key_field_missing", table.name
-        )
-        row_reference = _guard_reference(entity, table, [row[name] for name in names])
-        if row_reference == reference:
-            targets.append(_guard_target(row_reference, table, row, reviewed.fields))
-    evaluation = evaluate_guard(reviewed, tuple(targets))
-    codes = {
-        GuardOutcome.MISSING: "guard_target_missing",
-        GuardOutcome.AMBIGUOUS: "guard_target_ambiguous",
-        GuardOutcome.INACTIVE: "guard_target_inactive",
-        GuardOutcome.CHANGED: "guard_projection_changed",
-    }
-    if evaluation.outcome != GuardOutcome.APPLIED:
-        raise ContractError(codes[evaluation.outcome], "declarations")
-
-
-def _ordering_dependency(row: dict, payload: dict, tables: Tables) -> None:
-    steps = {
-        (step["txn_id"], step["step_key"]): step["step_id"]
-        for step in tables["book_steps"]
-        if step["entity_id"] == row["entity_id"]
-    }
-    before = steps[(payload["before"]["txn_id"], payload["before"]["step_key"])]
-    after = steps[(payload["after"]["txn_id"], payload["after"]["step_key"])]
-    require(
-        any(
-            edge["entity_id"] == row["entity_id"]
-            and edge["before_step_id"] == before
-            and edge["after_step_id"] == after
-            and edge["constraint_kind"] == "decision"
-            and edge["declaration_id"] == row["declaration_id"]
-            for edge in tables["book_step_dependencies"]
-        ),
-        "ordering_dependency",
-        "declarations",
-    )
-
-
 def _active_declarations(manifest: dict, tables: Tables) -> None:
     effective = manifest["effective_declarations"]
     _unique(
         effective, ("entity_id", "declaration_id"), "manifest.effective_declarations"
     )
     revisions: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    order_edges = Counter(
+        (row["entity_id"], row["declaration_id"])
+        for row in tables["book_step_dependencies"]
+        if row["constraint_kind"] == "decision"
+    )
     for selected in effective:
         row = _resolve(
             {"table": "declarations", "key": [selected["declaration_id"]]},
@@ -531,10 +418,15 @@ def _active_declarations(manifest: dict, tables: Tables) -> None:
         revisions[key].append(row)
         payload = decode_declaration(row["payload_json"])
         _active_refs(payload, row["entity_id"], tables)
-        if payload["kind"] == "ordering":
-            _ordering_dependency(row, payload, tables)
+        if payload["kind"] == "order":
+            require(
+                order_edges.pop((row["entity_id"], row["declaration_id"]), 0) == 1,
+                "ordering_dependency",
+                "declarations",
+            )
         if payload["kind"] in {"booking", "position", "pool"}:
             _policy_references(payload, row["entity_id"], tables)
+    require(not order_edges, "ordering_dependency_inactive", "book_step_dependencies")
     for rows in revisions.values():
         ordered = sorted(rows, key=lambda row: row["valid_from"] or "")
         for previous, current in itertools.pairwise(ordered):
@@ -604,7 +496,9 @@ def _policy_references(payload: dict, entity: str, tables: Tables) -> None:
         )
         policy = decode_declaration(booking["payload_json"])
         require(
-            policy["kind"] == "booking" and policy["method"] == "AVERAGE",
+            policy["kind"] == "booking"
+            and policy["method"] == "AVERAGE"
+            and payload["position_id"] in policy["position_ids"],
             "pool_booking_policy",
             "declarations",
         )
@@ -682,9 +576,14 @@ def _custody(manifest: dict, tables: Tables) -> None:
 
 
 def validate_manifest(manifest: dict, tables: Tables) -> None:
-    """Validate complete metadata references, required checks, and active inputs."""
+    """Validate manifest metadata and its references to validated tables."""
+    validate_manifest_inventory(manifest, tables)
+    validate_manifest_references(manifest, tables)
+
+
+def validate_manifest_inventory(manifest: dict, tables: Tables) -> None:
+    """Validate the finalized manifest and its physical inventory."""
     _validate(manifest, manifest_schema(), "manifest")
-    validate_tables(tables)
     _unique(manifest["entities"], ("entity_id",), "manifest.entities")
     entities = {row["entity_id"] for row in manifest["entities"]}
     require(
@@ -714,8 +613,12 @@ def validate_manifest(manifest: dict, tables: Tables) -> None:
             "manifest_table_metadata",
             "manifest.tables",
         )
+
+
+def validate_manifest_references(manifest: dict, tables: Tables) -> None:
+    """Check prepared metadata that does not depend on serialization."""
     payload_files = [
-        *manifest["tables"],
+        *({"path": f"{name}.parquet"} for name in tables if name != "build"),
         *manifest["artifacts"],
         *manifest["schemas"],
         *manifest["registries"],
@@ -737,6 +640,7 @@ def validate_manifest(manifest: dict, tables: Tables) -> None:
             "registry_schema_reference",
             "manifest.registries",
         )
+    entities = {row["entity_id"] for row in tables["build"]}
     _unique(manifest["checks"], ("entity_id", "check_id"), "manifest.checks")
     required = {
         check for output in manifest["outputs"] for check in output["required_checks"]

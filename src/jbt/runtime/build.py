@@ -2,38 +2,37 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
-from jbt.artifacts.attempt import write_target
+from jbt.artifacts.attempt import ModelPayload, write_target
 from jbt.artifacts.execution import ExecutionFacts, InputEdge, Producer
 from jbt.artifacts.integrity import byte_digest, decode_document
 from jbt.artifacts.parquet import Compression, WriterSettings
 from jbt.artifacts.snapshot import (
     BuildInput,
     OutputPayload,
-    SnapshotInput,
-    SnapshotResult,
-    assemble_snapshot,
+    SnapshotAssembly,
 )
 from jbt.checks.quantity import Check, CheckKind
-from jbt.contracts.catalog import tabular_schema
 from jbt.contracts.primitives import ContractError, require
-from jbt.contracts.schemas import envelope_schema, validate_document
-from jbt.contracts.validation import validate_tables
+from jbt.contracts.schemas import (
+    MODEL_ARTIFACT_VERSION,
+    envelope_schema,
+    validate_document,
+)
 from jbt.domain.canonical import encode_json
 from jbt.domain.decisions import (
     AssignBody,
-    DocumentLinkBody,
     IdentityBody,
-    LifecycleLinkBody,
+    OrderBody,
     SplitBody,
     StatementRevisionBody,
-    TransferBody,
 )
-from jbt.domain.journal import encode_entry, encode_head, entry_digest
+from jbt.domain.journal import DecisionStage, encode_entry, entry_digest
 from jbt.extraction import ExtractionContext, decode, extract
+from jbt.model.booking import book
 from jbt.model.corrections import Decision, fold
 from jbt.model.decision_merge import fold as merge_fold
 from jbt.model.links import fold as link_fold
@@ -44,9 +43,11 @@ from jbt.runtime.checks import (
     projected_model_checks,
     retained_source_checks,
 )
-from jbt.runtime.decisions import selected_decisions
-from jbt.runtime.execution import select_importers
-from jbt.runtime.inputs import require_source_size, source_importers
+from jbt.runtime.inventory import (
+    BOOKING_DERIVATIONS,
+    commutativity_results,
+    inventory_issues,
+)
 from jbt.runtime.outputs import check_document, ledger, summary
 from jbt.runtime.project import (
     Project,
@@ -71,8 +72,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from jbt.artifacts.snapshot import PreparedSnapshot, SnapshotOutput
     from jbt.domain.journal import JournalSelection
-    from jbt.runtime.execution import ObservedExecution
+    from jbt.runtime.execution import SelectedExecution
     from jbt.runtime.inputs import InputSnapshot
 
 
@@ -80,27 +82,17 @@ if TYPE_CHECKING:
 class BuildResult:
     """A validated but unpublished candidate and transient execution details."""
 
-    snapshot: SnapshotResult
+    snapshot: PreparedSnapshot
     executed: tuple[str, ...]
     reused: tuple[str, ...]
 
 
-def review_document(snapshot: InputSnapshot) -> dict[str, object]:
-    """Name captured financial inputs without including the report's seal."""
-    return {
-        "schema_version": 1,
-        "attempt_digest": snapshot.digest,
-        "selection": {
-            "input_digest": snapshot.digest,
-            "journal_head": decode_document(encode_head(snapshot.journal.head), "head"),
-            "journal_headers": list(snapshot.journal_headers),
-            "journal_bases": list(snapshot.journal_bases),
-            "uncommitted_sequences": list(snapshot.journal_uncommitted),
-        },
-        "model": None,
-        "checks": [],
-        "failure": None,
-    }
+@dataclass(slots=True)
+class BuildReview:
+    """Evidence available at the point execution finished or failed."""
+
+    model: ModelPayload | None = None
+    checks: list[dict[str, object]] = field(default_factory=list)
 
 
 def _json(value: object) -> bytes:
@@ -185,13 +177,20 @@ def _model_payload(
         tuple(
             decision
             for decision in decisions
-            if isinstance(
-                decision.body, TransferBody | DocumentLinkBody | LifecycleLinkBody
-            )
+            if decision.entry.kind.stage == DecisionStage.LINK
         ),
         documents,
     )
-    resolution = linked.resolution
+    booked = book(
+        prepared.booking,
+        linked.resolution,
+        tuple(
+            decision
+            for decision in decisions
+            if decision.entry.kind.stage == DecisionStage.BOOK
+        ),
+    )
+    resolution = booked.resolution
     for entry in journal.committed_entries:
         prepared.rows.add(
             "declarations",
@@ -208,9 +207,12 @@ def _model_payload(
             },
             evidence=None,
         )
-    tables = project_resolution(replace(prepared, inputs=merged.inputs), resolution)
+    tables = project_resolution(replace(prepared, inputs=merged.inputs), booked)
     review = {
-        "tail": [write_target(target) for target in (*merged.tail, *linked.tail)],
+        "tail": [
+            write_target(target)
+            for target in (*merged.tail, *linked.tail, *booked.review_targets)
+        ],
         "receipts": [
             {
                 "decision_key": receipt.entry.key.value,
@@ -230,22 +232,19 @@ def _model_payload(
                 "expected_digest": receipt.evaluation.guard.expected_digest,
                 "observed_digest": receipt.evaluation.observed_digest,
             }
-            for receipt in (*merged.receipts, *enriched.receipts, *linked.receipts)
+            for receipt in (
+                *merged.receipts,
+                *enriched.receipts,
+                *linked.receipts,
+                *booked.receipts,
+            )
         ],
         "rules": rule_evidence(resolution),
-        "counts": {
-            "pending_events": sum(
-                event.state.value == "pending" for event in resolution.events
-            ),
-            "blocked_records": sum(
-                d.status.value == "blocked" for d in resolution.determinations
-            ),
-        },
         "proposals": [proposal.document() for proposal in proposals(resolution)],
     }
     return _json(
         {
-            "schema_version": 1,
+            "schema_version": MODEL_ARTIFACT_VERSION,
             "tables": tables,
             "findings": [
                 {
@@ -260,7 +259,16 @@ def _model_payload(
                 {"record_id": d.identity.value, "status": d.status.value}
                 for d in resolution.determinations
             ],
-            "derivations": list(QUANTITY_DERIVATIONS),
+            "derivations": [
+                *QUANTITY_DERIVATIONS,
+                *(
+                    identifier
+                    for identifier in BOOKING_DERIVATIONS
+                    if identifier != "pooled-cost-v1" or prepared.booking.pools
+                ),
+            ],
+            "booking_checks": commutativity_results(booked, project.entity),
+            "inventory_issues": inventory_issues(booked),
             "review": review,
         }
     )
@@ -322,18 +330,39 @@ def _derivations(
         ),
         "enrichment-rule-v1": (("rule", "category"), "none"),
         "transfer-v1": (("account", "position"), "quantity"),
+        "quantity-order-v1": (("account", "position", "authored_fact"), "quantity"),
+        "individual-cost-v1": (
+            ("position", "booking", "fee_attribution", "opening_lot", "category"),
+            "units_and_book_commodity",
+        ),
+        "pooled-cost-v1": (
+            (
+                "position",
+                "pool",
+                "booking",
+                "fee_attribution",
+                "opening_lot",
+                "commodity",
+            ),
+            "units_and_book_commodity",
+        ),
+        "corporate-action-v1": (
+            ("corporate_action", "action_scope", "position", "booking", "commodity"),
+            "units_and_book_commodity",
+        ),
     }
     if (
         not isinstance(identifiers, list)
         or not identifiers
         or not all(isinstance(item, str) for item in identifiers)
         or len(identifiers) != len(set(identifiers))
-        or not set(identifiers) <= supported.keys() & QUANTITY_DERIVATIONS.keys()
+        or not set(identifiers)
+        <= supported.keys() & (QUANTITY_DERIVATIONS.keys() | BOOKING_DERIVATIONS.keys())
     ):
         code = "derivation_inventory"
         raise ContractError(code, "build")
     definitions = {
-        identifier: QUANTITY_DERIVATIONS[identifier]
+        identifier: (QUANTITY_DERIVATIONS | BOOKING_DERIVATIONS)[identifier]
         for identifier in sorted(identifiers)
     }
     entries = [
@@ -373,6 +402,15 @@ def _effective_configuration(
             if check["check_kind"] == CheckKind.LIFECYCLE.value
         ),
         "account_lifecycle_failed",
+        "outputs",
+    )
+    require(
+        all(
+            check["status"] == "pass"
+            for check in checks
+            if check["check_kind"] == CheckKind.COMMUTATIVITY.value
+        ),
+        "commutativity_failed",
         "outputs",
     )
     configuration = project.configuration_document()
@@ -416,19 +454,24 @@ def _effective_configuration(
     return {**configuration, "outputs": outputs}
 
 
-def _validate_model(
-    project: Project, tables: dict[str, list[dict[str, object]]], fingerprint: str
+def _validate_order_edges(
+    edges: Sequence[Mapping[str, object]], decisions: tuple[Decision, ...]
 ) -> None:
-    build = {
-        "entity_id": project.entity.value,
-        "manifest_digest": "0" * 64,
-        "producer_version": version("jbt"),
-        "schema_version": 1,
-        "schema_digest": byte_digest(_json(tabular_schema())),
-        "as_of": project.configuration_document()["as_of"],
-        "execution_fingerprint": fingerprint,
+    expected = {
+        decision.entry.revision_id.value: (body.before.value, body.after.value)
+        for decision in decisions
+        if isinstance(body := decision.body, OrderBody)
     }
-    validate_tables({**tables, "build": [build]})
+    for edge in edges:
+        if edge["constraint_kind"] == "decision":
+            revision = text(edge["declaration_id"], "ordering declaration")
+            require(
+                expected.pop(revision, None)
+                == (edge["before_step_id"], edge["after_step_id"]),
+                "ordering_decision_endpoints",
+                revision,
+            )
+    require(not expected, "ordering_decision_missing", "book_step_dependencies")
 
 
 def _bindings(
@@ -459,23 +502,16 @@ def _bindings(
             for binding in objects(account["bindings"], "bindings"):
                 if binding["source_scope_id"] != scope:
                     continue
-                candidates = tuple(
-                    p.decode()
-                    for p in project.declarations
-                    if p.kind == "position"
-                    and p.decode()["account_id"] == account["account_id"]
-                )
-                for position in candidates:
-                    key = (binding["source_section"], position["position_id"])
-                    mappings[key] = {
-                        "source_section": binding["source_section"],
-                        "source_account_identifier": stated_accounts.get(
-                            (scope, binding["source_section"])
-                        ),
-                        "account_id": account["account_id"],
-                        "source_position_key": None,
-                        "position_id": position["position_id"],
-                    }
+                key = (binding["source_section"], account["account_id"])
+                mappings[key] = {
+                    "source_section": binding["source_section"],
+                    "source_account_identifier": stated_accounts.get(
+                        (scope, binding["source_section"])
+                    ),
+                    "account_id": account["account_id"],
+                    "source_position_key": None,
+                    "position_id": None,
+                }
         bindings.append(
             {
                 "entity_id": project.entity.value,
@@ -535,12 +571,12 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
     root: Path,
     snapshot: InputSnapshot,
     project: Project,
-    destination: Path,
     *,
-    execution: ObservedExecution,
+    selected: SelectedExecution,
+    decisions: tuple[Decision, ...],
     cache: Path | None,
     baseline: Mapping[str, Sequence[dict[str, object]]] | None,
-    review: dict[str, object] | None = None,
+    review: BuildReview | None = None,
 ) -> BuildResult:
     """Execute only captured inputs; the caller owns writer exclusion."""
     require(
@@ -548,26 +584,17 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
         "historical_timezone_rules_mismatch_install_recorded_release",
         "build",
     )
-    execution, importers = select_importers(
-        execution, source_importers(snapshot.acquisitions)
-    )
+    execution = selected.record
     importer_records = {
         item["importer_id"]: item for item in execution.document()["importers"]
     }
-    for acquisition in snapshot.acquisitions:
-        require_source_size(
-            acquisition,
-            importers[text(acquisition.importer_id, "importer")].maximum_bytes,
-        )
     facts = ExecutionFacts(
         Producer("jbt", execution.producer_version, execution.producer_digest),
         execution.digest,
     )
     runner = StageRunner(cache if execution.is_release else None, facts)
-    review = review_document(snapshot) if review is None else review
-    decisions = selected_decisions(root, snapshot)
     extracts: list[ExtractInput] = []
-    outputs: list[OutputPayload] = []
+    outputs: list[SnapshotOutput] = []
     unique_extracts: dict[tuple[str, str, str], StageResult] = {}
     for selection, acquisition in zip(
         project.sources, snapshot.acquisitions, strict=True
@@ -605,7 +632,7 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
             result = runner.run(
                 stage,
                 lambda data=data, context=context: extract(
-                    importers[context.importer_id], data, context
+                    selected.importers[context.importer_id], data, context
                 ),
             )
             decode(result.payload, context)
@@ -645,14 +672,21 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
         ),
         lambda: _source_payload(execution_project, retained_extracts),
     )
+    source_document = document(decode_document(source_result.payload, "source-checks"))
+    checks: list[dict[str, object]] = [
+        dict(item) for item in objects(source_document["checks"], "checks")
+    ]
+    if review is not None:
+        review.checks = checks
     model_result = runner.run(
         Stage(
             "model",
-            "model_artifact_schema",
+            ModelPayload.schema_id,
             byte_digest(
                 _json(
                     {
                         **_model_configuration(execution_project),
+                        "model_artifact_version": MODEL_ARTIFACT_VERSION,
                         "timezone_rules": decode_document(
                             snapshot.timezone_rules, "timezone_rules"
                         ),
@@ -674,18 +708,36 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
             tuple(item.object_digest for item in snapshot.documents),
         ),
     )
-    model = document(decode_document(model_result.payload, "model"))
-    review["model"] = model
-    review["checks"] = document(
-        decode_document(source_result.payload, "source-checks")
-    )["checks"]
-    tables = _decode_tables(model["tables"])
+    model_output = ModelPayload(model_result.payload)
+    if review is not None:
+        review.model = model_output
+    model = model_output.document
     blocking = tuple(f for f in objects(model["findings"], "findings") if f["blocking"])
     if blocking:
         raise ContractError(
             text(blocking[0]["code"], "finding"), text(blocking[0]["scope"], "scope")
         )
-    _validate_model(project, tables, model_result.fingerprint)
+    assembly = SnapshotAssembly(
+        _decode_tables(model["tables"]),
+        [
+            BuildInput(
+                project.entity.value,
+                execution.producer_version,
+                text(project.configuration_document()["as_of"], "as_of"),
+                snapshot.digest,
+            )
+        ],
+        facts,
+        WriterSettings(
+            compression=Compression.ZSTD,
+            row_group_size=100,
+            dictionary=False,
+            statistics=True,
+        ),
+        writer_version=version("pyarrow"),
+    )
+    tables = assembly.tables
+    _validate_order_edges(tables["book_step_dependencies"], decisions)
     model_check_result = runner.run(
         Stage(
             "model_checks",
@@ -699,39 +751,37 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
                     }
                 )
             ),
-            (InputEdge("model", 0, "model", byte_digest(model_result.payload)),),
+            (InputEdge("model", 0, "model", model_output.logical_digest),),
         ),
         lambda: _json(
             {
                 "schema_version": 1,
-                "checks": _findings(
-                    project,
-                    (
-                        *projected_model_checks(
-                            tables,
-                            frozenset(
-                                CheckKind(k)
-                                for k in _check_policy(project)
-                                if k != CheckKind.SOURCE
+                "checks": [
+                    *_findings(
+                        project,
+                        (
+                            *projected_model_checks(
+                                tables,
+                                frozenset(
+                                    CheckKind(k)
+                                    for k in _check_policy(project)
+                                    if k != CheckKind.SOURCE
+                                ),
                             ),
+                            *projected_account_checks(project, tables),
                         ),
-                        *projected_account_checks(project, tables),
                     ),
-                ),
+                    *objects(model["booking_checks"], "booking_checks"),
+                ],
             }
         ),
     )
-    source_document = document(decode_document(source_result.payload, "source-checks"))
-    checks: list[dict[str, object]] = [
-        dict(item) for item in objects(source_document["checks"], "checks")
-    ]
     model_check_document = document(
         decode_document(model_check_result.payload, "model-checks")
     )
     checks.extend(
         dict(item) for item in objects(model_check_document["checks"], "checks")
     )
-    review["checks"] = checks
     checks.append(
         {
             "check_id": "structure",
@@ -750,7 +800,7 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
     configuration = _effective_configuration(project, checks)
     outputs.extend(_stage_outputs(source_result, "source_checks", "source-checks"))
     outputs.extend(_stage_outputs(model_check_result, "model_checks", "model-checks"))
-    outputs.extend(_stage_outputs(model_result, "model", "model"))
+    outputs.extend((model_output, _stage_envelope(model_result, model_output)))
     configured = {item["sink"] for item in objects(configuration["outputs"], "outputs")}
     if "beancount" in configured:
         result = runner.run(
@@ -758,7 +808,7 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
                 "ledger",
                 "text/x-beancount",
                 byte_digest(_json(configuration["rendering"])),
-                (InputEdge("model", 0, "model", byte_digest(model_result.payload)),),
+                (InputEdge("model", 0, "model", model_output.logical_digest),),
             ),
             lambda: ledger(project, tables),
         )
@@ -786,7 +836,7 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
                     )
                 ),
                 (
-                    InputEdge("model", 0, "model", byte_digest(model_result.payload)),
+                    InputEdge("model", 0, "model", model_output.logical_digest),
                     InputEdge("checks", 0, "checks", byte_digest(_json(checks))),
                 ),
             ),
@@ -862,6 +912,23 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
         }
         for output in configured_outputs
     )
+    capabilities.extend(
+        {
+            "capability_id": f"{key}-individual-cost",
+            "stage": stage,
+            "status": "supported",
+            "event_families": ["opening", "acquisition", "disposal"],
+            "required_checks": checks,
+        }
+        for key, stage, checks in (
+            ("booking", "model", []),
+            *(
+                (output["sink"], "sink", output["required_checks"])
+                for output in configured_outputs
+                if output["sink"] in {"tabular", "beancount", "summary"}
+            ),
+        )
+    )
     metadata = {
         "artifacts": [],
         "configuration": {
@@ -919,30 +986,10 @@ def execute(  # noqa: PLR0913, PLR0915 - explicit replay graph and context
         "outputs": configuration["outputs"],
         "checks": checks,
     }
-    result = assemble_snapshot(
-        destination,
-        SnapshotInput(
-            tables=tables,
-            builds=[
-                BuildInput(
-                    project.entity.value,
-                    version("jbt"),
-                    text(configuration["as_of"], "as_of"),
-                    snapshot.digest,
-                )
-            ],
-            metadata=metadata,
-            resources=resources,
-            execution=facts,
-            writer_version=version("pyarrow"),
-            output_payloads=outputs,
-        ),
-        WriterSettings(
-            compression=Compression.ZSTD,
-            row_group_size=100,
-            dictionary=False,
-            statistics=True,
-        ),
+    result = assembly.prepare(
+        metadata=metadata,
+        resources=resources,
+        output_payloads=outputs,
     )
     return BuildResult(result, tuple(runner.executed), tuple(runner.reused))
 
@@ -954,44 +1001,44 @@ def _stage_outputs(
     *,
     extension: str = "json",
 ) -> list[OutputPayload]:
-    path = f"{name}.{extension}"
-    envelope = document(decode_document(result.envelope, "envelope.json"))
-    payload = document(envelope["payload"])
-    require(
-        payload["byte_digest"] == byte_digest(result.payload),
-        "stage_envelope_payload_mismatch",
-        name,
-    )
-    envelope["payload"] = {**payload, "path": path}
-    validate_document(envelope, envelope_schema())
-    envelope_bytes = _json(envelope)
     schema_id = {
         "extract": "extraction_schema",
         "checks": "checks_artifact_schema",
         "source_checks": "checks_artifact_schema",
         "model_checks": "checks_artifact_schema",
-        "model": "model_artifact_schema",
         "summary": "summary_artifact_schema",
     }.get(kind)
     require(schema_id is not None or kind == "ledger", "unknown_stage_output", kind)
-    require(
-        payload["schema_id"] == (schema_id or "text/x-beancount"),
-        "stage_schema_mismatch",
+    output = OutputPayload(
         kind,
+        f"{name}.{extension}",
+        result.payload,
+        byte_digest(result.payload),
+        schema_id,
     )
-    return [
-        OutputPayload(
-            kind,
-            path,
-            result.payload,
-            byte_digest(result.payload),
-            schema_id=schema_id,
-        ),
-        OutputPayload(
-            "envelope",
-            f"{name}-envelope.json",
-            envelope_bytes,
-            byte_digest(envelope_bytes),
-            schema_id="envelope_schema",
-        ),
-    ]
+    return [output, _stage_envelope(result, output)]
+
+
+def _stage_envelope(result: StageResult, output: SnapshotOutput) -> OutputPayload:
+    envelope = document(decode_document(result.envelope, "envelope.json"))
+    payload = document(envelope["payload"])
+    require(
+        payload["byte_digest"] == output.logical_digest,
+        "stage_envelope_payload_mismatch",
+        output.path,
+    )
+    require(
+        payload["schema_id"] == (output.schema_id or "text/x-beancount"),
+        "stage_schema_mismatch",
+        output.kind,
+    )
+    envelope["payload"] = {**payload, "path": output.path}
+    validate_document(envelope, envelope_schema())
+    envelope_bytes = _json(envelope)
+    return OutputPayload(
+        "envelope",
+        f"{output.path.rsplit('.', 1)[0]}-envelope.json",
+        envelope_bytes,
+        byte_digest(envelope_bytes),
+        schema_id="envelope_schema",
+    )

@@ -15,6 +15,7 @@ from jbt.contracts.schemas import (
 from jbt.domain.canonical import encode_json
 from jbt.domain.ids import SemanticKey
 from jbt.domain.numbers import ExactDecimal
+from jbt.model.booking import book
 from jbt.model.quantity import resolve
 from jbt.runtime.checks import projected_account_checks
 from jbt.runtime.outputs import check_document, ledger, summary
@@ -41,7 +42,9 @@ def test_dated_account_and_position_revisions_preserve_lifetime_and_coverage(
         project_document["declarations"].append(later)
     project, extracts = make_inputs(project_document)
     prepared = prepare(project, extracts)
-    tables = project_resolution(prepared, resolve(prepared.inputs))
+    tables = project_resolution(
+        prepared, book(prepared.booking, resolve(prepared.inputs))
+    )
     for claim in tables["statement_coverage"]:
         claim["is_complete"] = True
     checks = projected_account_checks(project, tables)
@@ -60,6 +63,7 @@ def test_summary_exposes_transit_across_month_end_without_external_flows(
     project_document["configuration"]["as_of"] = "2026-02-28"
     project = read_project(encode_json(project_document, integer_strings=False))
     tables = transfer_tables()
+    tables["fee_allocations"] = []
     tables["accounts"] = [
         {
             "account_id": key,
@@ -73,6 +77,7 @@ def test_summary_exposes_transit_across_month_end_without_external_flows(
     for posting in tables["postings"]:
         posting["account_id"] = posting["position_id"]
         posting["date_posted_mode"] = "inherit"
+        posting["posting_role"] = "cash"
     if not complete:
         tables["links"] = []
         tables["postings"] = [
@@ -124,7 +129,9 @@ def test_summary_and_real_ledger_show_independent_cash_equation(
 ) -> None:
     project, extracts = make_inputs(project_document)
     prepared = prepare(project, extracts)
-    tables = project_resolution(prepared, resolve(prepared.inputs))
+    tables = project_resolution(
+        prepared, book(prepared.booking, resolve(prepared.inputs))
+    )
     rendered = document(
         decode_document(
             summary(project, tables, checks=[], baseline=None, baseline_digest=None),
@@ -151,7 +158,9 @@ def test_summary_comparison_is_explicit_and_deterministic(
 ) -> None:
     project, extracts = make_inputs(project_document)
     prepared = prepare(project, extracts)
-    tables = project_resolution(prepared, resolve(prepared.inputs))
+    tables = project_resolution(
+        prepared, book(prepared.booking, resolve(prepared.inputs))
+    )
     first = summary(
         project,
         tables,
@@ -179,7 +188,9 @@ def test_summary_carries_quantity_through_a_month_without_movements(
     project_document["configuration"]["as_of"] = "2026-02-28"
     project, extracts = make_inputs(project_document)
     prepared = prepare(project, extracts)
-    tables = project_resolution(prepared, resolve(prepared.inputs))
+    tables = project_resolution(
+        prepared, book(prepared.booking, resolve(prepared.inputs))
+    )
     result = document(
         decode_document(
             summary(
@@ -211,7 +222,9 @@ def test_summary_does_not_inherit_explicitly_unknown_posting_date(
 ) -> None:
     project, extracts = make_inputs(project_document)
     prepared = prepare(project, extracts)
-    tables = project_resolution(prepared, resolve(prepared.inputs))
+    tables = project_resolution(
+        prepared, book(prepared.booking, resolve(prepared.inputs))
+    )
     boundary = next(row for row in tables["postings"] if row["leg_kind"] == "boundary")
     boundary["date_posted_mode"] = "unknown"
     boundary["date_posted"] = None

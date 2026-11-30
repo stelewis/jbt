@@ -296,13 +296,18 @@ def test_large_exact_upstream_amount_has_named_sink_limit(
         render_beancount(tables, policy=policy)
 
 
-@pytest.mark.parametrize("measurement", ["reference", "pooled"])
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        ("measurement_kind", "reference", "unsupported_inventory"),
+        ("inventory_method", "pooled", "pooled_inventory"),
+    ],
+)
 def test_inventory_outside_supported_slice_fails(
-    tables: MutableTables, policy: BeancountPolicy, measurement: str
+    tables: MutableTables, policy: BeancountPolicy, field: str, value: str, code: str
 ) -> None:
-    field = "inventory_method" if measurement == "pooled" else "measurement_kind"
-    tables["positions"][0][field] = measurement
-    with pytest.raises(BeancountProjectionError, match="unsupported_inventory"):
+    tables["positions"][0][field] = value
+    with pytest.raises(BeancountProjectionError, match=rf"^{code}:"):
         render_beancount(tables, policy=policy)
 
 

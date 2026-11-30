@@ -9,6 +9,14 @@ from typing import TYPE_CHECKING
 
 from jbt.domain.canonical import encode_json
 from jbt.domain.ids import EntityId, RecordId, SemanticKey
+from jbt.domain.inventory import (
+    BrokerMatch,
+    ComponentBasis,
+    ComponentKind,
+    Money,
+    PostingRole,
+    StatedComponent,
+)
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import (
     EventState,
@@ -16,12 +24,12 @@ from jbt.domain.quantity import (
     LegKind,
     ReviewState,
     negate,
-    total,
 )
 from jbt.domain.time import DateMode, LegDate, TimeRole
 from jbt.model.rules import Evaluation, Rule, enrich
 
 if TYPE_CHECKING:
+    from jbt.domain.actions import CorporateAction
     from jbt.domain.identity import AcquiredAnchor, Occurrence, SourceKeyAnchor
     from jbt.domain.rules import MatchValue, RuleField
     from jbt.domain.time import TimeObservation
@@ -32,6 +40,14 @@ _EVENT_TIME_ROLES = frozenset(TimeRole(role) for role in DATE_ROLES)
 
 class FindingCode(StrEnum):
     """Closed reasons that prevent or qualify a quantity determination."""
+
+    ACTION_TERMS = "action_terms"
+    ACTION_EVIDENCE = "action_evidence"
+    ACTION_SCOPE = "action_scope"
+    ACTION_UNITS = "action_units"
+    ACTION_BASIS = "action_basis"
+    ACTION_SETTLEMENT = "action_settlement"
+    ACTION_RESIDUAL = "action_residual"
 
     UNBOUND = "unbound_section"
     AMBIGUOUS_BINDING = "ambiguous_section_binding"
@@ -70,6 +86,29 @@ class FindingCode(StrEnum):
     TRANSFER_OWNERSHIP = "transfer_leg_claimed"
     TRANSIT = "transit_position_unresolved"
     LINK = "link_invalid"
+    MISSING_ORDER = "missing_order"
+    ORDER_CYCLE = "order_cycle"
+    SEQUENCE_EVIDENCE = "invalid_source_sequence"
+    PROPERTY_NEGATIVE = "property_negative_quantity"
+    BOOKING_POLICY = "booking_measurement_unsupported"
+    BOOKING_SHAPE = "unsupported_booking_shape"
+    BOOKING_BALANCE = "unbalanced_booking_weights"
+    OPENING_LOTS = "opening_lots_missing_or_inconsistent"
+    INVENTORY_SHORTAGE = "insufficient_inventory"
+    AMBIGUOUS_LOT = "ambiguous_lot"
+    BROKER_LOT = "broker_lot_unavailable"
+    BROKER_MATCH = "broker_match_units_disagree"
+    ACQUISITION_DATE = "acquisition_date_unknown"
+    BASIS_UNKNOWN = "required_basis_unknown"
+    STATED_TOTAL = "stated_total_disagrees_with_unit_price"
+    FEE_POLICY = "fee_attribution_missing_or_unsupported"
+    SELECTION_INVALID = "lot_selection_inapplicable"
+    SELECTION_UNUSED = "lot_selection_unused"
+    SELECTION_REQUIRED = "lot_selection_required"
+    TRANSFER_INVENTORY = "transfer_inventory_incompatible"
+    POOL_POLICY = "pool_policy_missing_or_incompatible"
+    POOL_ELIGIBILITY = "pool_origin_ineligible"
+    POOL_CONVERSION = "pool_component_conversion_invalid_or_missing"
 
 
 class EventKind(StrEnum):
@@ -78,6 +117,7 @@ class EventKind(StrEnum):
     TRANSACTION = "transaction"
     OPENING = "opening"
     NOTE = "note"
+    CORPORATE_ACTION = "corporate_action"
 
 
 class SupportKind(StrEnum):
@@ -181,6 +221,7 @@ class Symbol:
     scope: SemanticKey | None
     validity: Validity
     declaration: RecordId
+    identity: SemanticKey | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,10 +267,17 @@ class SourceLeg:
     symbol: str
     amount: ExactDecimal
     source_position_key: SemanticKey | None
+    role: PostingRole = field(kw_only=True)
     original_symbol: str | None = None
     fx_rate: ExactDecimal | None = None
     fx_base_symbol: str | None = None
     fx_quote_symbol: str | None = None
+    original_amount: ExactDecimal | None = None
+    price: Money[str] | None = None
+    broker_lot: str | None = None
+    components: tuple[StatedComponent[str], ...] = ()
+    matches: tuple[BrokerMatch, ...] = ()
+    dates: tuple[LegDate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +302,7 @@ class Movement:
     description: str | None = None
     observations: tuple[tuple[SemanticKey, MatchValue], ...] = ()
     statement: SemanticKey | None = None
+    action: CorporateAction | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +423,7 @@ class Leg:
     category: SemanticKey | None
     symbol: str | None
     policy: RecordId | None
+    role: PostingRole = field(kw_only=True)
     corrections: tuple[tuple[str, RecordId], ...] = ()
     dates: tuple[LegDate, ...] = ()
     rules: tuple[RecordId, ...] = ()
@@ -385,6 +435,11 @@ class Leg:
     fx_rate: ExactDecimal | None = None
     fx_base_commodity: SemanticKey | None = None
     fx_quote_commodity: SemanticKey | None = None
+    original_amount: ExactDecimal | None = None
+    price: Money[SemanticKey] | None = None
+    broker_lot: str | None = None
+    components: tuple[StatedComponent[SemanticKey], ...] = ()
+    matches: tuple[BrokerMatch, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,6 +474,8 @@ class Event:
     description: str | None = None
     rules: tuple[tuple[RuleField, tuple[RecordId, ...]], ...] = ()
     identity_decision: RecordId | None = None
+    action: CorporateAction | None = None
+    action_movement_source: RecordId | None = None
 
 
 def event_dates(event: Event) -> tuple[date | None, ...]:
@@ -522,6 +579,7 @@ class LinkKind(StrEnum):
     TRANSFER = "transfer"
     DOCUMENT = "document"
     LIFECYCLE = "lifecycle"
+    ACTION_SETTLEMENT = "action_settlement"
 
 
 class MemberRole(StrEnum):
@@ -533,6 +591,8 @@ class MemberRole(StrEnum):
     EVIDENCE = "evidence"
     PREDECESSOR = "predecessor"
     FEE = "fee"
+    ACTION = "action"
+    CASH = "cash"
 
 
 class MemberKind(StrEnum):
@@ -562,9 +622,10 @@ class Link:
     decision: RecordId
 
 
-def _commodity(
+def resolve_commodity(
     inputs: Inputs, scope: SemanticKey, when: date, token: str
 ) -> tuple[SemanticKey | None, FindingCode | None]:
+    """Resolve one dated source token without assuming a custody position."""
     candidates = tuple(
         symbol
         for symbol in inputs.symbols
@@ -619,7 +680,7 @@ def resolve_source_location(  # noqa: PLR0913 - complete dated source coordinate
     binding = resolve_binding(inputs, scope=scope, section=section, when=when)
     if isinstance(binding, FindingCode):
         return binding
-    commodity, error = _commodity(inputs, scope, when, token)
+    commodity, error = resolve_commodity(inputs, scope, when, token)
     if error is not None or commodity is None:
         return error or FindingCode.SYMBOL
     positions = {
@@ -659,6 +720,127 @@ def resolve_binding(
     return bindings[0]
 
 
+def is_exchange(legs: tuple[Leg, ...]) -> bool:
+    """Distinguish consideration from independent commodity movements."""
+    principal = {
+        leg.commodity
+        for leg in legs
+        if leg.kind == LegKind.POSITION and leg.role == PostingRole.PRINCIPAL
+    }
+    cash = {
+        leg.commodity
+        for leg in legs
+        if leg.kind == LegKind.POSITION and leg.role == PostingRole.CASH
+    }
+    return bool(principal and cash and len(principal | cash) > 1)
+
+
+def _bound_leg(
+    inputs: Inputs, movement: Movement, source: SourceLeg, binding: Binding
+) -> Leg | FindingCode:
+    location = resolve_source_location(
+        inputs,
+        scope=movement.anchor.namespace,
+        section=movement.anchor.section,
+        when=movement.when,
+        token=source.symbol,
+        source_position_key=source.source_position_key,
+    )
+    if isinstance(location, FindingCode):
+        return location
+    positions = location.positions
+    if len(positions) != 1:
+        return FindingCode.POSITION_AMBIGUOUS if positions else FindingCode.POSITION
+    tokens = (
+        source.original_symbol,
+        source.fx_base_symbol,
+        source.fx_quote_symbol,
+        source.price.commodity if source.price is not None else None,
+        *(component.money.commodity for component in source.components),
+    )
+    currencies: dict[str, SemanticKey] = {}
+    for token in dict.fromkeys(t for t in tokens if t is not None):
+        currency, error = resolve_commodity(
+            inputs, movement.anchor.namespace, movement.when, token
+        )
+        if currency is None:
+            return error or FindingCode.SYMBOL
+        currencies[token] = currency
+    return Leg(
+        source.key,
+        LegKind.POSITION,
+        location.commodity,
+        source.amount,
+        binding.account,
+        next(iter(positions)),
+        None,
+        source.symbol,
+        binding.declaration,
+        role=source.role,
+        dates=source.dates,
+        original_commodity=currencies[source.original_symbol]
+        if source.original_symbol is not None
+        else None,
+        original_amount=source.original_amount,
+        fx_rate=source.fx_rate,
+        fx_base_commodity=currencies[source.fx_base_symbol]
+        if source.fx_base_symbol is not None
+        else None,
+        fx_quote_commodity=currencies[source.fx_quote_symbol]
+        if source.fx_quote_symbol is not None
+        else None,
+        price=Money(source.price.amount, currencies[source.price.commodity])
+        if source.price is not None
+        else None,
+        broker_lot=source.broker_lot,
+        matches=source.matches,
+        components=tuple(
+            StatedComponent(
+                component.key,
+                component.kind,
+                Money(component.money.amount, currencies[component.money.commodity]),
+                component.basis,
+            )
+            for component in source.components
+        ),
+    )
+
+
+def component_total(
+    component: StatedComponent[SemanticKey], units: ExactDecimal
+) -> ExactDecimal:
+    """Expand a stated unit price using the absolute economic units."""
+    if component.basis == ComponentBasis.TOTAL:
+        return component.money.amount
+    magnitude = negate(units) if units.coefficient.startswith("-") else units
+    return (
+        component.money.amount.rational().multiply(magnitude.rational()).exact_decimal()
+    )
+
+
+def _exchange_components(leg: Leg) -> tuple[Leg, ...]:
+    return tuple(
+        Leg(
+            SemanticKey(
+                f"component:{len(leg.key.value)}:{leg.key.value}:{component.key.value}"
+            ),
+            LegKind.BOUNDARY,
+            component.money.commodity,
+            component_total(component, leg.amount),
+            None,
+            None,
+            None,
+            None,
+            None,
+            role=PostingRole(component.kind.value),
+            dates=leg.dates,
+            source_leg=leg.key,
+        )
+        for component in leg.components
+        if component.kind != ComponentKind.PRINCIPAL
+    )
+
+
 def _bind(
     inputs: Inputs, movement: Movement
 ) -> tuple[tuple[Leg, ...], tuple[Finding, ...]]:
@@ -677,7 +859,6 @@ def _bind(
                 blocking=True,
             ),
         )
-    account = bindings[0].account
     policy_findings = tuple(
         finding
         for finding in inputs.findings
@@ -688,82 +869,38 @@ def _bind(
     findings: list[Finding] = []
     legs: list[Leg] = []
     for source in movement.legs:
-        location = resolve_source_location(
-            inputs,
-            scope=movement.anchor.namespace,
-            section=movement.anchor.section,
-            when=movement.when,
-            token=source.symbol,
-            source_position_key=source.source_position_key,
+        leg = _bound_leg(inputs, movement, source, bindings[0])
+        if isinstance(leg, FindingCode):
+            findings.append(Finding(leg, movement.source_record, blocking=True))
+        else:
+            legs.append(leg)
+    if movement.action is not None:
+        return tuple(legs), tuple(findings)
+    if is_exchange(tuple(legs)):
+        return (
+            *legs,
+            *(fee for leg in legs for fee in _exchange_components(leg)),
+        ), tuple(findings)
+    return tuple(
+        item
+        for leg in legs
+        for item in (
+            leg,
+            Leg(
+                SemanticKey(f"boundary:{leg.key.value}"),
+                LegKind.BOUNDARY,
+                leg.commodity,
+                negate(leg.amount),
+                None,
+                None,
+                None,
+                None,
+                None,
+                role=PostingRole.PRINCIPAL,
+                source_leg=leg.key,
+            ),
         )
-        if isinstance(location, FindingCode):
-            findings.append(Finding(location, movement.source_record, blocking=True))
-            continue
-        positions = location.positions
-        commodity = location.commodity
-        currencies: list[SemanticKey | None] = []
-        currency_findings: list[Finding] = []
-        for token in (
-            source.original_symbol,
-            source.fx_base_symbol,
-            source.fx_quote_symbol,
-        ):
-            currency, error = (
-                _commodity(inputs, movement.anchor.namespace, movement.when, token)
-                if token is not None
-                else (None, None)
-            )
-            currencies.append(currency)
-            if error is not None:
-                currency_findings.append(
-                    Finding(error, movement.source_record, blocking=True)
-                )
-        if currency_findings:
-            findings.extend(currency_findings)
-            continue
-        if len(positions) != 1:
-            findings.append(
-                Finding(
-                    FindingCode.POSITION_AMBIGUOUS
-                    if positions
-                    else FindingCode.POSITION,
-                    movement.source_record,
-                    blocking=True,
-                )
-            )
-            continue
-        legs.extend(
-            (
-                Leg(
-                    source.key,
-                    LegKind.POSITION,
-                    commodity,
-                    source.amount,
-                    account,
-                    next(iter(positions)),
-                    None,
-                    source.symbol,
-                    bindings[0].declaration,
-                    original_commodity=currencies[0],
-                    fx_rate=source.fx_rate,
-                    fx_base_commodity=currencies[1],
-                    fx_quote_commodity=currencies[2],
-                ),
-                Leg(
-                    SemanticKey(f"boundary:{source.key.value}"),
-                    LegKind.BOUNDARY,
-                    commodity,
-                    negate(source.amount),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    source_leg=source.key,
-                ),
-            )
-        )
-    return tuple(legs), tuple(findings)
+    ), tuple(findings)
 
 
 def _facts(inputs: Inputs, movement: Movement) -> tuple:
@@ -771,6 +908,7 @@ def _facts(inputs: Inputs, movement: Movement) -> tuple:
         predicate.field for rule in inputs.rules for predicate in rule.predicates
     }
     return (
+        movement.action,
         movement.when,
         movement.effective_role,
         movement.state,
@@ -782,10 +920,17 @@ def _facts(inputs: Inputs, movement: Movement) -> tuple:
                 leg.symbol,
                 leg.amount.rational(),
                 leg.source_position_key,
+                leg.role,
                 leg.original_symbol,
                 leg.fx_rate.rational() if leg.fx_rate is not None else None,
                 leg.fx_base_symbol,
                 leg.fx_quote_symbol,
+                leg.original_amount,
+                leg.price,
+                leg.broker_lot,
+                leg.components,
+                leg.matches,
+                leg.dates,
             )
             for leg in movement.legs
         ),
@@ -802,18 +947,6 @@ def _facts(inputs: Inputs, movement: Movement) -> tuple:
             if field in match_fields
         ),
     )
-
-
-def _require_balanced(event: Event) -> None:
-    for commodity in {leg.commodity for leg in event.legs}:
-        if (
-            total(
-                leg.amount for leg in event.legs if leg.commodity == commodity
-            ).coefficient
-            != "0"
-        ):
-            message = "unbalanced_quantity_event"
-            raise ValueError(message)
 
 
 def merge(inputs: Inputs) -> Resolution:
@@ -833,8 +966,6 @@ def merge(inputs: Inputs) -> Resolution:
         for identity in set(inputs.blocked)
         - {determination.identity for determination in determinations}
     )
-    for event in (d.event for d in determinations if d.event is not None):
-        _require_balanced(event)
     return Resolution(
         tuple(sorted(determinations, key=lambda d: d.identity.value)),
         tuple(

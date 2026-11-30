@@ -20,27 +20,17 @@
   "policies": [
     {
       "id": "split-before-buy",
-      "kind": "ordering",
+      "kind": "order",
       "payload": {
-        "before": {"txn_id": "@split", "step_key": "action"},
-        "after": {"txn_id": "@later-buy", "step_key": "acquisition"},
+        "entity_id": "synthetic",
+        "declaration_key": "split-before-buy",
+        "sequence": 1,
+        "operation": "record",
+        "previous_entry_digest": null,
+        "prior_entry_digest": null,
+        "reviewed_attempt_digest": "a0e5170891b75264bd56b440fadf05df56bc0e4522e566b1c644ab2d8f3196e3",
         "reason": "Retained issuer action applies to the first ten units before the later fill.",
-        "guards": [
-          {
-            "target": {"table": "transactions", "key": ["@split"]},
-            "fields": ["event_state", "txn_id"],
-            "expected_digest": "a0e5170891b75264bd56b440fadf05df56bc0e4522e566b1c644ab2d8f3196e3"
-          },
-          {
-            "target": {"table": "transactions", "key": ["@later-buy"]},
-            "fields": ["event_state", "txn_id"],
-            "expected_digest": "1ec99872134748295203e5d09d53cf8f5c9a84cda13ebd3e8e81b678783f883f"
-          }
-        ],
-        "evidence": [
-          {"kind": "source_record", "id": "@source:split"},
-          {"kind": "source_record", "id": "@source:later-buy"}
-        ]
+        "payload_digest": "1ec99872134748295203e5d09d53cf8f5c9a84cda13ebd3e8e81b678783f883f"
       }
     }
   ],

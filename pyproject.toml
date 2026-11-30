@@ -187,6 +187,21 @@ path = "domain/quantity.py"
 rationale = "Arithmetic is proved through bank/card reconciliation in tests/jbt/model/test_quantity.py and transfer conservation in tests/jbt/model/test_links.py; bounded numeric semantics belong to tests/jbt/domain/test_numbers.py."
 
 [[tool.tq.targets.accepted_findings]]
+rule = "mapping-missing-test"
+path = "domain/inventory.py"
+rationale = "Quantity and cost semantics are proved through tests/jbt/model/test_booking.py and sequential remaining-total allocations through tests/integration/conformance/test_booking_processor.py."
+
+[[tool.tq.targets.accepted_findings]]
+rule = "mapping-missing-test"
+path = "model/inventory.py"
+rationale = "The booking owner exercises the same inventory replay in tests/jbt/model/test_booking.py and the independent output comparisons in tests/integration/conformance/test_booking_processor.py."
+
+[[tool.tq.targets.accepted_findings]]
+rule = "mapping-missing-test"
+path = "model/pools.py"
+rationale = "Pooled allocations, component conversion, and explicit failures are proved through the authored inputs and independently replayed outputs in tests/integration/conformance/test_pool_processor.py."
+
+[[tool.tq.targets.accepted_findings]]
 rule = "test-file-too-large"
 path = "integration/conformance/test_ledger_boundary.py"
 max_non_blank_lines = 1252
@@ -200,12 +215,6 @@ rationale = "Independent snapshot verification and financial replay of the share
 
 [[tool.tq.targets.accepted_findings]]
 rule = "test-file-too-large"
-path = "jbt/runtime/test_decisions.py"
-max_non_blank_lines = 1037
-rationale = "Retained decision commands, authenticated operands and original-position supersession."
-
-[[tool.tq.targets.accepted_findings]]
-rule = "test-file-too-large"
 path = "jbt/runtime/test_resolution.py"
-max_non_blank_lines = 1017
-rationale = "Source and authored evidence adaptation, dated bindings and explicit temporal roles share one resolver contract."
+max_non_blank_lines = 1023
+rationale = "Source and authored evidence adaptation, dated bindings and explicit temporal roles share one resolver contract; projection tests explicitly invoke the booking owner."

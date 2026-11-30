@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 import pytest
+from tests.jbt.artifacts.snapshot_inputs import SnapshotInput, assemble_snapshot
 
 from jbt.artifacts.execution import (
     ExecutionFacts,
@@ -17,11 +18,9 @@ from jbt.artifacts.integrity import byte_digest, decode_document, read_payload
 from jbt.artifacts.parquet import Compression, WriterSettings
 from jbt.artifacts.snapshot import (
     OutputPayload,
-    SnapshotInput,
     _financial_digest,
     _output_entries,
     _schema_resources,
-    assemble_snapshot,
 )
 from jbt.contracts.catalog import catalog
 from jbt.contracts.primitives import ContractError
@@ -735,26 +734,27 @@ import sys
 from pathlib import Path
 from jbt.artifacts.parquet import Compression, WriterSettings
 from jbt.artifacts.execution import ExecutionFacts, Producer
-from jbt.artifacts.snapshot import BuildInput, SnapshotInput, assemble_snapshot
+from jbt.artifacts.snapshot import BuildInput, SnapshotAssembly
 
 locale.setlocale(locale.LC_ALL, "")
 document = json.load(sys.stdin)
-inputs = SnapshotInput(
-    tables=document["tables"],
-    builds=[BuildInput(**row) for row in document["builds"]],
-    metadata=document["metadata"],
-    resources={name: text.encode() for name, text in document["resources"].items()},
-    execution=ExecutionFacts(
+assembly = SnapshotAssembly(
+    document["tables"],
+    [BuildInput(**row) for row in document["builds"]],
+    ExecutionFacts(
         Producer(**document["execution"]["producer"]),
         document["execution"]["execution_digest"],
     ),
+    WriterSettings(
+        compression=Compression.ZSTD, row_group_size=100,
+        dictionary=False, statistics=True,
+    ),
     writer_version=document["writer_version"],
 )
-settings = WriterSettings(
-    compression=Compression.ZSTD, row_group_size=100,
-    dictionary=False, statistics=True,
-)
-assemble_snapshot(Path.cwd(), inputs, settings)
+assembly.prepare(
+    metadata=document["metadata"],
+    resources={name: text.encode() for name, text in document["resources"].items()},
+).write(Path.cwd())
 """
     document = {
         "tables": empty_record.tables,

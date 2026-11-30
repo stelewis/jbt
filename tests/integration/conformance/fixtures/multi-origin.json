@@ -1,6 +1,14 @@
 {
   "extends": "common.json",
   "case_id": "multi-origin",
+  "processor_input": {
+    "fills": [
+      {"key": "FIRST", "date": "2026-01-02", "units": "4", "cash": "-40"},
+      {"key": "SECOND", "date": "2026-01-02", "units": "6", "cash": "-120"}
+    ],
+    "transfer": {"departure": "20260105", "arrival": "20260105", "units": 6},
+    "selection": ["2", "4"]
+  },
   "oracle_notes": [
     "L1: four Q/principal 40; L2: six Q/principal 120. Move two L1 units/principal 20 plus four L2 units/principal 80: B gets six/principal 100.",
     "One outgoing economic leg and one incoming leg each span two allocations. There is no disposal and no destination purchase."

@@ -4,7 +4,7 @@ Publish each version once from one selected source commit, validate the built di
 
 ## Select the release source
 
-Land the version, changelog, and affected contract documentation on `main` through the normal reviewed workflow. Create an annotated `v<project-version>` tag on the intended commit and publish its immutable GitHub release.
+Land the version, changelog, and affected contract documentation on `main` through the normal reviewed workflow. Run the [wheel smoke test](#build-and-smoke-test-the-release) from a clean checkout of the intended release commit before creating its annotated `v<project-version>` tag and publishing the immutable GitHub release. This catches packaging failures while the intended version can still be corrected. Publication repeats the check against the actual artifacts it will upload.
 
 The [publication workflow](../../../.github/workflows/publish.yml) checks out that revision and provisions the locked development environment through the [shared setup action](../../../.github/actions/setup-python-uv/action.yml). Before quality checks or distribution builds, it queries the triggering release ID through the REST API. The gate requires the expected ID and tag, published state, explicit boolean immutability, and agreement with the checked-out project's version. The repository setting applies only to future releases; neither it nor the webhook proves this release's immutability or version agreement. GitHub locks the published tag and prevents reuse of its name, including after release deletion.
 
@@ -12,30 +12,22 @@ Different code requires a new version. Publication runs for a tag are serialized
 
 The checked-out commit is the release source. Neither uncommitted files nor a later branch tip belongs in that release. Provisioning may access package or advisory services; it is separate from financial processing.
 
-## Build and inspect ordinary distributions
+## Build and smoke-test the release
 
-Build from the clean release-tag checkout with ordinary `uv build --no-sources`. The existing `uv_build` backend owns packaging. No custom Git archive, staged source tree, producer stamp, or build identifier is needed. The immutable tag and release workflow establish the release-to-source link outside the installed package.
+The release build job runs the ordinary quality gates against the exact tagged checkout, then runs `uv build --no-sources`. This builds the source distribution and builds the wheel from it. The packaging backend owns archive construction; no separate archive comparison is needed.
 
-The [release checker](../../../.github/scripts/check_release.py) reads standard wheel `METADATA` and source-distribution `PKG-INFO`. It requires exactly one of each artifact, one unambiguous metadata record identifying the checked-out project name/version, matching declared Python/dependency constraints, matching project declarations in the source archive, and matching inventories and bytes for the complete `jbt` package, including contract resources. Backend normalization of TOML formatting is allowed. Duplicate archive entries and non-regular source payloads fail. It neither installs nor imports the built package.
+The installed smoke test provisions that wheel and a synthetic external importer in an isolated `uv tool` environment. A single build outside the checkout proves the console entry point, packaged resources, built-in and external importer discovery, and the wheel's release identity. Ordinary tests own financial expectations, cache behavior, and recovery. The importer interface remains [experimental pending interpreter qualification](../../plans/delivery.md#interpreter-qualification-separate-release-readiness-gate).
 
-For a local release rehearsal, check out the intended source and use an empty output directory:
+To check packaging locally, build from the intended checkout into an empty output directory and test its wheel:
 
 ```bash
 uv build --no-sources --out-dir dist
-uv run --locked python .github/scripts/check_release.py --distributions dist
-set -- dist/*.whl
-test "$#" -eq 1
-wheel="$1"
-uv run --locked pytest -q -m e2e --release-wheel "$wheel"
+uv run --locked pytest -q -m e2e --release-wheel dist/*.whl
 ```
 
-Ordinary packaging uses the current checkout, including uncommitted edits. A local rehearsal tests those bytes; it does not publish or authenticate a release. Production publication builds only the immutable release-tag checkout. The end-to-end suite owns private temporary tool environments, so no separate installation or replacement of a user's existing tool is required.
+Local builds include uncommitted edits. The smoke test does not change your tool installation or publish anything. Provisioning may contact package indexes and advisory services.
 
-## Validate and publish the same artifacts
-
-The release build job runs Ruff, type checking, test-quality checks, and the ordinary pytest suite before building one wheel/source pair. It inspects those archives and runs `uv run --locked pytest -q -m e2e --release-wheel "$wheel"` against the final wheel without rebuilding or installing it solely for metadata checks.
-
-Installed acceptance builds a small synthetic external importer wheel and provisions the final jbt wheel with `uv tool install --with <importer-wheel>` in one isolated tool environment. One history proves selected-only entry-point loading, each importer's owning distribution/version/profile provenance, independent financial reading, warm reuse, and relocated uncached `verify` after deleting the original inputs, project document, and cache. Ordinary tests own completeness, whole-statement reissue, preflight failures, development-cache exclusion, and version-mismatch rejection; metadata failures do not require additional installations. The importer interface remains [experimental pending interpreter qualification](../../plans/delivery.md#interpreter-qualification-separate-release-readiness-gate). Archive inspection establishes package consistency, not an artifact signature or exact dependency reconstruction.
+## Publish the tested artifacts
 
 After validation, the build job uploads `dist/`. The dependent publication job downloads that artifact and publishes it to PyPI without rebuilding. It uses the protected PyPI publication environment and narrowly scoped identity-token permission for trusted publishing; build and checkout need only repository read access. Do not regenerate distributions between validation and publication.
 

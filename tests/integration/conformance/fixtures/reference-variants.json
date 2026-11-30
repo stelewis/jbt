@@ -49,6 +49,7 @@
         "position_ids": ["@collateral-future"],
         "method": "FIFO",
         "acquisition_date_role": "traded",
+        "result_category_id": null,
         "tie_break": "origin_key",
         "fee_attribution_declaration_id": "@declaration:reference-fees",
         "rounding": {"scale": 2, "mode": "half_even", "residual": "final_slice"}

@@ -41,9 +41,8 @@ def _row(**values: object) -> dict[str, object]:
     }
 
 
-def _corpus_policy(case_id: str) -> BeancountPolicy:
+def _corpus_policy(case: FixtureCase) -> BeancountPolicy:
     """Supply an explicit synthetic lifecycle to the corpus projection."""
-    case = load_case(case_id)
     tables = case.tables
     opened = date(2026, 1, 1)
     declaration = str(tables["declarations"][0]["declaration_id"])
@@ -89,12 +88,8 @@ def _corpus_policy(case_id: str) -> BeancountPolicy:
                 for row in tables["transactions"]
                 if row["event_state"] == "recognized"
             }
-            if case_id == "identity-history"
-            else (
-                {case.aliases["rename"]: f"Assets:Fixture:P{case.aliases['AQ']}"}
-                if case_id == "corporate-variants"
-                else {}
-            )
+            if case.case_id == "identity-history"
+            else {}
         ),
     )
 
@@ -110,7 +105,7 @@ _CORPUS_LIMITS = {
     "compound-expensed": "split_posting_dates_requires_clearing",
     "compound-capitalized": "split_posting_dates_requires_clearing",
     "compound-backfill": "split_posting_dates_requires_clearing",
-    "pools": "unsupported_inventory",
+    "pools": "pooled_inventory",
     "reference": "unsupported_inventory",
     "reference-variants": "unsupported_inventory",
     "rounding": "nonterminating_unit_cost",
@@ -178,7 +173,7 @@ def _assert_corpus_totals(
 @pytest.mark.parametrize("case_id", case_ids())
 def test_complete_corpus_beancount_handoff(case_id: str) -> None:
     case = load_case(case_id)
-    policy = _corpus_policy(case_id)
+    policy = _corpus_policy(case)
     if case_id in _CORPUS_LIMITS:
         with pytest.raises(BeancountProjectionError) as failure:
             render_beancount(case.tables, policy=policy)
@@ -187,14 +182,19 @@ def test_complete_corpus_beancount_handoff(case_id: str) -> None:
     text = render_beancount(case.tables, policy=policy)
     entries, errors, _ = loader.load_string(text)
     assert errors == [], (case_id, errors)
-    if case_id == "identity-history":
-        notes = [entry for entry in entries if isinstance(entry, data.Note)]
-        assert {note.meta["jbt_txn_id"] for note in notes} == {
-            row["txn_id"]
-            for row in case.tables["transactions"]
-            if row["event_state"] == "recognized"
-        }
-        assert not any(isinstance(entry, data.Transaction) for entry in entries)
+    _assert_loaded_corpus(case, policy, entries)
+    semantic_checks = {
+        "identity-history": _assert_loaded_identity_notes,
+        "mixed-merger": _assert_loaded_merger,
+        "corporate-variants": _assert_loaded_corporate_variants,
+    }
+    if (check := semantic_checks.get(case_id)) is not None:
+        check(case, entries)
+
+
+def _assert_loaded_corpus(
+    case: FixtureCase, policy: BeancountPolicy, entries: list[data.Directive]
+) -> None:
     actual: dict[str, list[data.Posting]] = {}
     transaction_dates = {}
     for entry in entries:
@@ -261,13 +261,19 @@ def test_complete_corpus_beancount_handoff(case_id: str) -> None:
     _assert_corpus_totals(case, policy, actual)
 
 
-def test_mixed_merger_retains_child_basis_cash_claim_and_book_result() -> None:
-    case = load_case("mixed-merger")
-    policy = _corpus_policy("mixed-merger")
-    entries, errors, _ = loader.load_string(
-        render_beancount(case.tables, policy=policy)
-    )
-    assert errors == []
+def _assert_loaded_identity_notes(
+    case: FixtureCase, entries: list[data.Directive]
+) -> None:
+    notes = [entry for entry in entries if isinstance(entry, data.Note)]
+    assert {note.meta["jbt_txn_id"] for note in notes} == {
+        row["txn_id"]
+        for row in case.tables["transactions"]
+        if row["event_state"] == "recognized"
+    }
+    assert not any(isinstance(entry, data.Transaction) for entry in entries)
+
+
+def _assert_loaded_merger(case: FixtureCase, entries: list[data.Directive]) -> None:
     action = next(
         entry
         for entry in entries
@@ -304,7 +310,7 @@ def test_mixed_merger_retains_child_basis_cash_claim_and_book_result() -> None:
 def test_reference_variants_retains_named_unvalued_reference_limit() -> None:
     case = load_case("reference-variants")
     with pytest.raises(BeancountProjectionError) as failure:
-        render_beancount(case.tables, policy=_corpus_policy(case.case_id))
+        render_beancount(case.tables, policy=_corpus_policy(case))
     assert failure.value.code == "unsupported_inventory"
     assert failure.value.record_id == case.aliases["future-open"]
 
@@ -336,15 +342,12 @@ def test_reference_variants_balanced_cash_slice_loads() -> None:
         row for row in tables["posting_weights"] if row["posting_id"] in posting_ids
     ]
     tables["prices"] = []
-    entries, errors, _ = loader.load_string(
-        render_beancount(tables, policy=_corpus_policy(case.case_id))
-    )
+    policy = _corpus_policy(case)
+    entries, errors, _ = loader.load_string(render_beancount(tables, policy=policy))
     assert errors == []
     transactions = [entry for entry in entries if isinstance(entry, data.Transaction)]
     assert {entry.meta["jbt_txn_id"] for entry in transactions} == included
-    margin_account = _corpus_policy(case.case_id).position_accounts[
-        case.aliases["margin"]
-    ]
+    margin_account = policy.position_accounts[case.aliases["margin"]]
     assert sum(
         _loaded_number(posting)
         for transaction in transactions
@@ -362,13 +365,9 @@ def test_reference_variants_balanced_cash_slice_loads() -> None:
     ]
 
 
-def test_corporate_variants_loader_preserves_action_targets_and_values() -> None:
-    case = load_case("corporate-variants")
-    policy = _corpus_policy(case.case_id)
-    entries, errors, _ = loader.load_string(
-        render_beancount(case.tables, policy=policy)
-    )
-    assert errors == []
+def _assert_loaded_corporate_variants(
+    case: FixtureCase, entries: list[data.Directive]
+) -> None:
     transactions = [entry for entry in entries if isinstance(entry, data.Transaction)]
     by_change = {
         posting.meta["jbt_change_id"]: posting
@@ -422,29 +421,22 @@ def test_corporate_variants_loader_preserves_action_targets_and_values() -> None
     assert new_units is not None
     assert old_units is not None
     assert new_units.currency != old_units.currency
-    notes = [entry for entry in entries if isinstance(entry, data.Note)]
-    assert [entry.meta["jbt_action_id"] for entry in notes] == [
-        case.aliases["rename-action"]
-    ]
-    assert json.loads(notes[0].meta["jbt_action_effect_ids"]) == [
+    (rename,) = [entry for entry in entries if isinstance(entry, data.Custom)]
+    assert rename.type == "jbt-corporate-action"
+    assert rename.meta["jbt_action_id"] == case.aliases["rename-action"]
+    assert json.loads(rename.meta["jbt_action_effect_ids"]) == [
         case.aliases["rename-effect"]
     ]
-    assert json.loads(notes[0].meta["jbt_symbol_ids"]) == [case.aliases["new-symbol"]]
-    assert json.loads(notes[0].meta["jbt_symbols"]) == ["Q-NEW"]
+    assert json.loads(rename.meta["jbt_symbol_ids"]) == [case.aliases["new-symbol"]]
+    assert json.loads(rename.meta["jbt_symbols"]) == ["Q-NEW"]
     assert not any(
         entry.meta["jbt_txn_id"] == case.aliases["rename"] for entry in transactions
     )
-    actual: dict[str, list[data.Posting]] = {}
-    for transaction in transactions:
-        for posting in transaction.postings:
-            assert posting.meta is not None
-            actual.setdefault(posting.meta["jbt_posting_id"], []).append(posting)
-    _assert_corpus_totals(case, policy, actual)
 
 
 def test_trade_chain_real_loader_preserves_both_roll_members_and_lot_costs() -> None:
     case = load_case("trade-chain")
-    policy = _corpus_policy(case.case_id)
+    policy = _corpus_policy(case)
     entries, errors, _ = loader.load_string(
         render_beancount(case.tables, policy=policy)
     )
@@ -491,7 +483,7 @@ def test_trade_chain_real_loader_preserves_both_roll_members_and_lot_costs() -> 
 
 def test_time_and_loan_loader_books_only_recognized_components() -> None:
     case = load_case("time-and-loan")
-    policy = _corpus_policy(case.case_id)
+    policy = _corpus_policy(case)
     entries, errors, _ = loader.load_string(
         render_beancount(case.tables, policy=policy)
     )
@@ -526,7 +518,7 @@ def test_time_and_loan_loader_books_only_recognized_components() -> None:
 
 def test_three_lot_disposal_loader_uses_three_selected_costs() -> None:
     case = load_case("three-lot-disposal")
-    policy = _corpus_policy(case.case_id)
+    policy = _corpus_policy(case)
     entries, errors, _ = loader.load_string(
         render_beancount(case.tables, policy=policy)
     )

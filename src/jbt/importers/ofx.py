@@ -631,7 +631,7 @@ def to_extraction(document: OfxDocument, context: ExtractionContext) -> dict:  #
                 "source_position_key": None,
                 "commodity_token": section.currency,
                 "amount": _decimal(row.amount),
-                "posting_role": "principal",
+                "posting_role": "cash",
                 "symbol_as_stated": None,
                 "broker_lot_id": None,
                 "price_per_unit": None,
@@ -649,11 +649,8 @@ def to_extraction(document: OfxDocument, context: ExtractionContext) -> dict:  #
                 "fx_quote_commodity_token": section.currency
                 if row.original_currency
                 else None,
-                **dates,
-                **{
-                    f"{name}_mode": "unknown" if value is None else "value"
-                    for name, value in dates.items()
-                },
+                **dict.fromkeys(dates),
+                **dict.fromkeys((f"{name}_mode" for name in dates), "inherit"),
                 "components": [],
             }
             records.append(

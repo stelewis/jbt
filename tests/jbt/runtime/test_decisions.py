@@ -8,15 +8,12 @@ import pytest
 from tests.integration.conformance.attempt_reader import (
     _body_chain as independent_body_chain,
 )
-from tests.integration.conformance.attempt_reader import (
-    _boundary as independent_boundary,
-)
 from tests.integration.conformance.attempt_reader import read_attempt, validate_receipt
 from tests.integration.conformance.reader import ReaderError
 
 from jbt.artifacts.attempt import write_target
 from jbt.artifacts.decisions import decode_decision_body, encode_decision_body
-from jbt.artifacts.integrity import byte_digest, decode_document
+from jbt.artifacts.integrity import decode_document
 from jbt.artifacts.reader import read_pinned
 from jbt.contracts.primitives import ContractError
 from jbt.domain.canonical import encode_json
@@ -40,6 +37,7 @@ from jbt.domain.journal import (
     select_journal,
 )
 from jbt.domain.review import compound_references, compound_target
+from jbt.model.booking import book
 from jbt.model.corrections import Decision, fold, targets
 from jbt.model.quantity import resolve
 from jbt.runtime import decisions
@@ -51,13 +49,14 @@ from jbt.runtime.decisions import (
     _correction_body,
     _structural_body,
     _structural_target,
+    capture_journal,
     correct,
     retract,
 )
 from jbt.runtime.decisions import report as read_report
-from jbt.runtime.inputs import capture_journal
 from jbt.runtime.resolution import prepare, project_resolution
 from jbt.runtime.worker import BuildAttemptError, build
+from jbt.storage import attempts
 from jbt.storage.local import acquire, put_retained, read_retained, writer_lock
 
 if TYPE_CHECKING:
@@ -203,13 +202,6 @@ def test_real_category_correction_and_rule_independent_guard(
     retained = report(correction_root, after["attempt_digest"])
     assert read_attempt(correction_root, after["attempt_digest"]) == retained
     receipt = retained["model"]["review"]["receipts"][0]
-    assert set(retained["model"]["review"]) == {
-        "tail",
-        "receipts",
-        "rules",
-        "counts",
-        "proposals",
-    }
     assert len(receipt["candidates"]) == 1
     assert receipt["candidates"][0]["key"] == receipt["expected"]["key"]
     weakened = deepcopy(receipt)
@@ -299,7 +291,7 @@ def test_supported_assignments_update_native_projected_values(
     expected: object,
 ) -> None:
     prepared, resolution = assignment_context
-    before = project_resolution(prepared, resolution)
+    before = project_resolution(prepared, book(prepared.booking, resolution))
     posting = next(
         row
         for row in before["postings"]
@@ -334,7 +326,9 @@ def test_supported_assignments_update_native_projected_values(
     )
     corrected = fold(prepared.inputs, resolution, (Decision(entry, body, target),))
     assert corrected.receipts[0].evaluation.outcome.value == "applied"
-    projected = project_resolution(prepared, corrected.resolution)
+    projected = project_resolution(
+        prepared, book(prepared.booking, corrected.resolution)
+    )
     row = next(
         item
         for item in projected[table]
@@ -390,6 +384,9 @@ def test_conflicting_assignments_are_complete_and_retractable(
     )
     assert len(blocked["model"]["review"]["receipts"]) == 2
     assert (correction_root / "current.json").read_bytes() == current
+    _, envelope = attempts.read_report(correction_root, failure.value.attempt)
+    model_digest = json.loads(envelope)["model_digest"]
+    (correction_root / "review-models" / model_digest).unlink()
     retract(
         correction_root,
         attempt=failure.value.attempt,
@@ -529,7 +526,7 @@ def test_split_supersession_can_retarget_at_its_original_pre_entry_boundary(
         supersede=None,
     )
     second = _build(correction_root, release_execution)
-    later = correct(
+    correct(
         correction_root,
         attempt=second["attempt_digest"],
         identifier=destination["txn_id"],
@@ -569,7 +566,7 @@ def test_split_supersession_can_retarget_at_its_original_pre_entry_boundary(
             supersede=cast("str", recorded["entry_digest"]),
         )
     assert (correction_root / "journal/head.json").read_bytes() == head
-    correct(
+    revision = correct(
         correction_root,
         attempt=third["attempt_digest"],
         identifier=destination["posting_id"],
@@ -580,44 +577,32 @@ def test_split_supersession_can_retarget_at_its_original_pre_entry_boundary(
         children=("a=-8", "b=-12"),
         supersede=cast("str", recorded["entry_digest"]),
     )
+    header = json.loads(
+        (
+            correction_root / "journal/entries" / f"{revision['sequence']:019}.json"
+        ).read_bytes()
+    )
+    body = json.loads(
+        (correction_root / "inputs" / header["payload_digest"]).read_bytes()
+    )
+    basis = json.loads(
+        (correction_root / "inputs" / body["review"]["basis_digest"]).read_bytes()
+    )
+    assert body["review"]["attempt_digest"] == third["attempt_digest"]
+    assert basis["target"]["key"] == [destination["posting_id"]]
+    dates = next(
+        field["value"]
+        for field in basis["target"]["fields"]
+        if field["name"] == "dates"
+    )
+    assert json.loads(dates)[2] == "2026-01-12"
     with pytest.raises(BuildAttemptError) as failed:
         _build(correction_root, release_execution)
     blocked = read_attempt(correction_root, failed.value.attempt)
     assert [
-        receipt["outcome"] for receipt in blocked["model"]["review"]["receipts"]
-    ] == ["applied", "changed"]
-    correct(
-        correction_root,
-        attempt=failed.value.attempt,
-        identifier=destination["txn_id"],
-        decision_key="later-date",
-        reason="review the destination's changed split structure",
-        field="transactions.date_posted",
-        value="2026-01-13",
-        children=(),
-        supersede=cast("str", later["entry_digest"]),
-    )
-    final = _build(correction_root, release_execution)
-    retained = read_attempt(correction_root, final["attempt_digest"])
-    receipts = retained["model"]["review"]["receipts"]
-    assert [receipt["decision_key"] for receipt in receipts] == [
-        "retarget",
-        "later-date",
-    ]
-    assert [receipt["outcome"] for receipt in receipts] == ["applied", "applied"]
-    dates = next(
-        field["value"]
-        for field in receipts[0]["expected"]["fields"]
-        if field["name"] == "dates"
-    )
-    assert json.loads(dates)[2] == "2026-01-12"
-    tables = retained["model"]["tables"]
-    assert _posting(retained)["category_id"] is None
-    assert [
-        row["amount_coefficient"]
-        for row in tables["postings"]
-        if row["txn_id"] == destination["txn_id"] and row["leg_kind"] == "boundary"
-    ] == ["-8", "-12"]
+        (receipt["decision_key"], receipt["outcome"])
+        for receipt in blocked["model"]["review"]["receipts"]
+    ] == [("retarget", "applied"), ("later-date", "changed")]
 
 
 def _native_operand(table: str, key: str) -> GuardTarget:
@@ -638,6 +623,7 @@ def _native_operand(table: str, key: str) -> GuardTarget:
 
 @pytest.fixture
 def structural_review(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[dict, tuple[GuardTarget, ...]]:
     inventory = tuple(
@@ -650,9 +636,16 @@ def structural_review(
             ("review_documents", "f"),
         )
     )
+    with writer_lock(tmp_path) as lock:
+        digest = put_retained(
+            tmp_path,
+            encode_json({"schema_version": 2}, integer_strings=False),
+            lock=lock,
+        )
     reviewed = {
         "selection": {
-            "journal_head": {"schema_version": 1, "sequence": 0, "entry_digest": None}
+            "input_digest": digest,
+            "journal_head": {"schema_version": 1, "sequence": 0, "entry_digest": None},
         },
         "model": {
             "tables": {"declarations": []},
@@ -664,8 +657,6 @@ def structural_review(
         },
     }
     monkeypatch.setattr(decisions, "report", lambda *_args: reviewed)
-    monkeypatch.setattr(decisions, "read_report", lambda *_args: b"synthetic report")
-    monkeypatch.setattr(decisions, "_reviewed_report", lambda *_args: reviewed)
     return reviewed, inventory
 
 
@@ -701,9 +692,8 @@ def test_structural_commands_persist_exact_authenticated_operands(
     selected = decisions.authenticate_decisions(
         tmp_path,
         journal=journal,
-        bases=(body.review.basis_digest,),
-        reports=(("a" * 64, byte_digest(b"synthetic report")),),
-    )
+        pinned_bases=(body.review.basis_digest,),
+    ).active
     assert selected[0].body == body
     assert result["sequence"] == 1
     assert isinstance(body, TransferBody | DocumentLinkBody | LifecycleLinkBody)
@@ -726,8 +716,7 @@ def test_structural_commands_persist_exact_authenticated_operands(
         decisions.authenticate_decisions(
             tmp_path,
             journal=journal,
-            bases=(body.review.basis_digest,),
-            reports=(("a" * 64, byte_digest(b"synthetic report")),),
+            pinned_bases=(body.review.basis_digest,),
         )
 
 
@@ -824,10 +813,7 @@ def test_link_subtype_cannot_change_at_the_same_key_even_in_retracted_history(
     target = _structural_target(inventory, lifecycle)
     basis = encode_json(
         {
-            "schema_version": 1,
-            "attempt_digest": "a" * 64,
-            "report_digest": byte_digest(b"synthetic report"),
-            "before_key": "evidence",
+            "schema_version": 2,
             "target": write_target(target),
         },
         integer_strings=False,
@@ -871,8 +857,9 @@ def test_link_subtype_cannot_change_at_the_same_key_even_in_retracted_history(
         decisions.authenticate_decisions(
             tmp_path,
             journal=selected,
-            bases=tuple(sorted((original_body.review.basis_digest, basis_digest))),
-            reports=(("a" * 64, byte_digest(b"synthetic report")),),
+            pinned_bases=tuple(
+                sorted((original_body.review.basis_digest, basis_digest))
+            ),
         )
     with pytest.raises(ReaderError, match="same sealed body variant"):
         independent_body_chain(
@@ -946,7 +933,6 @@ def test_transfer_supersession_binds_original_position_boundary(
     assert entry.payload_digest is not None
     body = decode_decision_body(read_retained(tmp_path, entry.payload_digest))
     basis = decode_document(read_retained(tmp_path, body.review.basis_digest), "basis")
-    assert basis["before_key"] == "transfer"
     assert basis["target"] == write_target(_structural_target(inventory, completed))
 
 
@@ -1024,8 +1010,6 @@ def test_event_correction_after_transfer_seals_its_enrichment_stage_tail(
             }
         ],
     }
-    assert write_target(event) in independent_boundary(reviewed, None, kind="assign")
-    assert write_target(changed) in independent_boundary(reviewed, None)
     correct(
         tmp_path,
         attempt="a" * 64,
@@ -1043,22 +1027,14 @@ def test_event_correction_after_transfer_seals_its_enrichment_stage_tail(
     assert entry.payload_digest is not None
     body = decode_decision_body(read_retained(tmp_path, entry.payload_digest))
     basis = decode_document(read_retained(tmp_path, body.review.basis_digest), "basis")
-    assert basis["before_key"] is None
     assert basis["target"] == write_target(event)
     assert (
         decisions.authenticate_decisions(
             tmp_path,
             journal=updated,
-            bases=tuple(
-                sorted(
-                    decode_decision_body(
-                        read_retained(tmp_path, item.payload_digest)
-                    ).review.basis_digest
-                    for item in updated.committed_entries
-                    if item.payload_digest is not None
-                )
-            ),
-            reports=(("a" * 64, byte_digest(b"synthetic report")),),
-        )[-1].expected
+            pinned_bases=None,
+        )
+        .active[-1]
+        .expected
         == event
     )

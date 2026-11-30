@@ -386,7 +386,18 @@
         "book_steps",
         "book_step_dependencies"
       ],
-      "implementation": null
+      "implementation": "book"
+    },
+    {
+      "name": "commutativity",
+      "owner": "domain",
+      "tables": [
+        "book_steps",
+        "book_step_dependencies",
+        "positions",
+        "postings"
+      ],
+      "implementation": "book"
     },
     {
       "name": "action_eligible_slice_completeness",

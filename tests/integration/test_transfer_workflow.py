@@ -8,13 +8,11 @@ from tests.integration.conformance.attempt_reader import read_attempt
 from tests.integration.conformance.corpus import approved_schemas
 from tests.integration.conformance.reader import read_snapshot, replay_rows
 
-from jbt.artifacts.reader import read_pinned
 from jbt.domain.canonical import encode_json
 from jbt.runtime.decisions import (
     DocumentLinkRequest,
     LifecycleLinkRequest,
     TransferRequest,
-    correct,
     decide,
 )
 from jbt.runtime.worker import build, verify
@@ -127,16 +125,16 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
     project["configuration"]["as_of"] = "2026-03-01"
     (root / "project.json").write_bytes(encode_json(project, integer_strings=False))
 
-    def run() -> tuple[BuildReport, dict]:
-        result = build(
+    def run() -> BuildReport:
+        return build(
             root,
             project="project.json",
             execution=release_execution,
             comparison_baseline=None,
         )
-        return result, read_attempt(root, result["attempt_digest"])
 
-    initial, before = run()
+    initial = run()
+    before = read_attempt(root, initial["attempt_digest"])
     tables = before["model"]["tables"]
     transactions = {row["txn_id"]: row for row in tables["transactions"]}
     outgoing = next(
@@ -162,7 +160,8 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         request=TransferRequest((outgoing["posting_id"],), (), "USD"),
         supersede=None,
     )
-    departed, in_transit = run()
+    departed = run()
+    in_transit = read_attempt(root, departed["attempt_digest"])
     one_sided = in_transit["model"]["tables"]
     assert not [row for row in one_sided["links"] if row["link_kind"] == "transfer"]
     transit = next(
@@ -181,7 +180,8 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         ),
         supersede="card-payment",
     )
-    completed, after = run()
+    completed = run()
+    after = read_attempt(root, completed["attempt_digest"])
     transfer = [
         row
         for row in after["model"]["tables"]["links"]
@@ -208,7 +208,7 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         request=DocumentLinkRequest(purchase["txn_id"], (receipt.object_digest,)),
         supersede=None,
     )
-    documented, _ = run()
+    documented = run()
     failed = next(
         row for row in transactions.values() if row["event_state"] == "cancelled"
     )
@@ -225,45 +225,28 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         request=LifecycleLinkRequest(failed["txn_id"], fee["txn_id"]),
         supersede=None,
     )
-    linked_result, linked = run()
+    final = run()
+    linked = read_attempt(root, final["attempt_digest"])
     assert {row["link_kind"] for row in linked["model"]["tables"]["links"]} == {
         "transfer",
         "document",
         "lifecycle",
     }
-    correct(
-        root,
-        attempt=linked_result["attempt_digest"],
-        identifier=outgoing["txn_id"],
-        decision_key="payment-narration",
-        reason="Reviewed description after the transfer was linked",
-        field="transactions.narration",
-        value="Synthetic card payment",
-        children=(),
-        supersede=None,
-    )
-    final, corrected = run()
     assert all(
         receipt["outcome"] == "applied"
-        for receipt in corrected["model"]["review"]["receipts"]
+        for receipt in linked["model"]["review"]["receipts"]
     )
-    pinned = read_pinned(root, final["descriptor_digest"])
-    assert pinned.descriptor_digest == final["descriptor_digest"]
-    ledger = next(
-        payload.decode()
-        for path, payload in pinned.outputs.items()
-        if path.endswith(".beancount")
+    generation = root / final["generation"]
+    independent = read_snapshot(
+        generation,
+        descriptor_digest=final["descriptor_digest"],
+        expected_schema_digests=approved_schemas(),
     )
+    ledger = (generation / "ledger.beancount").read_text(encoding="utf-8")
     assert "Assets:Transfers:Transit" in ledger
     assert receipt.object_digest in ledger
     assert "receipt.txt" not in ledger
-    report = json.loads(
-        next(
-            payload
-            for path, payload in pinned.outputs.items()
-            if path.endswith("summary.json")
-        )
-    )
+    report = json.loads((generation / "summary.json").read_bytes())
     assert [
         (row["month"], row["closing"]["coefficient"])
         for row in report["transit_balances"]
@@ -273,15 +256,15 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
     }
     assert positions["cash"] == "93"
     assert positions["card-cash"] == "6"
-    manifest = pinned.manifest
+    manifest = independent.manifest
+    ordering_checks = [
+        check for check in manifest["checks"] if check["check_kind"] == "commutativity"
+    ]
+    assert any(len(check["scope"]) > 1 for check in ordering_checks)
+    assert all(check["status"] == "pass" for check in ordering_checks)
     assert receipt.object_digest in {
         item["object_id"] for item in manifest["recovery_set"]["vault_objects"]
     }
-    independent = read_snapshot(
-        root / "generations" / final["descriptor_digest"],
-        descriptor_digest=final["descriptor_digest"],
-        expected_schema_digests=approved_schemas(),
-    )
     replayed = replay_rows(independent.tables, entity="invented-owner")
     assert {
         position: amount

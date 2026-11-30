@@ -36,16 +36,12 @@ from tests.integration.conformance.reader import (
     validate_json,
     validate_rows,
 )
+from tests.jbt.artifacts.snapshot_inputs import SnapshotInput, assemble_snapshot
 
 from jbt.artifacts.execution import ExecutionFacts, Producer
 from jbt.artifacts.parquet import Compression, WriterSettings, write_table
 from jbt.artifacts.reader import read_snapshot as read_production_snapshot
-from jbt.artifacts.snapshot import (
-    BuildInput,
-    OutputPayload,
-    SnapshotInput,
-    assemble_snapshot,
-)
+from jbt.artifacts.snapshot import BuildInput, OutputPayload
 from jbt.contracts.catalog import catalog, tabular_schema
 from jbt.contracts.primitives import ContractError
 
@@ -2192,6 +2188,8 @@ def test_rechecks_semantics_after_mechanical_checksums_are_recomputed(
     mutated_digest = _rehash_mechanical_checksums(
         artifact_root, snapshot, table="postings"
     )
+    with pytest.raises(ContractError, match=r"primary_key_unique.*postings"):
+        read_production_snapshot(artifact_root, mutated_digest)
     with pytest.raises(ReaderError, match="duplicate key: postings"):
         read_snapshot(
             artifact_root,

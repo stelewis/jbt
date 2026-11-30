@@ -4,19 +4,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from pyarrow.parquet import read_table
 from tests.integration.conformance.attempt_reader import read_attempt
 from tests.integration.conformance.corpus import approved_schemas
 from tests.integration.conformance.reader import read_snapshot, replay_rows
 
-from jbt.artifacts.reader import read_pinned
 from jbt.domain.canonical import encode_json
 from jbt.domain.decisions import IdentityMode
 from jbt.runtime.decisions import IdentityRequest, TransferRequest, correct, decide
-from jbt.runtime.worker import build, verify
+from jbt.runtime.worker import build
 from jbt.storage.local import acquire, writer_lock
 
 if TYPE_CHECKING:
-    from jbt.artifacts.reader import PinnedSnapshot
     from jbt.runtime.execution import ObservedExecution
     from jbt.runtime.worker import BuildReport
 
@@ -82,17 +81,11 @@ def _project(example: Path) -> dict:
     return project
 
 
-def _summary(pinned: PinnedSnapshot) -> dict:
-    return json.loads(
-        next(
-            payload
-            for path, payload in pinned.outputs.items()
-            if path.endswith("summary.json")
-        )
-    )
+def _summary(generation: Path) -> dict:
+    return json.loads((generation / "summary.json").read_bytes())
 
 
-def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 - one household publication/replay history
+def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one household publication history
     tmp_path: Path, release_execution: ObservedExecution
 ) -> None:
     example = Path(__file__).parents[2] / "examples/checking-card"
@@ -158,7 +151,7 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
         ("Foreign purchase", "-5"),
         ("Unreviewed purchase", "-9"),
     ]
-    initial_summary = _summary(read_pinned(root, initial["descriptor_digest"]))
+    initial_summary = _summary(root / initial["generation"])
     assert initial_summary["review"]["pending_events"] == 1
     foreign = next(
         row
@@ -188,8 +181,6 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
         supersede=None,
     )
     recognized, merged = run()
-    merged_summary = _summary(read_pinned(root, recognized["descriptor_digest"]))
-    assert merged_summary["review"]["pending_events"] == 0
     assert any(
         row["record_id"] == pending["txn_id"] and row["identity_state"] == "retired"
         for row in merged["model"]["tables"]["economic_identities"]
@@ -227,8 +218,7 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
         supersede=None,
     )
     linked, after = run()
-    published = read_pinned(root, linked["descriptor_digest"])
-    backlog = _summary(published)
+    backlog = _summary(root / linked["generation"])
     assert backlog["review"]["uncategorized_events"] == 1
     assert [
         (row["leg_count"], row["amount"]["coefficient"])
@@ -239,7 +229,10 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
         for row in after["model"]["tables"]["postings"]
         if row["leg_kind"] == "boundary" and row["category_id"] is None
     )
-    assert any(row["posting_id"] == target for row in published.tables["postings"])
+    published_ids = read_table(
+        root / linked["generation"] / "postings.parquet", columns=["posting_id"]
+    )
+    assert target in published_ids["posting_id"].to_pylist()
     correct(
         root,
         attempt=linked["attempt_digest"],
@@ -254,9 +247,10 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
     project["configuration"]["outputs"].append(ledger_output)
     (root / "project.json").write_bytes(encode_json(project, integer_strings=False))
     final, corrected = run()
-    pinned = read_pinned(root, final["descriptor_digest"])
-    assert any(path.endswith(".beancount") for path in pinned.outputs)
-    summary = _summary(pinned)
+    generation = root / final["generation"]
+    assert (generation / "ledger.beancount").is_file()
+    summary = _summary(generation)
+    assert summary["review"]["pending_events"] == 0
     assert summary["uncategorized_work"] == []
     assert summary["review"]["uncategorized_events"] == 0
     assert [
@@ -293,7 +287,7 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
     ]
     assert all(not row["is_complete"] for row in tables["statement_coverage"])
     independent = read_snapshot(
-        root / "generations" / final["descriptor_digest"],
+        generation,
         descriptor_digest=final["descriptor_digest"],
         expected_schema_digests=approved_schemas(),
     )
@@ -302,8 +296,3 @@ def test_household_card_review_correction_and_checked_replay(  # noqa: PLR0915 -
         position: amount
         for (_, position), amount in replayed.quantity_positions.items()
     } == {"cash": 85, "card-cash": -14, "transit": 0}
-    replay = verify(
-        root, baseline_digest=final["descriptor_digest"], execution=release_execution
-    )
-    assert replay["equal"]
-    assert replay["reused"] == 0

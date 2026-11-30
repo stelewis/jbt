@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING
 
 from jbt.artifacts.attempt import (
+    ModelPayload,
     decode_review_report,
     read_target,
     review_boundary,
@@ -20,9 +22,11 @@ from jbt.contracts.declarations import field_registry
 from jbt.contracts.primitives import ContractError, require
 from jbt.domain.canonical import JsonValue, encode_json
 from jbt.domain.decisions import (
+    ActionSettlementBody,
     AssignBody,
     Assignment,
     AssignmentDateRole,
+    Body,
     DocumentLinkBody,
     EventDateAssignment,
     EventReviewAssignment,
@@ -37,6 +41,9 @@ from jbt.domain.decisions import (
     LegDateAssignment,
     LegReviewRef,
     LifecycleLinkBody,
+    LotSelectionBody,
+    LotSlice,
+    OrderBody,
     ReviewBasisRef,
     SplitBody,
     SplitChild,
@@ -52,18 +59,19 @@ from jbt.domain.journal import (
     DecisionKind,
     DecisionStage,
     JournalEntry,
+    JournalHead,
     JournalOperation,
     entry_digest,
 )
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, FactKind, ReviewState
-from jbt.domain.review import compound_candidates, compound_references, compound_target
+from jbt.domain.review import compound_references, compound_target
 from jbt.domain.time import DateMode, LegDate
 from jbt.model.corrections import Decision
-from jbt.runtime.inputs import capture_journal, retained_journal_heads
+from jbt.runtime.inputs import require_snapshot_version
 from jbt.runtime.project import document, objects, strings, text
-from jbt.storage.attempts import read_report
-from jbt.storage.journal import append_journal
+from jbt.storage.attempts import read_model, read_report, selections
+from jbt.storage.journal import append_journal, initialize_journal, read_journal
 from jbt.storage.local import put_retained, read_retained, writer_lock
 
 if TYPE_CHECKING:
@@ -72,9 +80,45 @@ if TYPE_CHECKING:
 
     from jbt.domain.guards import GuardTarget
     from jbt.domain.journal import JournalSelection
-    from jbt.runtime.inputs import InputSnapshot
+    from jbt.storage.local import WriterLock
 
 _MINIMUM_ID_PREFIX = 12
+_BASIS_SCHEMA_VERSION = 2
+
+
+def retained_journal_heads(root: Path, *, lock: WriterLock) -> tuple[JournalHead, ...]:
+    """Return all applicable journal heads from immutable attempt witnesses."""
+    heads = []
+    for payload in selections(root, lock=lock):
+        journal = document(decode_document(payload, "attempt"))["journal"]
+        if journal is not None:
+            heads.append(
+                decode_head(
+                    encode_json(document(journal)["head"], integer_strings=False)
+                )
+            )
+    return tuple(heads)
+
+
+def capture_journal(root: Path, *, lock: WriterLock) -> JournalSelection:
+    """Check the live commit against every immutable earlier attempt witness."""
+    retained = retained_journal_heads(root, lock=lock)
+    return _select_live_journal(root, retained, lock=lock)
+
+
+def _select_live_journal(
+    root: Path, retained: tuple[JournalHead, ...], *, lock: WriterLock
+) -> JournalSelection:
+    from jbt.storage.local import _directory, _require_lock  # noqa: PLC0415
+
+    try:
+        directory = _directory(_require_lock(root, lock), "journal")
+    except FileNotFoundError:
+        require(not retained, "journal_lost", "journal")
+        initialize_journal(root, lock=lock)
+    else:
+        os.close(directory)
+    return read_journal(root, head=None, retained_heads=retained)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,22 +168,45 @@ class LifecycleLinkRequest:
     fee: str
 
 
+@dataclass(frozen=True, slots=True)
+class ActionSettlementRequest:
+    """Rendered action event and settling cash posting."""
+
+    action: str
+    cash: str
+
+
+@dataclass(frozen=True, slots=True)
+class OrderRequest:
+    """Rendered step addresses in the reviewed direction."""
+
+    before: str
+    after: str
+
+
+@dataclass(frozen=True, slots=True)
+class LotSelectionRequest:
+    """Rendered posting and ordered position, lot, units operands."""
+
+    target: str
+    slices: tuple[tuple[str, str, str], ...]
+
+
 type DecisionRequest = (
     IdentityRequest
     | RevisionRequest
     | TransferRequest
     | DocumentLinkRequest
     | LifecycleLinkRequest
+    | ActionSettlementRequest
+    | OrderRequest
+    | LotSelectionRequest
 )
 
 
-def report(root: Path, attempt: str) -> dict[str, JsonValue]:
-    """Read the interpretation the caller actually selected, without rerunning."""
-    return _reviewed_report(root, attempt, byte_digest(read_report(root, attempt)))
-
-
-def _reviewed_report(root: Path, attempt: str, digest: str) -> dict[str, JsonValue]:
-    result = document(decode_review_report(read_retained(root, digest)))
+def _report_envelope(root: Path, attempt: str) -> dict[str, JsonValue]:
+    _, payload = read_report(root, attempt)
+    result = document(decode_review_report(payload))
     require(result["attempt_digest"] == attempt, "attempt_report_lineage", "review")
     witness = document(decode_document(read_retained(root, attempt), "attempt.witness"))
     require(
@@ -147,6 +214,17 @@ def _reviewed_report(root: Path, attempt: str, digest: str) -> dict[str, JsonVal
         "attempt_input_lineage",
         "review",
     )
+    return result
+
+
+def report(root: Path, attempt: str) -> dict[str, JsonValue]:
+    """Read the interpretation the caller actually selected, without rerunning."""
+    result = _report_envelope(root, attempt)
+    model_digest = result.pop("model_digest")
+    result["model"] = None
+    if model_digest is not None:
+        model_bytes = read_model(root, text(model_digest, "model_digest"))
+        result["model"] = document(ModelPayload(model_bytes).document)
     return result
 
 
@@ -186,7 +264,15 @@ def _boundary(
             ),
             None,
         )
-    return review_boundary(model["review"], key)
+    boundary = review_boundary(model["review"], key)
+    if stage is not None and stage < DecisionStage.BOOK:
+        return tuple(
+            target
+            for target in boundary
+            if target.reference.table.value
+            not in {"review_steps", "review_lot_selections"}
+        )
+    return boundary
 
 
 def _selected_target(
@@ -208,37 +294,53 @@ def _selected_target(
     )
 
 
-def selected_decisions(root: Path, snapshot: InputSnapshot) -> tuple[Decision, ...]:
-    """Authenticate all committed bodies and bases from captured immutable refs."""
-    return authenticate_decisions(
-        root,
-        journal=snapshot.journal,
-        bases=snapshot.journal_bases,
-        reports=snapshot.journal_reports,
+@dataclass(frozen=True, slots=True)
+class AuthenticatedDecisions:
+    """Verified journal evidence and decisions in logical execution order."""
+
+    basis_digests: tuple[str, ...]
+    active: tuple[Decision, ...]
+
+
+def _require_basis_binding(body: Body, target: GuardTarget) -> None:
+    require(target.active, "decision_basis_inactive", "journal")
+    if isinstance(body, AssignBody | SplitBody):
+        reference = body.target if isinstance(body, AssignBody) else body.parent
+        require(
+            target.reference == reference.guard_reference,
+            "decision_basis_target_mismatch",
+            "journal",
+        )
+    else:
+        require(
+            target.reference.entity == body.entity
+            and compound_references(target) == structural_references(body),
+            "decision_basis_operands",
+            "journal",
+        )
+
+
+def _read_basis(root: Path, digest: str) -> GuardTarget:
+    basis = decode_document(read_retained(root, digest), "basis")
+    require(
+        set(basis) == {"schema_version", "target"}
+        and type(basis["schema_version"]) is int
+        and basis["schema_version"] == _BASIS_SCHEMA_VERSION,
+        "decision_basis_schema",
+        "journal",
     )
+    return read_target(basis["target"])
 
 
 def authenticate_decisions(
     root: Path,
     *,
     journal: JournalSelection,
-    bases: tuple[str, ...],
-    reports: tuple[tuple[str, str], ...],
-) -> tuple[Decision, ...]:
-    """Bind every reviewed boundary to its captured immutable report role."""
-    references = dict(reports)
-    require(
-        reports == tuple(sorted(references.items()))
-        and set(references)
-        == {entry.reviewed_attempt_digest for entry in journal.committed_entries},
-        "decision_report_inventory",
-        "journal",
-    )
-    reviewed_reports = {
-        attempt: _reviewed_report(root, attempt, digest) for attempt, digest in reports
-    }
+    pinned_bases: tuple[str, ...] | None,
+) -> AuthenticatedDecisions:
+    """Load sealed decisions without consulting their original reports."""
     decoded: dict[str, Decision] = {}
-    selected_bases: set[str] = set()
+    bases: dict[str, GuardTarget] = {}
     for entry in journal.committed_entries:
         if entry.payload_digest is None:
             continue
@@ -257,55 +359,23 @@ def authenticate_decisions(
                 "decision_variant_mismatch",
                 "journal",
             )
-        selected_bases.add(body.review.basis_digest)
-        basis = document(
-            decode_document(read_retained(root, body.review.basis_digest), "basis")
-        )
-        require(
-            set(basis)
-            == {
-                "schema_version",
-                "attempt_digest",
-                "report_digest",
-                "before_key",
-                "target",
-            }
-            and type(basis["schema_version"]) is int
-            and basis["schema_version"] == 1
-            and basis["attempt_digest"] == entry.reviewed_attempt_digest,
-            "decision_basis_binding",
-            "journal",
-        )
-        require(
-            basis["report_digest"] == references[entry.reviewed_attempt_digest],
-            "decision_report_binding",
-            "journal",
-        )
-        reviewed = reviewed_reports[entry.reviewed_attempt_digest]
-        key = basis["before_key"]
-        key = None if key is None else text(key, "decision_boundary")
-        target = read_target(basis["target"])
-        if not isinstance(body, AssignBody | SplitBody):
-            require(
-                compound_references(target) == structural_references(body),
-                "decision_basis_operands",
-                "journal",
-            )
-        boundary = _boundary(reviewed, key, stage=decision_kind(body).stage)
-        candidates = (
-            compound_candidates(target, boundary)
-            if target.reference.table.value == "review_merge"
-            else tuple(item for item in boundary if item.reference == target.reference)
-        )
-        require(
-            len(candidates) == 1 and candidates[0] == target and target.active,
-            "decision_basis_not_reviewed",
-            "journal",
-        )
+        digest = body.review.basis_digest
+        if digest not in bases:
+            bases[digest] = _read_basis(root, digest)
+        target = bases[digest]
+        _require_basis_binding(body, target)
         decoded[entry_digest(entry)] = Decision(entry, body, target)
-    require(selected_bases == set(bases), "decision_basis_inventory", "journal")
-    return tuple(
-        decoded[entry_digest(active.entry)] for active in journal.active_decisions
+    basis_digests = tuple(sorted(bases))
+    require(
+        pinned_bases is None or basis_digests == pinned_bases,
+        "decision_basis_inventory",
+        "journal",
+    )
+    return AuthenticatedDecisions(
+        basis_digests,
+        tuple(
+            decoded[entry_digest(active.entry)] for active in journal.active_decisions
+        ),
     )
 
 
@@ -314,7 +384,15 @@ def show(root: Path, *, attempt: str, identifier: str | None) -> dict[str, objec
     retained = report(root, attempt)
     if identifier is None:
         return dict(retained)
-    candidates = _selected_target(_boundary(retained, None), identifier)
+    boundary = _boundary(retained, None)
+    candidates = _selected_target(
+        tuple(
+            target
+            for target in boundary
+            if target.reference.table.value != "review_lot_selections"
+        ),
+        identifier,
+    )
     identifier = str(candidates[0].reference.key[0])
     model = document(retained["model"])
     tables = document(model["tables"])
@@ -377,16 +455,25 @@ def show(root: Path, *, attempt: str, identifier: str | None) -> dict[str, objec
         for row in provenance
         if row["evidence_kind"] == "declaration"
     }
-    journal = [
-        (digest, decode_document(read_retained(root, digest), "journal.entry"))
-        for digest in strings(
-            document(retained["selection"])["journal_headers"], "headers"
-        )
-    ]
+    journal = _review_journal(root, retained)
     return {
         "attempt_digest": attempt,
         "targets": [write_target(item) for item in candidates],
         "findings": model["findings"],
+        "inventory_issues": [
+            row
+            for row in objects(model["inventory_issues"], "inventory_issues")
+            if row["event_id"] == event_identifier
+        ],
+        "booking_targets": [
+            write_target(target)
+            for target in boundary
+            if target.reference.table.value in {"review_steps", "review_lot_selections"}
+            and any(
+                field.name == "parent" and field.value == event_identifier
+                for field in target.fields
+            )
+        ],
         "review": {
             **document(model["review"]),
             "rules": [
@@ -545,6 +632,18 @@ def _structural_target(
             (("review_events", "review_legs"), request.target),
             *((("review_documents",), value) for value in request.documents),
         )
+    elif isinstance(request, OrderRequest):
+        addresses = (
+            (("review_steps",), request.before),
+            (("review_steps",), request.after),
+        )
+    elif isinstance(request, LotSelectionRequest):
+        addresses = ((("review_lot_selections",), request.target),)
+    elif isinstance(request, ActionSettlementRequest):
+        addresses = (
+            (("review_events",), request.action),
+            (("review_legs",), request.cash),
+        )
     else:
         addresses = tuple(
             (("review_events",), value) for value in (request.attempt, request.fee)
@@ -580,6 +679,35 @@ def _structural_body(
     def identifier(table: str, value: str) -> str:
         return str(_operand(boundary, (table,), value).reference.key[0])
 
+    if isinstance(request, OrderRequest):
+        return OrderBody(
+            entity,
+            reviewed,
+            RecordId(
+                entity, RecordKind.STEP, identifier("review_steps", request.before)
+            ),
+            RecordId(
+                entity, RecordKind.STEP, identifier("review_steps", request.after)
+            ),
+        )
+    if isinstance(request, LotSelectionRequest):
+        return LotSelectionBody(
+            entity,
+            reviewed,
+            RecordId(
+                entity,
+                RecordKind.LEG,
+                identifier("review_lot_selections", request.target),
+            ),
+            tuple(
+                LotSlice(
+                    SemanticKey(position),
+                    RecordId(entity, RecordKind.LOT, lot),
+                    ExactDecimal.parse(units),
+                )
+                for position, lot, units in request.slices
+            ),
+        )
     if isinstance(request, TransferRequest):
 
         def legs(values: tuple[str, ...]) -> tuple[RecordId, ...]:
@@ -615,6 +743,23 @@ def _structural_body(
             tuple(
                 sorted(
                     identifier("review_documents", value) for value in request.documents
+                )
+            ),
+        )
+    if isinstance(request, ActionSettlementRequest):
+        return ActionSettlementBody(
+            entity,
+            reviewed,
+            EventReviewRef(
+                RecordId(
+                    entity,
+                    RecordKind.EVENT,
+                    identifier("review_events", request.action),
+                )
+            ),
+            LegReviewRef(
+                RecordId(
+                    entity, RecordKind.LEG, identifier("review_legs", request.cash)
                 )
             ),
         )
@@ -750,6 +895,34 @@ def _correction_body(  # noqa: PLR0913 - exact operation and reviewed target
     return AssignBody(entity, reviewed, reference, (assignment,))
 
 
+def _selected_input(root: Path, retained: Mapping[str, object]) -> dict[str, object]:
+    digest = text(document(retained["selection"])["input_digest"], "input_digest")
+    selected = decode_document(read_retained(root, digest), "inputs")
+    require_snapshot_version(selected)
+    return selected
+
+
+def _review_journal(
+    root: Path, retained: Mapping[str, object]
+) -> list[tuple[str, dict[str, object]]]:
+    journal = document(_selected_input(root, retained)["journal"])
+    return [
+        (digest, decode_document(read_retained(root, digest), "journal.entry"))
+        for digest in strings(journal["headers"], "headers")
+    ]
+
+
+def _append_head(root: Path, retained: Mapping[str, object]) -> JournalHead:
+    selection = document(retained["selection"])
+    require(
+        selection["journal_head"] is not None,
+        "attempt_has_no_journal_selection",
+        "review",
+    )
+    _selected_input(root, retained)
+    return decode_head(encode_json(selection["journal_head"], integer_strings=False))
+
+
 def _record(  # noqa: PLR0913 - explicit guarded command transaction
     root: Path,
     *,
@@ -772,13 +945,10 @@ def _record(  # noqa: PLR0913 - explicit guarded command transaction
         "correct",
     )
     key = SemanticKey(decision_key)
-    expected_head = decode_head(
-        encode_json(
-            document(retained["selection"])["journal_head"], integer_strings=False
-        )
-    )
     with writer_lock(root) as lock:
-        journal = capture_journal(root, lock=lock)
+        expected_head = _append_head(root, retained)
+        retained_heads = retained_journal_heads(root, lock=lock)
+        journal = _select_live_journal(root, retained_heads, lock=lock)
         require(journal.head == expected_head, "review_head_stale", "correct")
         active = tuple(
             item.entry for item in journal.active_decisions if item.entry.key == key
@@ -810,6 +980,8 @@ def _record(  # noqa: PLR0913 - explicit guarded command transaction
             if request is None
             else DecisionStage.MERGE
             if isinstance(request, IdentityRequest | RevisionRequest)
+            else DecisionStage.BOOK
+            if isinstance(request, OrderRequest | LotSelectionRequest)
             else DecisionStage.LINK
         )
         boundary = _boundary(retained, key.value if supersede else None, stage=stage)
@@ -828,15 +1000,7 @@ def _record(  # noqa: PLR0913 - explicit guarded command transaction
         require(
             all(
                 row["declaration_key"] != key.value
-                or row["declaration_kind"]
-                in {
-                    "assign",
-                    "split",
-                    "identity",
-                    "statement_revision",
-                    "transfer",
-                    "link",
-                }
+                or row["declaration_kind"] in {kind.value for kind in DecisionKind}
                 for row in objects(tables["declarations"], "declarations")
             ),
             "decision_key_reserved",
@@ -844,10 +1008,7 @@ def _record(  # noqa: PLR0913 - explicit guarded command transaction
         )
         entity = target.reference.entity
         basis = {
-            "schema_version": 1,
-            "attempt_digest": attempt,
-            "report_digest": byte_digest(read_report(root, attempt)),
-            "before_key": key.value if supersede else None,
+            "schema_version": _BASIS_SCHEMA_VERSION,
             "target": write_target(target),
         }
         basis_payload = encode_json(basis, integer_strings=False)
@@ -855,15 +1016,11 @@ def _record(  # noqa: PLR0913 - explicit guarded command transaction
         reviewed = ReviewBasisRef(attempt, basis_digest)
         if request is not None:
             body = _structural_body(boundary, request, reviewed, target)
-            require(
-                compound_references(target) == structural_references(body),
-                "decision_basis_operands",
-                "decide",
-            )
         else:
             body = _correction_body(
                 target, reviewed, tables, field=field, value=value, children=children
             )
+        _require_basis_binding(body, target)
         if supersede:
             prior_body = decode_decision_body(
                 read_retained(root, text(active[0].payload_digest, "payload_digest"))
@@ -892,7 +1049,7 @@ def _record(  # noqa: PLR0913 - explicit guarded command transaction
             root,
             entry,
             expected_head=expected_head,
-            retained_heads=retained_journal_heads(root, lock=lock),
+            retained_heads=retained_heads,
             lock=lock,
         )
     return {
@@ -959,19 +1116,11 @@ def retract(
 ) -> dict[str, object]:
     """Disable the active revision without removing events or custody bytes."""
     require(bool(reason), "nonempty_reason_required", "retract")
-    retained = report(root, attempt)
-    require(
-        document(retained["selection"])["journal_head"] is not None,
-        "attempt_has_no_journal_selection",
-        "retract",
-    )
-    expected_head = decode_head(
-        encode_json(
-            document(retained["selection"])["journal_head"], integer_strings=False
-        )
-    )
+    retained = _report_envelope(root, attempt)
     with writer_lock(root) as lock:
-        journal = capture_journal(root, lock=lock)
+        expected_head = _append_head(root, retained)
+        retained_heads = retained_journal_heads(root, lock=lock)
+        journal = _select_live_journal(root, retained_heads, lock=lock)
         require(journal.head == expected_head, "review_head_stale", "retract")
         active = tuple(
             item.entry
@@ -1006,7 +1155,7 @@ def retract(
             root,
             entry,
             expected_head=expected_head,
-            retained_heads=retained_journal_heads(root, lock=lock),
+            retained_heads=retained_heads,
             lock=lock,
         )
     return {

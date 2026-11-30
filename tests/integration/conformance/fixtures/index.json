@@ -22,7 +22,6 @@
     "breadth/perpetual",
     "breadth/onchain",
     "short-sale",
-    "breadth/consumer-a",
     "breadth/split-then-buy",
     "breadth/buy-then-split",
     "empty-scope",

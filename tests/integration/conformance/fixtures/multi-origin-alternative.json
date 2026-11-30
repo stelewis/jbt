@@ -20,6 +20,7 @@
     "transfer_disposal_count": 0
   },
   "replacements": [
+    {"path": ["processor_input", "selection"], "value": ["3", "3"]},
     {
       "path": [
         "events",

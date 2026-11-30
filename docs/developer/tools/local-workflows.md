@@ -30,29 +30,11 @@ These tests also run in the ordinary pytest suite.
 
 The [contract dependencies](./contract-dependencies.md) include native libraries for real Parquet, SQL/UDF, and Beancount checks. Dependency provisioning and advisory checks may access the network; the financial tests must not fetch files, install extensions, or contact services.
 
-## Installed CLI tests
-
-Ordinary tests exercise the editable checkout. Run installed acceptance separately:
-
-```bash
-uv run --locked pytest -q -m e2e
-```
-
-The installed acceptance builds and installs a wheel once per session in a private temporary tool environment, without changing your own tool installation. The explicit marker overrides the default exclusion of `e2e`.
-
-To test an existing wheel without rebuilding:
-
-```bash
-uv run --locked pytest -q -m e2e --release-wheel "$wheel"
-```
-
-Set `wheel` to the distribution path. Provisioning may contact package indexes and OSV; do not disable security checks to simulate an empty offline advisory cache. See [CI and automation](./ci.md) for hosted jobs and [release standards](../standards/releases.md) for a full publication rehearsal.
-
 ## Full quality gate
 
-- `uv run --locked ruff format --check && uv run --locked ruff check && uv check --locked && uv run --locked tq check && uv run --locked pytest -q && uv run --locked pytest -q -m e2e`
+- `uv run --locked ruff format --check && uv run --locked ruff check && uv check --locked && uv run --locked tq check && uv run --locked pytest -q`
 
-Run this combined check before opening or updating a pull request.
+Run this combined check before opening or updating a pull request. For changes to packaging or installed entry points, also follow the [wheel smoke test](../standards/releases.md#build-and-smoke-test-the-release).
 
 ## Pre-commit hooks
 

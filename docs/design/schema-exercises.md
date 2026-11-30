@@ -80,27 +80,9 @@ An authoritative complete replacement retracting the purchase leaves its identit
 
 ### Noncommutative same-day operations
 
-Start with L holding ten Q/principal 100 at step `opening`. A same-day split and purchase of five Q/principal 60 share the date 2026-03-02 but have no comparable source instant. A reviewed ordering declaration chooses split before purchase:
+Start with L holding ten Q/principal 100 at step `opening`. A same-day split and purchase of five Q/principal 60 share the date 2026-03-02 but have no comparable source instant. A reviewed `order` journal entry chooses split before purchase. Its sealed body names the two step IDs (`before: split`, `after: buy`), their entity, and the retained review basis. The basis seals both recognized operations, including the reviewed action terms and purchase quantity, rather than a user-supplied mask or sequence rank.
 
-```json
-{
-  "schema_version": 1,
-  "kind": "ordering",
-  "before": {"txn_id": "split-event", "step_key": "apply-split"},
-  "after": {"txn_id": "buy-event", "step_key": "acquire"},
-  "guards": [
-    {"target": {"table": "transactions", "key": ["split-event"]}, "fields": ["event_state"], "expected_digest": "GUARD_SPLIT"},
-    {"target": {"table": "transactions", "key": ["buy-event"]}, "fields": ["event_state"], "expected_digest": "GUARD_BUY"},
-    {"target": {"table": "corporate_action_effects", "key": ["split-ratio"]}, "fields": ["ratio_denominator", "ratio_numerator"], "expected_digest": "GUARD_RATIO"},
-    {"target": {"table": "postings", "key": ["buy-quantity"]}, "fields": ["amount", "commodity_id"], "expected_digest": "GUARD_QUANTITY"},
-    {"target": {"table": "observations", "key": ["source-order"]}, "fields": ["decimal_value", "source_record_id"], "expected_digest": "GUARD_ORDER"}
-  ],
-  "reason": "Reviewed source confirms split before this purchase",
-  "evidence": [{"kind": "source_record", "id": "sr-order"}]
-}
-```
-
-The displayed guard tokens stand for digests, not accepted digest syntax. They guard participation, the reviewed action terms, purchase quantity, and source sequence evidence that make the order applicable. Stable `StepRef`s resolve to step IDs, with these rows:
+The active journal revision supplies the declaration on the decision edge:
 
 | Dependency before | After | Kind | Declaration |
 | --- | --- | --- | --- |

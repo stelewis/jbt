@@ -17,7 +17,7 @@ The closed entry fields are:
 | `previous_entry_digest` | Null for sequence 1; otherwise the preceding entry's byte digest |
 | `entity_id` | Stable entity identifier |
 | `declaration_key` | Stable decision key within the entity |
-| `kind` | `assign`, `split`, `identity`, `statement_revision`, `transfer`, or `link` |
+| `kind` | `assign`, `split`, `identity`, `statement_revision`, `transfer`, `link`, `order`, or `lot_selection` |
 | `operation` | `record`, `supersede`, or `retract` |
 | `prior_entry_digest` | Null for `record`; the immediately active entry's byte digest for `supersede` or `retract` |
 | `reviewed_attempt_digest` | Retained attempt against which the entry was reviewed; lineage, not an applicability condition |

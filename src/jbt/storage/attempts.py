@@ -6,6 +6,7 @@ references fail closed rather than being discovered as financial inputs.
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import contextmanager
 from secrets import token_hex
@@ -35,6 +36,8 @@ from jbt.storage.local import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -177,8 +180,8 @@ def retain_report(root: Path, attempt: str, payload: bytes, *, lock: WriterLock)
     return digest
 
 
-def read_report(root: Path, attempt: str) -> bytes:
-    """Read by explicit attempt ID without opening live project or journal."""
+def read_report(root: Path, attempt: str) -> tuple[str, bytes]:
+    """Return the referenced digest and verified bytes for an attempt."""
     require_digest(attempt)
     with _attempts(root) as directory:
         witness = _read(directory, f"{attempt}.selection")
@@ -191,8 +194,46 @@ def read_report(root: Path, attempt: str) -> bytes:
             "attempt_report_reference",
             "attempts",
         )
-        digest = record["report_digest"]
-        return read_retained(root, _digest(digest))
+        digest = _digest(record["report_digest"])
+        return digest, read_retained(root, digest)
+
+
+def retain_model(root: Path, payload: bytes, *, lock: WriterLock) -> str:
+    """Install regenerable review bytes without repairing financial inputs."""
+    digest = byte_digest(payload)
+    directory = _directory(_require_lock(root, lock), "review-models", create=True)
+    try:
+        try:
+            _immutable(directory, digest, payload)
+        except StorageError as error:
+            if error.code is not StorageCode.CORRUPT:
+                raise
+            LOGGER.warning("Regenerating corrupt review model %s", digest)
+            os.unlink(digest, dir_fd=directory)
+            _immutable(directory, digest, payload)
+    finally:
+        os.close(directory)
+    return digest
+
+
+def read_model(root: Path, digest: str) -> bytes:
+    """Read the exact model referenced by the sealed report."""
+    require_digest(digest)
+    parent = _open_directory(root)
+    try:
+        try:
+            directory = _directory(parent, "review-models")
+            try:
+                payload = _read(directory, digest)
+            finally:
+                os.close(directory)
+        except FileNotFoundError as error:
+            raise StorageError(StorageCode.MISSING, "model.json") from error
+        if byte_digest(payload) != digest:
+            raise StorageError(StorageCode.CORRUPT, "model.json")
+        return payload
+    finally:
+        os.close(parent)
 
 
 def _digest(value: object) -> str:

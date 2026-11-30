@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from tests.integration.conformance.reader import check_assertions
+from tests.jbt.artifacts.snapshot_inputs import validate_projection
 
 from jbt.artifacts.integrity import byte_digest
 from jbt.artifacts.projection import projection_key
@@ -14,9 +15,10 @@ from jbt.domain.canonical import encode_json
 from jbt.extraction import ExtractionContext
 from jbt.extraction import extract as extract_wire
 from jbt.importers.ofx import OfxImporter
+from jbt.model.booking import book
 from jbt.model.corrections import leg_facts
 from jbt.model.quantity import FindingCode, Resolution, resolve
-from jbt.runtime.build import _effective_configuration, _findings, _validate_model
+from jbt.runtime.build import _effective_configuration, _findings
 from jbt.runtime.checks import projected_model_checks as model_checks
 from jbt.runtime.checks import retained_source_checks
 from jbt.runtime.outputs import ledger, summary
@@ -82,7 +84,7 @@ def test_stated_foreign_rate_resolves_without_inventing_original_amount(
         assert failure in blocking
         return
     assert not blocking
-    _validate_model(project, tables, "0" * 64)
+    validate_projection(project, tables)
     posting = next(
         row
         for row in tables["postings"]
@@ -118,7 +120,7 @@ def test_stated_foreign_rate_resolves_without_inventing_original_amount(
         original_commodity_id=None,
     )
     with pytest.raises(ContractError, match="original_amount_commodity"):
-        _validate_model(project, tables, "0" * 64)
+        validate_projection(project, tables)
 
 
 def test_actual_processor_and_independent_reader_distinguish_net_from_gross() -> None:
@@ -422,7 +424,7 @@ def run(
     )
     prepared = prepare(project, inputs)
     resolution = resolve(prepared.inputs)
-    tables = project_resolution(prepared, resolution)
+    tables = project_resolution(prepared, book(prepared.booking, resolution))
     return project, inputs, resolution, tables
 
 
@@ -487,7 +489,7 @@ def test_real_checking_card_processor_and_recognized_outputs() -> None:
     assert not [f for f in resolution.findings if f.blocking]
     assert len(tables["transactions"]) == 9
     assert sum(t["event_state"] == "pending" for t in tables["transactions"]) == 1
-    _validate_model(project, tables, "0" * 64)
+    validate_projection(project, tables)
     assert all(
         c.status == CheckStatus.PASS for c in retained_source_checks(project, inputs)
     )

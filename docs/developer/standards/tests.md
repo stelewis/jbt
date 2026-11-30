@@ -34,9 +34,7 @@ Split distinct responsibilities with stable `test_<module>_<qualifier>.py` names
 ### Integration and installed acceptance
 
 - Put workflow tests that exercise interactions across real boundaries in `tests/integration/`, mark them with `pytest.mark.integration`, and use workflow-oriented names.
-- Put installed-package acceptance tests in `tests/e2e/` with `pytest.mark.e2e`. This suite proves packaged resources, entry points, release provenance, cache reuse, and relocated checked replay. Ordinary tests own detailed financial and correction scenarios.
-
-Installed-package tests are excluded by default because provisioning may access the network. Build and install once per session, reusing the environment across these tests, or supply the final wheel with `--release-wheel`. See [local workflows](../tools/local-workflows.md) for commands and provisioning.
+- Put tests that require a built distribution in `tests/e2e/` with `pytest.mark.e2e`. They are excluded by default because provisioning can access the network. The [release workflow](./releases.md#build-and-smoke-test-the-release) supplies the final wheel; financial, cache, and replay behavior belong in the ordinary suite.
 
 ## Fixtures and expected results
 
@@ -56,7 +54,7 @@ Invent public fixtures from scratch using contract boundaries, public specificat
 
 ## Validation workflow
 
-Run tests for the changed contract and relevant integration workflow tests together during development. Run the complete default suite at integration boundaries. Also run the installed-package acceptance suite when execution, packaging, custody, or replay changes.
+Run tests for the changed contract and relevant integration workflow tests together during development. Run the complete default suite at integration boundaries. Run the wheel smoke test when packaging or installed entry points change.
 
 Measure with `--durations=10`; reduce repeated construction and scenarios before adding parallelism or excluding tests. Scaling tests assert bounded work or evidence size, not elapsed-time thresholds. At integration boundaries, report the test selector and default-suite elapsed time; explain material increases in terms of the contracts they protect.
 

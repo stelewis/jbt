@@ -21,7 +21,7 @@ A slice exits when its processor produces those expected results, with represent
 
 ## 2. Complete ingestion and the correction workflow
 
-**Complete.** [Step 3: inventory and corporate actions](#3-implement-inventory-and-corporate-actions) is the next implementation increment; interpreter qualification remains the separate release-readiness gate below.
+**Complete.** Interpreter qualification remains the separate release-readiness gate below.
 
 - Resolve overlapping-source authority, revisions, pending/posted states, multi-account files, bank and card statements, account and instrument aliases, account and event lifecycle, coverage, and authored records.
 - Extend rules beyond category assignment, with complete evaluation and typed field policies. Add the guarded correction journal, rendered-ID correction workflow, and replayable lineage.
@@ -36,13 +36,7 @@ Keep the importer interface experimental until upgrades can be qualified against
 
 ## 3. Implement inventory and corporate actions
 
-Implement the lot and position semantics already proved in the schemas: openings, acquisitions, reductions, declared matching methods, exact component allocations, multi-origin transfers, pools, and ordered replay. Keep economic legs distinct from their allocation rows.
-
-Apply corporate actions at their effective point. Retain action parent/child relationships, consideration, allocation evidence, and acquisition lineage. Implement strict ambiguity and insufficient-inventory failures.
-
-Extend executable coverage through the acquisition/split/transfer/disposal history, then mergers, spinoffs, return of capital, reinvestment, and pooling. Every new processor feeds the existing ledger and tabular sinks in the same change.
-
-**Exit:** the independently calculated histories agree across source checks, booked inventory, fee/basis components, and outputs. A backdated correction changes dependent results correctly and revalidates guarded decisions. Economic matches and original evidence remain available for jurisdictional alternatives.
+**Complete.** The model books individual and pooled inventory, cost transfers, and corporate actions on an evidence-ordered timeline. Backdated changes re-evaluate dependent booking decisions. The [implemented architecture](../developer/architecture.md#resolve-evidence-and-book) describes the boundaries and the [deferred-scope register](../developer/deferred-scope.md) records limits.
 
 ## 4. Complete contract and on-chain event families
 
@@ -70,6 +64,6 @@ Add further source formats, OCR, the deferred hledger sink and beangulp compatib
 
 ## Verification throughout
 
-Exercise restoration, corrupt/missing inputs, concurrent writers, interrupted publication, and producer changes throughout development. Before a release, restore the synthetic multi-year corpus using only its recovery set and measure rebuild time and peak memory. Performance improvements preserve the same financial results and complete-snapshot publication.
+Exercise restoration from retained inputs, corrupt or missing evidence, concurrent writers, interrupted publication, and producer changes at their owning boundaries. When changes may affect rebuild scaling, measure time and peak memory with a representative synthetic workload. Keep performance measurements separate from the release gate; improvements must preserve financial results and complete-snapshot publication.
 
 Supported durable input changes use explicit, reviewed conversion; rebuild derived data. Keep current-correctness tests separate from historical replay, with independently calculated expectations for the current contract.

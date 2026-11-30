@@ -13,14 +13,15 @@ Goals:
 - **SOLID / separation of concerns**: each unit has one reason to change; policies don’t depend on details.
 - **Explicitness / strictness**: make dependencies and contracts visible; fail fast at boundaries.
 - **Cleanliness**: prefer simple shapes, clear naming, and small functions.
-- **Minimalism (YAGNI)**: implement today’s requirement cleanly; do not pre-build optional futures.
 - **Extensibility without fragility**: enable new features by adding new code paths, not by editing many unrelated ones.
+- **Minimalism (YAGNI)**: implement today’s requirement cleanly; do not pre-build optional futures.
+- **Proportional safeguards**: start with a supported user workflow, the plausible failure that would harm it, and the consequence of getting it wrong. Choose the simplest operation that prevents or reports that failure. A counterexample a test can construct is evidence that a check works, not by itself a reason to require the check. Defer guarantees for workflows we do not support.
 
 ## Architecture Rules
 
 - **Composition root**: construct the object graph in one place (CLI entrypoint / app bootstrap). No hidden construction inside domain logic.
 - **Dependency injection**: pass dependencies explicitly (constructors / factory functions), not via global state or implicit defaults.
-- **Boundaries are strict**: adapters convert formats; they do not guess intent or silently coerce.
+- **Boundaries are strict**: adapters convert formats; they do not guess intent or silently coerce. Reject invalid inputs with actionable location details.
 - **Domain stays pure**: core logic should not know about IO, filesystem, environment variables, subprocesses, or external SDKs.
 - **Requests go down, results come up**: interface and orchestration layers send validated commands inward; domain layers return decisions, derived data, and results outward. Lower layers do not call back into higher layers for policy or side effects.
 - **Layering is one-way**: interface, CLI, and adapter layers may depend on domain modules, but domain modules must not depend on transport, persistence, VCS, or UI concerns.
@@ -48,7 +49,7 @@ Goals:
 
 ## Preferred Patterns
 
-- **Fail-fast contracts**: validate inputs at boundaries; raise actionable errors with file/line context.
+- **Owned invariants**: enforce an invariant where the owning operation establishes it, test that operation directly, and pass the validated result to its consumers. Recheck only when a new boundary can invalidate it or an independent check answers a different question. Do not make a derived report a required input just to re-prove an earlier write.
 - **Strong internal types**: use dedicated types for identifiers and vocabularies; keep conversion at edges.
 - **Explicit imports**: prefer importing exact module paths; keep dependency graphs readable and cycle-resistant.
 - **Evidence-driven schema evolution**: revise early baselines when processor evidence requires it; update tests, fixtures, and consumers together. Version changed meanings only for durable snapshots.

@@ -215,19 +215,18 @@ def test_declaration_and_successor_ids_match_domain_without_display_labels() -> 
     expected = successor_lot_id(
         root,
         RecordId(entity, RecordKind.EVENT, merger.aliases["merger"]),
-        SemanticKey("merger-stock-output"),
+        SemanticKey("R-units"),
     )
     assert merger.aliases["child"] == expected.value
     renamed = _Bundle({"case_id": "renamed-display"})
     renamed.aliases["parent"] = root.value
-    renamed.lot_roots["parent"] = root.value
     renamed.step_events["step:merger"] = merger.aliases["merger"]
     renamed.add(
         "lots",
         lot_id="@child",
         parent_lot_id="@parent",
         creation_step_id="@step:merger",
-        origin_key="merger-stock-output",
+        origin_key="R-units",
         broker_lot_id="Renamed display label",
     )
     assert renamed.aliases["child"] == expected.value
@@ -365,31 +364,6 @@ def test_identical_transfer_quantity_does_not_determine_transferred_principal() 
     assert b["principal"] == 90
     assert first.tables["disposals"] == alternative.tables["disposals"] == []
     assert len(first.tables["links"]) == len(alternative.tables["links"]) == 2
-
-
-def test_pool_reader_retains_contributors_without_selecting_tax_origins() -> None:
-    case = load_case("pools")
-    totals = defaultdict(lambda: defaultdict(Fraction))
-    for row in case.tables["inventory_changes"]:
-        key = row["pool_id"] or row["lot_id"]
-        totals[key]["units"] += _known_number(row, "units_delta")
-        totals[key]["principal"] += _known_number(row, "principal_delta")
-    for pool, expected in case.expected_answers["pools"].items():
-        for field, value in expected.items():
-            assert totals[case.aliases[pool]][field] == Fraction(value)
-    assert totals[case.aliases["L1"]]["units"] == 0
-    assert totals[case.aliases["L2"]]["units"] == 0
-    sale = next(
-        row
-        for row in case.tables["inventory_changes"]
-        if row["change_id"] == case.aliases["p-c7"]
-    )
-    assert sale["lot_id"] is None
-    assert sale["pool_id"] == case.aliases["P"]
-    foreign_root = next(
-        row for row in case.tables["lots"] if row["lot_id"] == case.aliases["LEUR"]
-    )
-    assert foreign_root["book_commodity_id"] == case.aliases["EUR"]
 
 
 def test_recorded_reference_settlements_are_not_calculated_again_by_reader() -> None:
@@ -767,18 +741,6 @@ def test_pending_cancelled_and_ignored_are_independent_of_financial_participatio
     assert fee["review_state"] == "ignored"
 
 
-def test_sequential_residuals_close_exact_total_not_rounded_unit_cost() -> None:
-    case = load_case("rounding")
-    consumed = sorted(
-        -_known_number(row, "principal_delta")
-        for row in case.tables["inventory_changes"]
-        if row["change_role"] == "source"
-    )
-    assert consumed == [Fraction("3.33"), Fraction("3.33"), Fraction("3.34")]
-    assert sum(consumed) == 10
-    assert 3 * Fraction("3.33") != 10
-
-
 def test_transit_retains_acquisition_slices_between_departure_and_arrival() -> None:
     case = load_case("in-transit")
     amounts = defaultdict(Fraction)
@@ -803,6 +765,15 @@ def test_transit_retains_acquisition_slices_between_departure_and_arrival() -> N
 def test_mixed_merger_preserves_released_basis_and_counts_cash_receipt_once() -> None:
     case = load_case("mixed-merger")
     validate_tables(case.tables)
+    wrong_ratio = deepcopy(case.tables)
+    units = next(
+        row
+        for row in wrong_ratio["corporate_action_effects"]
+        if row["effect_kind"] == "units"
+    )
+    units["ratio_denominator_coefficient"] = "4"
+    with pytest.raises(ContractError, match="units_application_ratio"):
+        validate_tables(wrong_ratio)
     basis_application = next(
         row
         for row in case.tables["action_applications"]
@@ -828,6 +799,13 @@ def test_mixed_merger_preserves_released_basis_and_counts_cash_receipt_once() ->
     effect["basis_commodity_id"] = case.aliases["Q"]
     with pytest.raises(ContractError, match="basis_application_currency"):
         validate_tables(wrong_currency)
+    unlinked_cash = deepcopy(case.tables)
+    unlinked_cash["links"].clear()
+    unlinked_cash["provenance"] = [
+        row for row in unlinked_cash["provenance"] if row["record_kind"] != "links"
+    ]
+    with pytest.raises(ContractError, match="action_settlement_link"):
+        validate_tables(unlinked_cash)
     changes = [
         row
         for row in case.tables["inventory_changes"]

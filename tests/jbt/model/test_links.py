@@ -15,6 +15,7 @@ from jbt.domain.decisions import (
 )
 from jbt.domain.identity import AuthoredAnchor, Occurrence, child_id, event_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.journal import JournalEntry, JournalOperation
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState, negate, total
@@ -54,6 +55,7 @@ def _event(key: str, amount: str, *, when: date = date(2026, 1, 31)) -> Event:
         None,
         None,
         None,
+        role=PostingRole.CASH,
     )
     return Event(
         event_id(ENTITY, occurrence),

@@ -11,7 +11,16 @@ from typing import Any, cast
 from tests.integration.conformance.consumer_arithmetic import NumericError, read_number
 from tests.integration.conformance.reader import ReaderError
 
-KINDS = ("assign", "split", "identity", "statement_revision", "transfer", "link")
+KINDS = (
+    "assign",
+    "split",
+    "identity",
+    "statement_revision",
+    "transfer",
+    "link",
+    "order",
+    "lot_selection",
+)
 DATE_ROLES = ("authorized", "traded", "posted", "settled", "value")
 type Address = tuple[str, str, tuple[str, ...]]
 
@@ -229,6 +238,30 @@ def _transfer(obj: dict[str, Any], _entity_id: str) -> None:
     _text(obj["commodity"], identifier=True)
 
 
+def _order(obj: dict[str, Any], _entity: str) -> None:
+    _require(_digest(obj["before"]) != _digest(obj["after"]), "distinct steps")
+
+
+def _lot_selection(obj: dict[str, Any], _entity: str) -> None:
+    _digest(obj["target"])
+    lots = []
+    _require(type(obj["slices"]) is list and bool(obj["slices"]), "nonempty slices")
+    for row in obj["slices"]:
+        item = _object(row, {"position_id", "lot_id", "units"})
+        _text(item["position_id"], identifier=True)
+        lots.append(_digest(item["lot_id"]))
+        units = _object(item["units"], {"coefficient", "scale", "source_scale"})
+        try:
+            amount = read_number(
+                units["coefficient"], units["scale"], units["source_scale"]
+            )
+        except NumericError as error:
+            message = "lot selection units"
+            raise ReaderError(message) from error
+        _require(amount is not None and amount.coefficient > 0, "positive units")
+    _require(len(set(lots)) == len(lots), "distinct lots")
+
+
 def _link(obj: dict[str, Any], entity: str) -> None:
     if obj["link_kind"] == "document":
         _ref(obj["target"], entity, ("review_events", "review_legs"))
@@ -258,6 +291,8 @@ def parse_body(value: object) -> Body:
             "end",
         },
         "transfer": {"outgoing", "incoming", "commodity"},
+        "order": {"before", "after"},
+        "lot_selection": {"target", "slices"},
     }
     if kind == "link":
         link_kind = _enum(obj.get("link_kind"), ("document", "lifecycle"))
@@ -281,6 +316,8 @@ def parse_body(value: object) -> Body:
         "identity": _identity,
         "statement_revision": _revision,
         "transfer": _transfer,
+        "order": _order,
+        "lot_selection": _lot_selection,
         "link": _link,
     }[kind](obj, entity)
     wire = canonical_wire(obj)

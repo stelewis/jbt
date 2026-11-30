@@ -4,16 +4,13 @@ import stat
 import subprocess
 import sys
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
-from jbt.artifacts.execution import ExecutionFacts, Producer
 from jbt.artifacts.integrity import byte_digest
-from jbt.artifacts.parquet import Compression, WriterSettings
-from jbt.artifacts.reader import read_snapshot
-from jbt.artifacts.snapshot import BuildInput, SnapshotInput, assemble_snapshot
-from jbt.contracts.catalog import catalog
 from jbt.domain.canonical import encode_json
+from jbt.storage import local
 from jbt.storage.local import (
     Acquisition,
     StorageCode,
@@ -30,6 +27,7 @@ from jbt.storage.local import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 
@@ -66,104 +64,6 @@ def _generation(root: Path, payload: bytes) -> tuple[Path, str]:
     (stage / "record.parquet").write_bytes(payload)
     (stage / "descriptor.json").write_bytes(descriptor)
     return stage, byte_digest(descriptor)
-
-
-def test_real_snapshot_assembly_publishes_canonical_wire(tmp_path: Path) -> None:
-    root = tmp_path / "store"
-    root.mkdir()
-    stage = root / "staging" / "generation-real"
-    stage.mkdir(parents=True)
-    configuration = encode_json(
-        {
-            "schema_version": 1,
-            "as_of": "2026-01-31",
-            "source_authority": [],
-            "rendering": [],
-            "outputs": [{"sink": "tabular", "required_checks": []}],
-            "declaration_source_order": [],
-        },
-        integer_strings=False,
-    )
-    definitions = encode_json(
-        {"schema_version": 1, "definitions": {}}, integer_strings=False
-    )
-    runtime = b"synthetic-runtime"
-    producer = b"synthetic-producer"
-    inputs = SnapshotInput(
-        tables={table.name: [] for table in catalog() if table.name != "build"},
-        builds=[BuildInput("E", "synthetic-producer", "2026-01-31", "a" * 64)],
-        metadata={
-            "artifacts": [],
-            "registries": [],
-            "configuration": {
-                "path": "configuration.json",
-                "byte_digest": byte_digest(configuration),
-            },
-            "derivation_definitions": {
-                "path": "derivation_definitions.json",
-                "byte_digest": byte_digest(definitions),
-            },
-            "effective_declarations": [],
-            "bindings": [],
-            "recovery_set": {
-                "vault_objects": [],
-                "accession_records": [],
-                "authored_history": [],
-                "dependencies": [],
-                "external_assets": [],
-                "runtime": [
-                    {
-                        "runtime_id": "synthetic-runtime",
-                        "version": "1",
-                        "platform": "synthetic-platform",
-                        "path": "runtime.bin",
-                        "byte_digest": byte_digest(runtime),
-                    }
-                ],
-            },
-            "inputs": [],
-            "toolchain": [
-                {
-                    "component": "synthetic-producer",
-                    "version": "1",
-                    "content_digest": byte_digest(producer),
-                }
-            ],
-            "derivations": [],
-            "capabilities": [],
-            "outputs": [{"sink": "tabular", "required_checks": []}],
-            "checks": [],
-        },
-        resources={
-            "configuration.json": configuration,
-            "derivation_definitions.json": definitions,
-        },
-        execution=ExecutionFacts(
-            Producer("synthetic-producer", "1", byte_digest(producer)),
-            byte_digest(runtime),
-        ),
-        writer_version="synthetic",
-    )
-    result = assemble_snapshot(
-        stage,
-        inputs,
-        WriterSettings(
-            compression=Compression.ZSTD,
-            row_group_size=100,
-            dictionary=False,
-            statistics=True,
-        ),
-    )
-    assert b'"schema_version":"1"' in (stage / "descriptor.json").read_bytes()
-    with writer_lock(root) as lock:
-        current = publish(root, stage, result.descriptor_digest, lock=lock)
-    assert current == read_current(root)
-    assert (
-        read_snapshot(current.path, current.descriptor_digest).manifest[
-            "logical_content_digest"
-        ]
-        == result.financial_digest
-    )
 
 
 def test_publication_rejects_native_integer_descriptor_wire(tmp_path: Path) -> None:
@@ -723,9 +623,11 @@ def test_receipt_fsync_failure_reports_uncertainty_and_retry_is_consistent(
     assert read_object(root, item) == b"evidence"
 
 
-def test_generation_directory_fsync_failure_preserves_old_pointer(
+@pytest.mark.parametrize("parent", ["generations", "staging"])
+def test_generation_rename_and_retry_require_both_parent_syncs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    parent: str,
 ) -> None:
     root = tmp_path / "store"
     root.mkdir()
@@ -734,24 +636,20 @@ def test_generation_directory_fsync_failure_preserves_old_pointer(
         publish(root, first, first_digest, lock=lock)
     stage, digest = _generation(root, b"new")
     original = os.fsync
-    generations_inode = (root / "generations").stat().st_ino
-    failed = False
+    parent_inode = (root / parent).stat().st_ino
 
-    def fail_generation_sync(fd: int) -> None:
-        nonlocal failed
-        if not failed and os.fstat(fd).st_ino == generations_inode:
-            failed = True
-            raise OSError(errno.ENOSPC, "injected generation fsync failure")
+    def fail_parent_sync(fd: int) -> None:
+        if os.fstat(fd).st_ino == parent_inode:
+            raise OSError(errno.ENOSPC, "injected rename fsync failure")
         original(fd)
 
-    with writer_lock(root) as lock:
-        monkeypatch.setattr(os, "fsync", fail_generation_sync)
-        with pytest.raises(OSError, match="generation fsync"):
-            publish(root, stage, digest, lock=lock)
-        monkeypatch.setattr(os, "fsync", original)
-    assert failed
-    assert read_current(root).descriptor_digest == first_digest
-    assert not stage.exists()
+    for _ in range(2):
+        with writer_lock(root) as lock, monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_parent_sync)
+            with pytest.raises(OSError, match="rename fsync"):
+                publish(root, stage, digest, lock=lock)
+        assert read_current(root).descriptor_digest == first_digest
+        assert not stage.exists()
     with writer_lock(root) as lock:
         publish(root, stage, digest, lock=lock)
     assert read_current(root).descriptor_digest == digest
@@ -867,18 +765,65 @@ def test_publication_pinned_read_and_inventory(tmp_path: Path) -> None:
         read_current(root)
 
 
-def test_generation_collision_rejects_corruption(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reuse", [False, True])
+def test_publication_verifies_and_syncs_only_the_selected_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reuse: bool
+) -> None:
+    root = tmp_path / "store"
+    root.mkdir()
+    payload = b"synthetic" * 512
+    stage, digest = _generation(root, payload)
+    expected_bytes = sum(file.stat().st_size for file in stage.iterdir())
+    if reuse:
+        with writer_lock(root) as lock:
+            publish(root, stage, digest, lock=lock)
+        stage, _ = _generation(root, payload)
+        (stage / "record.parquet").unlink()
+    bytes_read = 0
+    chunks = local._chunks  # noqa: SLF001 - observe actual bytes entering verification
+
+    def count_reads(fd: int, size: int) -> Iterator[bytes]:
+        nonlocal bytes_read
+        for chunk in chunks(fd, size):
+            bytes_read += len(chunk)
+            yield chunk
+
+    monkeypatch.setattr(local, "_chunks", count_reads)
+    with (
+        writer_lock(root) as lock,
+        patch.object(os, "listdir", wraps=os.listdir) as walks,
+        patch.object(os, "fsync", wraps=os.fsync) as syncs,
+    ):
+        publish(root, stage, digest, lock=lock)
+        assert walks.call_count == 1
+        assert syncs.call_count == 9  # Four tree syncs, five for installation/commit.
+    assert stage.exists() is reuse
+    assert bytes_read == expected_bytes
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_generation_collision_never_replaces_invalid_installation(
+    tmp_path: Path, *, missing: bool
+) -> None:
     root = tmp_path / "store"
     root.mkdir()
     stage, digest = _generation(root, b"complete")
     with writer_lock(root) as lock:
         publish(root, stage, digest, lock=lock)
     record = root / "generations" / digest / "record.parquet"
-    record.write_bytes(b"tampered")
+    if missing:
+        record.unlink()
+    else:
+        record.write_bytes(b"tampered")
     retry, _ = _generation(root, b"complete")
-    with writer_lock(root) as lock, pytest.raises(StorageError, match="corrupt"):
+    with writer_lock(root) as lock, pytest.raises(StorageError) as error:
         publish(root, retry, digest, lock=lock)
-    assert record.read_bytes() == b"tampered"
+    if missing:
+        assert error.value.code is StorageCode.INVENTORY
+        assert not record.exists()
+    else:
+        assert error.value.code is StorageCode.CORRUPT
+        assert record.read_bytes() == b"tampered"
     assert retry.exists()
 
 
@@ -892,11 +837,11 @@ def test_failed_publication_preserves_current_and_post_replace_uncertainty(
     with writer_lock(root) as lock:
         publish(root, one, digest, lock=lock)
     broken, broken_digest = _generation(root, b"broken")
-    (broken / "extra").write_bytes(b"unexpected")
+    (broken / "extra").mkdir()
     with writer_lock(root) as lock, pytest.raises(StorageError, match="inventory"):
         publish(root, broken, broken_digest, lock=lock)
     assert read_current(root).descriptor_digest == digest
-    broken.joinpath("extra").unlink()
+    broken.joinpath("extra").rmdir()
     original_fsync = os.fsync
     root_inode = root.stat().st_ino
 
@@ -937,8 +882,9 @@ def test_reject_symlinked_source_and_generation(tmp_path: Path) -> None:
             source_scope_id=None,
             importer_id=None,
         )
-    stage, digest = _generation(root, b"valid")
-    (stage / "link").symlink_to(source)
+    stage, digest = _generation(root, b"abc")
+    (stage / "record.parquet").unlink()
+    (stage / "record.parquet").symlink_to(source)
     with writer_lock(root) as lock, pytest.raises(StorageError, match="path"):
         publish(root, stage, digest, lock=lock)
 

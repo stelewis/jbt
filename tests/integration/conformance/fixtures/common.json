@@ -135,6 +135,7 @@
         ],
         "method": "FIFO",
         "acquisition_date_role": "traded",
+        "result_category_id": "@result",
         "tie_break": "origin_key",
         "fee_attribution_declaration_id": "@declaration:fees",
         "rounding": {

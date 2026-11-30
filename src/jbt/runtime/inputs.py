@@ -8,28 +8,22 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from jbt.artifacts.attempt import encode_review_report
 from jbt.artifacts.integrity import (
     ArtifactIntegrityError,
-    byte_digest,
     decode_document,
     require_digest,
 )
 from jbt.artifacts.journal import decode_entry, decode_head
 from jbt.contracts.primitives import ContractError, require
+from jbt.contracts.schemas import REVIEW_REPORT_VERSION
 from jbt.domain.canonical import encode_json
 from jbt.domain.errors import DomainError
-from jbt.domain.journal import (
-    JournalHead,
-    JournalSelection,
-    encode_entry,
-    encode_head,
-    select_journal,
-)
-from jbt.runtime.execution import ObservedExecution, decode_execution, select_importers
+from jbt.domain.journal import encode_entry, encode_head, select_journal
+from jbt.runtime.execution import decode_execution, select_importers
 from jbt.runtime.project import (
     Project,
     document,
@@ -40,8 +34,7 @@ from jbt.runtime.project import (
     text,
 )
 from jbt.runtime.temporal import timezone_provenance
-from jbt.storage.attempts import read_report, retain_attempt, retain_report, selections
-from jbt.storage.journal import initialize_journal, read_journal
+from jbt.storage.attempts import retain_attempt, retain_report
 from jbt.storage.local import (
     Acquisition,
     Current,
@@ -53,11 +46,26 @@ from jbt.storage.local import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from jbt.domain.journal import JournalSelection
+    from jbt.model.corrections import Decision
+    from jbt.runtime.execution import ObservedExecution, SelectedExecution
     from jbt.storage.local import WriterLock
 
 MAXIMUM_PROJECT_BYTES = 16 * 1024 * 1024
+_INPUT_SNAPSHOT_SCHEMA_VERSION = 2
+
+
+def require_snapshot_version(record: Mapping[str, object]) -> None:
+    """Reject unsupported financial input selections before using them."""
+    version = record.get("schema_version")
+    require(
+        type(version) is int and version == _INPUT_SNAPSHOT_SCHEMA_VERSION,
+        "input_snapshot_schema",
+        "inputs",
+    )
 
 
 def _timezone_rules(value: object) -> bytes:
@@ -112,48 +120,18 @@ class InputSnapshot:
     journal: JournalSelection
     journal_headers: tuple[str, ...]
     journal_bases: tuple[str, ...]
-    journal_reports: tuple[tuple[str, str], ...]
     journal_uncommitted: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class CapturedInputs:
-    """An invocation witness and its independently sealed financial inputs."""
+    """A retained selection and its prepared execution dependencies."""
 
     attempt_digest: str
     snapshot: InputSnapshot
-
-
-def retained_journal_heads(root: Path, *, lock: WriterLock) -> tuple[JournalHead, ...]:
-    """Return the complete applicable financial history, not filesystem guesses."""
-    witnesses = selections(root, lock=lock)
-    return tuple(
-        decode_head(
-            encode_json(
-                document(document(decode_document(payload, "attempt"))["journal"])[
-                    "head"
-                ],
-                integer_strings=False,
-            )
-        )
-        for payload in witnesses
-        if document(decode_document(payload, "attempt"))["journal"] is not None
-    )
-
-
-def capture_journal(root: Path, *, lock: WriterLock) -> JournalSelection:
-    """Check the live commit against every immutable earlier attempt witness."""
-    from jbt.storage.local import _directory, _require_lock  # noqa: PLC0415
-
-    retained = retained_journal_heads(root, lock=lock)
-    try:
-        directory = _directory(_require_lock(root, lock), "journal")
-    except FileNotFoundError:
-        require(not retained, "journal_lost", "journal")
-        initialize_journal(root, lock=lock)
-    else:
-        os.close(directory)
-    return read_journal(root, head=None, retained_heads=retained)
+    project: Project
+    execution: SelectedExecution
+    decisions: tuple[Decision, ...]
 
 
 def canonical_root(root: Path) -> Path:
@@ -313,15 +291,20 @@ def _capture_inputs(
     execution: ObservedExecution,
     baseline: Current | None,
     lock: WriterLock,
-) -> InputSnapshot:
+) -> CapturedInputs:
     """Retain the attempted selection independently of publication success."""
+    from jbt.runtime.decisions import (  # noqa: PLC0415
+        authenticate_decisions,
+        capture_journal,
+    )
+
     project = read_project(payload)
     acquisitions = _bound_acquisitions(root, project)
     documents = _document_acquisitions(root, project)
-    execution, importers = select_importers(execution, source_importers(acquisitions))
+    selected = select_importers(execution, source_importers(acquisitions))
     for item in acquisitions:
         require_source_size(
-            item, importers[text(item.importer_id, "importer")].maximum_bytes
+            item, selected.importers[text(item.importer_id, "importer")].maximum_bytes
         )
     inventory(root, (*acquisitions, *documents))
     journal = capture_journal(root, lock=lock)
@@ -329,36 +312,15 @@ def _capture_inputs(
         put_retained(root, encode_entry(entry), lock=lock)
         for entry in journal.committed_entries
     )
-    from jbt.artifacts.decisions import decode_decision_body  # noqa: PLC0415
-
-    bases = tuple(
-        sorted(
-            {
-                decode_decision_body(
-                    read_retained(root, entry.payload_digest)
-                ).review.basis_digest
-                for entry in journal.committed_entries
-                if entry.payload_digest is not None
-            }
-        )
-    )
-    reports = tuple(
-        (attempt, byte_digest(read_report(root, attempt)))
-        for attempt in sorted(
-            {entry.reviewed_attempt_digest for entry in journal.committed_entries}
-        )
-    )
-    from jbt.runtime.decisions import authenticate_decisions  # noqa: PLC0415
-
-    authenticate_decisions(root, journal=journal, bases=bases, reports=reports)
+    decisions = authenticate_decisions(root, journal=journal, pinned_bases=None)
     project_digest = put_retained(root, payload, lock=lock)
-    execution_digest = put_retained(root, execution.payload, lock=lock)
+    execution_digest = put_retained(root, selected.record.payload, lock=lock)
     timezone_rules = _timezone_rules(timezone_provenance())
     baseline_path = baseline.path.relative_to(root).as_posix() if baseline else None
     if baseline_path is not None:
         confined(root, baseline_path)
     record = {
-        "schema_version": 1,
+        "schema_version": _INPUT_SNAPSHOT_SCHEMA_VERSION,
         "project_digest": project_digest,
         "execution_digest": execution_digest,
         "timezone_rules": decode_document(timezone_rules, "timezone_rules"),
@@ -369,16 +331,12 @@ def _capture_inputs(
         "journal": {
             "head": document(decode_document(encode_head(journal.head), "head")),
             "headers": list(headers),
-            "bases": list(bases),
-            "reports": [
-                {"attempt_digest": attempt, "report_digest": seal}
-                for attempt, seal in reports
-            ],
+            "bases": list(decisions.basis_digests),
             "uncommitted": [entry.sequence for entry in journal.unselected_entries],
         },
     }
     digest = put_retained(root, encode_json(record, integer_strings=False), lock=lock)
-    return InputSnapshot(
+    snapshot = InputSnapshot(
         digest,
         project_digest,
         execution_digest,
@@ -387,11 +345,17 @@ def _capture_inputs(
         documents,
         baseline_path,
         baseline.descriptor_digest if baseline else None,
-        select_journal(journal.committed_entries, head=journal.head, retained_heads=()),
+        replace(journal, unselected_entries=()),
         headers,
-        bases,
-        reports,
+        decisions.basis_digests,
         tuple(entry.sequence for entry in journal.unselected_entries),
+    )
+    return CapturedInputs(
+        retain_attempt(root, digest, lock=lock),
+        snapshot,
+        project,
+        selected,
+        decisions.active,
     )
 
 
@@ -407,15 +371,12 @@ def capture_inputs(
     payload = None
     try:
         payload = read_project_file(root, project_path)
-        snapshot = _capture_inputs(
+        return _capture_inputs(
             root,
             payload=payload,
             execution=execution,
             baseline=baseline,
             lock=lock,
-        )
-        return CapturedInputs(
-            retain_attempt(root, snapshot.digest, lock=lock), snapshot
         )
     except (ContractError, DomainError, StorageError, ArtifactIntegrityError) as error:
         if isinstance(error, DomainError):
@@ -442,16 +403,14 @@ def capture_inputs(
         )
         attempt = retain_attempt(root, input_digest, lock=lock)
         retained = {
-            "schema_version": 1,
+            "schema_version": REVIEW_REPORT_VERSION,
             "attempt_digest": attempt,
             "selection": {
                 "input_digest": input_digest,
                 "journal_head": None,
-                "journal_headers": [],
-                "journal_bases": [],
                 "uncommitted_sequences": [],
             },
-            "model": None,
+            "model_digest": None,
             "checks": [],
             "failure": failure,
         }
@@ -459,11 +418,12 @@ def capture_inputs(
         raise InputCaptureError(code, location, attempt) from error
 
 
-def load_inputs(root: Path, digest: str) -> tuple[InputSnapshot, Project]:
-    """Load exact receipts and declarations; execution validates bounded blobs."""
-    from jbt.artifacts.integrity import decode_document  # noqa: PLC0415
-
+def load_inputs(
+    root: Path, digest: str
+) -> tuple[InputSnapshot, Project, ObservedExecution]:
+    """Load pinned receipts, declarations and attachments for replay."""
     record = document(decode_document(read_retained(root, digest), "inputs"))
+    require_snapshot_version(record)
     require(
         set(record)
         == {
@@ -476,9 +436,7 @@ def load_inputs(root: Path, digest: str) -> tuple[InputSnapshot, Project]:
             "baseline_path",
             "baseline_digest",
             "journal",
-        }
-        and type(record["schema_version"]) is int
-        and record["schema_version"] == 1,
+        },
         "input_snapshot_schema",
         "inputs",
     )
@@ -513,6 +471,7 @@ def load_inputs(root: Path, digest: str) -> tuple[InputSnapshot, Project]:
         require_source_size(
             item, records[text(item.importer_id, "importer")]["maximum_bytes"]
         )
+    inventory(root, documents)
     baseline_path = (
         text(record["baseline_path"], "baseline_path")
         if record["baseline_path"] is not None
@@ -525,25 +484,12 @@ def load_inputs(root: Path, digest: str) -> tuple[InputSnapshot, Project]:
     )
     selected_journal = document(record["journal"])
     require(
-        set(selected_journal) == {"head", "headers", "bases", "reports", "uncommitted"},
+        set(selected_journal) == {"head", "headers", "bases", "uncommitted"},
         "input_journal_schema",
         "inputs",
     )
     headers = strings(selected_journal["headers"], "journal.headers")
     bases = strings(selected_journal["bases"], "journal.bases")
-    reports = []
-    for reference in objects(selected_journal["reports"], "journal.reports"):
-        require(
-            set(reference) == {"attempt_digest", "report_digest"},
-            "input_journal_report_schema",
-            "inputs",
-        )
-        reports.append(
-            (
-                text(reference["attempt_digest"], "attempt_digest"),
-                text(reference["report_digest"], "report_digest"),
-            )
-        )
     head = decode_head(encode_json(selected_journal["head"], integer_strings=False))
     journal = select_journal(
         tuple(decode_entry(read_retained(root, header)) for header in headers),
@@ -568,18 +514,21 @@ def load_inputs(root: Path, digest: str) -> tuple[InputSnapshot, Project]:
         baseline_digest = text(baseline_digest, "baseline_digest")
         confined(root, baseline_path)
         require_digest(baseline_digest)
-    return InputSnapshot(
-        digest,
-        project_digest,
-        execution_digest,
-        timezone_rules,
-        acquisitions,
-        documents,
-        baseline_path,
-        baseline_digest,
-        journal,
-        headers,
-        bases,
-        tuple(reports),
-        uncommitted,
-    ), project
+    return (
+        InputSnapshot(
+            digest,
+            project_digest,
+            execution_digest,
+            timezone_rules,
+            acquisitions,
+            documents,
+            baseline_path,
+            baseline_digest,
+            journal,
+            headers,
+            bases,
+            uncommitted,
+        ),
+        project,
+        execution,
+    )

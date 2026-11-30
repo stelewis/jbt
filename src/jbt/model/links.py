@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from jbt.domain.decisions import (
+    ActionSettlementBody,
     DocumentLinkBody,
     EventReviewRef,
     LifecycleLinkBody,
@@ -23,6 +24,7 @@ from jbt.domain.guards import (
 )
 from jbt.domain.identity import child_id
 from jbt.domain.ids import RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.quantity import EventState, LegKind, equal, total
 from jbt.domain.review import compound_candidates, compound_references
 from jbt.domain.rules import RuleField
@@ -144,6 +146,7 @@ def _transit(
     return boundary, replace(
         boundary,
         kind=LegKind.POSITION,
+        role=PostingRole.CASH,
         account=policy.account,
         position=policy.key,
         category=None,
@@ -259,6 +262,23 @@ def _link(resolution: Resolution, decision: Decision) -> Resolution:
             ),
             entry.revision_id,
         )
+    elif isinstance(body, ActionSettlementBody):
+        events = {event.identity: event for event in resolution.events}
+        action = events[body.action.event]
+        if (
+            action.kind != EventKind.CORPORATE_ACTION
+            or action.state != EventState.RECOGNIZED
+        ):
+            raise _InvalidLinkError(FindingCode.ACTION_SETTLEMENT)
+        link = Link(
+            entry.key,
+            LinkKind.ACTION_SETTLEMENT,
+            (
+                LinkMember(MemberRole.ACTION, MemberKind.TRANSACTION, action.identity),
+                LinkMember(MemberRole.CASH, MemberKind.POSTING, body.cash.leg),
+            ),
+            entry.revision_id,
+        )
     elif isinstance(body, LifecycleLinkBody):
         events = {event.identity: event for event in resolution.events}
         attempt, fee = events[body.attempt.event], events[body.fee.event]
@@ -328,7 +348,10 @@ def fold(
     blocked: set[str] = set()
     for decision in decisions:
         body, expected, entry = decision.body, decision.expected, decision.entry
-        if not isinstance(body, TransferBody | DocumentLinkBody | LifecycleLinkBody):
+        if not isinstance(
+            body,
+            TransferBody | DocumentLinkBody | LifecycleLinkBody | ActionSettlementBody,
+        ):
             message = "link_stage_decision_required"
             raise TypeError(message)
         if compound_references(expected) != structural_references(body):

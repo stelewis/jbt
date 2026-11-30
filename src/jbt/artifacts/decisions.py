@@ -11,6 +11,7 @@ from jbt.contracts.primitives import ContractError as SurfaceContractError
 from jbt.contracts.schemas import decision_body_schema, validate_document
 from jbt.domain.canonical import encode_json
 from jbt.domain.decisions import (
+    ActionSettlementBody,
     AssignBody,
     Assignment,
     AssignmentDateRole,
@@ -29,6 +30,9 @@ from jbt.domain.decisions import (
     LegDateAssignment,
     LegReviewRef,
     LifecycleLinkBody,
+    LotSelectionBody,
+    LotSlice,
+    OrderBody,
     ReviewBasisRef,
     SplitBody,
     SplitChild,
@@ -179,7 +183,7 @@ def _read_child(value: object, location: str) -> SplitChild:
     )
 
 
-def _read_body(document: dict[str, object]) -> Body:
+def _read_body(document: dict[str, object]) -> Body:  # noqa: C901, PLR0912 - closed wire dispatch
     entity = EntityId(_text(document["entity_id"], "entity_id"))
     basis = _object(document["review"], "review")
     review = ReviewBasisRef(
@@ -192,6 +196,36 @@ def _read_body(document: dict[str, object]) -> Body:
             review,
             _read_target(document["target"], "target"),
             _items(document["assignments"], "assignments", _read_assignment),
+        )
+    if document["kind"] == "order":
+        return OrderBody(
+            entity,
+            review,
+            RecordId(entity, RecordKind.STEP, _text(document["before"], "before")),
+            RecordId(entity, RecordKind.STEP, _text(document["after"], "after")),
+        )
+    if document["kind"] == "lot_selection":
+
+        def read_slice(value: object, location: str) -> LotSlice:
+            row = _object(value, location)
+            amount = _object(row["units"], location)
+            return LotSlice(
+                SemanticKey(_text(row["position_id"], location)),
+                RecordId(entity, RecordKind.LOT, _text(row["lot_id"], location)),
+                ExactDecimal(
+                    _text(amount["coefficient"], location),
+                    _integer(amount["scale"], location),
+                    None
+                    if amount["source_scale"] is None
+                    else _integer(amount["source_scale"], location),
+                ),
+            )
+
+        return LotSelectionBody(
+            entity,
+            review,
+            RecordId(entity, RecordKind.LEG, _text(document["target"], "target")),
+            _items(document["slices"], "slices", read_slice),
         )
     if document["kind"] == "identity":
         return IdentityBody(
@@ -255,6 +289,16 @@ def _read_body(document: dict[str, object]) -> Body:
                 _read_target(document["target"], "target"),
                 _items(document["documents"], "documents", _text),
             )
+        if document["link_kind"] == "action_settlement":
+            action = _read_target(document["action"], "action")
+            cash = _read_target(document["cash"], "cash")
+            if not isinstance(action, EventReviewRef) or not isinstance(
+                cash, LegReviewRef
+            ):
+                raise SurfaceContractError(
+                    code="decision_body_operands", location="link"
+                )
+            return ActionSettlementBody(entity, review, action, cash)
         attempt = _read_target(document["attempt"], "attempt")
         fee = _read_target(document["fee"], "fee")
         if type(attempt) is not EventReviewRef or type(fee) is not EventReviewRef:
@@ -329,7 +373,7 @@ def _write_assignment(assignment: Assignment) -> dict[str, object]:
             }
 
 
-def _write_body(body: Body) -> dict[str, object]:
+def _write_body(body: Body) -> dict[str, object]:  # noqa: C901 - closed wire dispatch
     kind = decision_kind(body)
     body.__post_init__()
     body.review.__post_init__()
@@ -390,6 +434,25 @@ def _write_body(body: Body) -> dict[str, object]:
                 "incoming": [record.value for record in body.incoming],
                 "commodity": body.commodity.value,
             }
+        case OrderBody():
+            return {**common, "before": body.before.value, "after": body.after.value}
+        case LotSelectionBody():
+            return {
+                **common,
+                "target": body.target.value,
+                "slices": [
+                    {
+                        "position_id": item.position.value,
+                        "lot_id": item.lot.value,
+                        "units": {
+                            "coefficient": item.units.coefficient,
+                            "scale": item.units.scale,
+                            "source_scale": item.units.source_scale,
+                        },
+                    }
+                    for item in body.slices
+                ],
+            }
         case DocumentLinkBody():
             return {
                 **common,
@@ -403,6 +466,13 @@ def _write_body(body: Body) -> dict[str, object]:
                 "link_kind": "lifecycle",
                 "attempt": _write_target(body.attempt),
                 "fee": _write_target(body.fee),
+            }
+        case ActionSettlementBody():
+            return {
+                **common,
+                "link_kind": "action_settlement",
+                "action": _write_target(body.action),
+                "cash": _write_target(body.cash),
             }
 
 

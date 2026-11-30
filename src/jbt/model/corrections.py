@@ -100,6 +100,7 @@ def leg_facts(leg: Leg) -> dict[str, object]:
     return {
         "key": leg.key.value,
         "kind": leg.kind.value,
+        "role": leg.role.value,
         "account": leg.account.value if leg.account else None,
         "position": leg.position.value if leg.position else None,
         "commodity": leg.commodity.value,
@@ -164,6 +165,18 @@ def _event_targets(
                     sorted(
                         (
                             *common,
+                            *(
+                                (
+                                    GuardField(
+                                        "action_terms",
+                                        "string",
+                                        False,
+                                        _wire(event.action.facts()),
+                                    ),
+                                )
+                                if event.action is not None
+                                else ()
+                            ),
                             GuardField(
                                 "legs",
                                 "string",

@@ -408,7 +408,7 @@
             "commodity_id": "@R",
             "creation_step_id": "@step:spinoff",
             "parent_lot_id": "@root",
-            "origin_key": "spinoff-child",
+            "origin_key": "child-units",
             "acquisition_date": "2026-01-02",
             "book_commodity_id": "@USD"
           }

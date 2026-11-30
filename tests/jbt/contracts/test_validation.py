@@ -616,7 +616,11 @@ def test_redenomination_requires_explicit_different_commodity_units_effect() -> 
         "basis_commodity_id": None,
         "symbol_id": None,
     }
-    tables = {"corporate_actions": [action], "corporate_action_effects": [effect]}
+    tables = {
+        "corporate_actions": [action],
+        "corporate_action_effects": [effect],
+        "commodity_symbols": [],
+    }
     _action_effects(tables)
     for changed in (
         {"resulting_commodity_id": "old"},
@@ -652,7 +656,7 @@ def test_basis_application_cannot_target_a_whole_allocation() -> None:
         }
     }
     with pytest.raises(ContractError, match="action_application_target"):
-        _action_applications({"action_applications": [application]}, indexes)
+        _action_applications({"action_applications": [application]}, indexes, {})
 
 
 @pytest.mark.parametrize(

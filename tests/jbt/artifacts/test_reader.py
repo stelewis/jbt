@@ -1,14 +1,17 @@
+from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 from jsonschema import Draft202012Validator
+from tests.jbt.artifacts.snapshot_inputs import SnapshotInput, assemble_snapshot
 
+from jbt.artifacts import reader
 from jbt.artifacts.execution import stage_envelope
 from jbt.artifacts.integrity import byte_digest, decode_document
 from jbt.artifacts.parquet import WriterSettings, write_table
 from jbt.artifacts.reader import decode_typed_document, read_snapshot
-from jbt.artifacts.snapshot import OutputPayload, SnapshotInput, assemble_snapshot
+from jbt.artifacts.snapshot import OutputPayload
 from jbt.contracts import schemas
 from jbt.contracts.catalog import catalog
 from jbt.contracts.primitives import ContractError
@@ -19,10 +22,26 @@ if TYPE_CHECKING:
 
 
 def test_production_reader_revalidates_pinned_empty_snapshot(
-    tmp_path: Path, settings: WriterSettings, empty_record: SnapshotInput
+    tmp_path: Path,
+    settings: WriterSettings,
+    empty_record: SnapshotInput,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = assemble_snapshot(tmp_path, empty_record, settings)
+    read_payload = reader.read_payload
+    reads: Counter[str] = Counter()
+
+    def count_read(
+        root: Path, filename: str, expected_digest: str, *, maximum_bytes: int
+    ) -> bytes:
+        reads[filename] += 1
+        return read_payload(
+            root, filename, expected_digest, maximum_bytes=maximum_bytes
+        )
+
+    monkeypatch.setattr(reader, "read_payload", count_read)
     snapshot = read_snapshot(tmp_path, result.descriptor_digest)
+    assert reads == Counter({path.name: 1 for path in tmp_path.iterdir()})
     assert snapshot.descriptor_digest == result.descriptor_digest
     assert snapshot.tables["build"][0]["manifest_digest"] == result.manifest_digest
     assert snapshot.manifest["logical_content_digest"] == result.financial_digest
@@ -94,16 +113,17 @@ def test_builtin_model_schema_covers_complete_shared_table_wrapper(
 ) -> None:
     model = encode_json(
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "tables": {name: [] for name in empty_record.tables},
             "findings": [],
             "determinations": [],
             "derivations": [],
+            "booking_checks": [],
+            "inventory_issues": [],
             "review": {
                 "tail": [],
                 "receipts": [],
                 "rules": [],
-                "counts": {"pending_events": 0, "blocked_records": 0},
                 "proposals": [],
             },
         },

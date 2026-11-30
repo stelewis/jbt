@@ -71,6 +71,8 @@ class RecordKind(StrEnum):
     ORIGIN = "origin"
     EFFECT = "effect"
     ALLOCATION = "allocation"
+    DISPOSAL = "disposal"
+    FEE_ALLOCATION = "fee_allocation"
     CHANGE = "change"
     ACTION = "action"
     COUNTERPARTY = "counterparty"

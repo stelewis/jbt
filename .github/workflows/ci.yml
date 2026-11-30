@@ -66,7 +66,7 @@ jobs:
           trailing-whitespace end-of-file-fixer check-yaml check-added-large-files cspell
 
   lint:
-    name: Lint (ruff)
+    name: Static lint checks (ruff, tq)
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -83,6 +83,9 @@ jobs:
 
       - name: Ruff lint
         run: uv run --locked ruff check --output-format=github
+
+      - name: Test structure (tq)
+        run: uv run --locked tq check
 
   typecheck:
     name: Type check (ty)
@@ -117,25 +120,8 @@ jobs:
       - name: Setup Python + uv + deps
         uses: ./.github/actions/setup-python-uv
 
-      - name: Test quality
-        run: uv run --locked tq check
-
       - name: Run tests
         run: uv run --locked pytest -q
-
-      - name: Build distributions
-        run: uv build --no-sources
-
-      - name: Check distribution metadata and package payloads
-        run: uv run --locked python .github/scripts/check_release.py --distributions dist
-
-      - name: Exercise installed release CLI and checked replay
-        run: |
-          wheels=(dist/*.whl)
-          test "${#wheels[@]}" -eq 1
-          wheel="${wheels[0]}"
-          test -f "$wheel"
-          uv run --locked pytest -q -m e2e --release-wheel "$wheel"
 
   security:
     name: Security checks

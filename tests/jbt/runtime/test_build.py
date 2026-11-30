@@ -9,7 +9,23 @@ from jbt.checks.quantity import CheckKind
 from jbt.contracts.primitives import ContractError
 from jbt.contracts.schemas import checks_artifact_schema, validate_document
 from jbt.domain.canonical import encode_json
-from jbt.domain.journal import JournalHead, select_journal
+from jbt.domain.decisions import (
+    DecisionKind,
+    OrderBody,
+    ReviewBasisRef,
+    structural_references,
+)
+from jbt.domain.guards import GuardTarget
+from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.journal import (
+    JournalEntry,
+    JournalHead,
+    JournalOperation,
+    entry_digest,
+    select_journal,
+)
+from jbt.domain.review import compound_target
+from jbt.model.corrections import Decision
 from jbt.runtime.build import (
     _check_policy,
     _effective_configuration,
@@ -18,6 +34,7 @@ from jbt.runtime.build import (
     _model_payload,
     _source_configuration,
     _source_payload,
+    _validate_order_edges,
 )
 from jbt.runtime.checks import projected_model_checks
 from jbt.runtime.project import document, objects, read_project
@@ -39,6 +56,11 @@ def test_production_model_payload_never_claims_checks_ran(
         decode_document(_model_payload(project, inputs, (), journal, ()), "model")
     )
     assert "checks" not in payload
+    assert payload["booking_checks"]
+    assert all(
+        check["status"] == "pass"
+        for check in objects(payload["booking_checks"], "booking_checks")
+    )
     assert payload["determinations"]
     assert all(
         d["status"] == "resolved"
@@ -48,6 +70,57 @@ def test_production_model_payload_never_claims_checks_ran(
     checks = objects(source["checks"], "checks")
     assert all(c["check_kind"] == "source_reconciliation" for c in checks)
     assert all(c["status"] == "pass" for c in checks)
+
+
+def test_order_edges_cannot_swap_authenticated_declaration_ids() -> None:
+    entity = EntityId("invented-owner")
+    review = ReviewBasisRef("a" * 64, "b" * 64)
+    target = RecordId(entity, RecordKind.STEP, "c" * 64)
+    decisions: list[Decision] = []
+    edges: list[dict[str, object]] = []
+    for sequence, key in enumerate(("1", "2"), start=1):
+        body = OrderBody(
+            entity, review, RecordId(entity, RecordKind.STEP, key * 64), target
+        )
+        entry = JournalEntry(
+            sequence,
+            entry_digest(decisions[-1].entry) if decisions else None,
+            entity,
+            SemanticKey(f"order-{key}"),
+            DecisionKind.ORDER,
+            JournalOperation.RECORD,
+            None,
+            review.attempt_digest,
+            "Synthetic ordering evidence",
+            key * 64,
+        )
+        decisions.append(
+            Decision(
+                entry,
+                body,
+                compound_target(
+                    tuple(
+                        GuardTarget(ref, (), active=True)
+                        for ref in structural_references(body)
+                    )
+                ),
+            )
+        )
+        edges.append(
+            {
+                "before_step_id": body.before.value,
+                "after_step_id": body.after.value,
+                "constraint_kind": "decision",
+                "declaration_id": entry.revision_id.value,
+            }
+        )
+    _validate_order_edges(edges, tuple(decisions))
+    edges[0]["declaration_id"], edges[1]["declaration_id"] = (
+        edges[1]["declaration_id"],
+        edges[0]["declaration_id"],
+    )
+    with pytest.raises(ContractError, match="ordering_decision_endpoints"):
+        _validate_order_edges(edges, tuple(decisions))
 
 
 def test_each_effective_declaration_and_check_policy_is_in_cache_context(
@@ -107,6 +180,7 @@ def test_transfer_findings_preserve_posting_scope_not_source_evidence(
     [
         (CheckKind.TRANSFER, "transfer_conservation_failed"),
         (CheckKind.LIFECYCLE, "account_lifecycle_failed"),
+        (CheckKind.COMMUTATIVITY, "commutativity_failed"),
     ],
 )
 def test_financial_invariants_cannot_be_waived_by_output_policy(

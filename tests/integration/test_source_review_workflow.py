@@ -18,13 +18,17 @@ from jbt.contracts.primitives import ContractError
 from jbt.domain.canonical import encode_json
 from jbt.importers.ofx import extract, to_extraction
 from jbt.runtime import build as build_module
-from jbt.runtime.decisions import RevisionRequest, correct, decide
+from jbt.runtime.decisions import RevisionRequest, correct, decide, report, show
 from jbt.runtime.worker import BuildAttemptError, build, verify
-from jbt.storage.local import acquire, writer_lock
+from jbt.storage.local import StorageError, acquire, writer_lock
 
 if TYPE_CHECKING:
+    from jbt.domain.journal import JournalSelection
     from jbt.extraction import ExtractionContext
+    from jbt.model.corrections import Decision
     from jbt.runtime.execution import ObservedExecution
+    from jbt.runtime.project import Project
+    from jbt.runtime.resolution import ExtractInput
     from jbt.runtime.worker import BuildReport
 
 pytestmark = pytest.mark.integration
@@ -49,6 +53,43 @@ class SyntheticStatementImporter:
         return document
 
 
+def _recorded_purchase_basis(
+    root: Path, sequence: int, *, attempt: str, posting: str, amount: str
+) -> None:
+    entry = json.loads((root / "journal/entries" / f"{sequence:019}.json").read_bytes())
+    assert entry["reviewed_attempt_digest"] == attempt
+    body = json.loads((root / "inputs" / entry["payload_digest"]).read_bytes())
+    assert body["target"]["leg_id"] == posting
+    assert body["review"]["attempt_digest"] == attempt
+    basis = json.loads((root / "inputs" / body["review"]["basis_digest"]).read_bytes())
+    assert basis["schema_version"] == 2
+    assert basis["target"]["key"] == [posting]
+    leg = next(
+        field["value"] for field in basis["target"]["fields"] if field["name"] == "leg"
+    )
+    assert json.loads(leg)["amount"] == {"coefficient": amount, "scale": 0}
+
+
+def _without_rule_explanation(
+    project: Project,
+    extracts: tuple[ExtractInput, ...],
+    decisions: tuple[Decision, ...],
+    journal_selection: JournalSelection,
+    documents: tuple[str, ...],
+) -> bytes:
+    payload = json.loads(
+        _original_model_payload(
+            project, extracts, decisions, journal_selection, documents
+        )
+    )
+    assert payload["review"]["rules"]
+    payload["review"]["rules"] = []
+    return encode_json(payload, integer_strings=False)
+
+
+_original_model_payload = build_module._model_payload  # noqa: SLF001 - exercise replay semantics
+
+
 def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa: PLR0915 - one durable acceptance history
     tmp_path: Path,
     project_document: dict,
@@ -61,10 +102,24 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
         ),
         read_text=lambda _name: None,
     )
-    entry = SimpleNamespace(
-        name="ofx", dist=distribution, load=SyntheticStatementImporter
-    )
+    loaded: list[SyntheticStatementImporter] = []
+    used: list[SyntheticStatementImporter] = []
+    extract_source = SyntheticStatementImporter.extract
+
+    def load() -> SyntheticStatementImporter:
+        importer = SyntheticStatementImporter()
+        loaded.append(importer)
+        return importer
+
+    def extract_with_identity(
+        importer: SyntheticStatementImporter, data: bytes, context: ExtractionContext
+    ) -> dict:
+        used.append(importer)
+        return extract_source(importer, data, context)
+
+    entry = SimpleNamespace(name="ofx", dist=distribution, load=load)
     monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [entry])
+    monkeypatch.setattr(SyntheticStatementImporter, "extract", extract_with_identity)
     fixture = Path(__file__).parents[1] / "jbt/importers/fixtures_synthetic"
     main = (fixture / "main.ofx").read_bytes()
     sources = {
@@ -119,6 +174,9 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
         )
 
     first = run()
+    assert len(loaded) == 1
+    assert used
+    assert all(importer is loaded[0] for importer in used)
     before = read_attempt(root, first["attempt_digest"])
     posting = next(
         row
@@ -137,7 +195,13 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
         children=(),
         supersede=None,
     )
-    baseline = run()
+    _recorded_purchase_basis(
+        root,
+        1,
+        attempt=first["attempt_digest"],
+        posting=posting["posting_id"],
+        amount="5",
+    )
     current = (root / "current.json").read_bytes()
     project["sources"].append(accessions["revision"])
     with pytest.raises(BuildAttemptError) as disagreement:
@@ -147,6 +211,20 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
     assert receipt["outcome"] == "ambiguous"
     assert len(receipt["candidates"]) == 3
     assert (root / "current.json").read_bytes() == current
+    head = (root / "journal/head.json").read_bytes()
+    with pytest.raises(ContractError, match="correction_target_not_resolved"):
+        correct(
+            root,
+            attempt=disagreement.value.attempt,
+            identifier=posting["posting_id"],
+            decision_key="ambiguous",
+            reason="Cannot select one of several source interpretations",
+            field="postings.category_id",
+            value="expense",
+            children=(),
+            supersede=None,
+        )
+    assert (root / "journal/head.json").read_bytes() == head
     statements = {
         json.loads(
             next(
@@ -190,7 +268,14 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
     ]
     assert (root / "current.json").read_bytes() == current
     assert isinstance(original["entry_digest"], str)
-    correct(
+    report_reference = root / "attempts" / f"{attempt}.report"
+    report_digest = json.loads(report_reference.read_bytes())["report_digest"]
+    envelope = json.loads((root / "inputs" / report_digest).read_bytes())
+    model_digest = envelope["model_digest"]
+    model_path = root / "review-models" / model_digest
+    (root / "project.json").unlink()
+    assert report(root, attempt) == reviewed
+    revised = correct(
         root,
         attempt=attempt,
         identifier=posting["posting_id"],
@@ -201,17 +286,40 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
         children=(),
         supersede=original["entry_digest"],
     )
-
-    def interrupted(*_args: object) -> bytes:
-        code = "interrupted_sink"
-        raise ContractError(code, "beancount")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(build_module, "ledger", interrupted)
-        with pytest.raises(BuildAttemptError, match="interrupted_sink"):
-            run()
-    assert (root / "current.json").read_bytes() == current
+    shown = show(root, attempt=attempt, identifier=posting["posting_id"])
+    assert shown["targets"]
+    pinned_bodies = shown["journal_bodies"]
+    assert isinstance(pinned_bodies, dict)
+    assert original["entry_digest"] in pinned_bodies
+    assert revised["entry_digest"] not in pinned_bodies
+    _recorded_purchase_basis(
+        root, 4, attempt=attempt, posting=posting["posting_id"], amount="6"
+    )
+    model_path.write_bytes(b"edited")
+    with pytest.raises(StorageError, match=r"corrupt: model\.json"):
+        report(root, attempt)
+    model_path.unlink()
+    with pytest.raises(StorageError, match=r"missing: model\.json"):
+        report(root, attempt)
+    (root / "inputs" / report_digest).unlink()
+    report_reference.unlink()
+    head = (root / "journal/head.json").read_bytes()
+    with pytest.raises(StorageError, match="missing"):
+        correct(
+            root,
+            attempt=attempt,
+            identifier=posting["posting_id"],
+            decision_key="unavailable",
+            reason="An unavailable report cannot authorize an append",
+            field="postings.category_id",
+            value="expense",
+            children=(),
+            supersede=None,
+        )
+    assert (root / "journal/head.json").read_bytes() == head
+    loaded.clear()
     completed = run()
+    assert len(loaded) == 1
     after = read_attempt(root, completed["attempt_digest"])
     tables = after["model"]["tables"]
     assert [
@@ -230,14 +338,28 @@ def test_authoritative_reissue_requires_review_and_publishes_atomically(  # noqa
         descriptor_digest=completed["descriptor_digest"],
         expected_schema_digests=approved_schemas(),
     )
+    completed_envelope = json.loads(
+        (root / "inputs" / completed["review_report_digest"]).read_bytes()
+    )
+    generation_model = root / completed["generation"] / "model.json"
+    assert (
+        generation_model.read_bytes()
+        == (root / "review-models" / completed_envelope["model_digest"]).read_bytes()
+    )
     assert [
         (row["period_start"], row["period_end"])
         for row in snapshot.tables["statement_coverage"]
         if row["is_complete"] and not row["is_eclipsed"]
     ] == [("2026-01-01", "2026-02-01")]
-    assert baseline["descriptor_digest"] != completed["descriptor_digest"]
+    assert first["descriptor_digest"] != completed["descriptor_digest"]
+    loaded.clear()
+    used.clear()
+    monkeypatch.setattr(build_module, "_model_payload", _without_rule_explanation)
     assert verify(
         root,
         baseline_digest=completed["descriptor_digest"],
         execution=release_execution,
     )["equal"]
+    assert len(loaded) == 1
+    assert used
+    assert all(importer is loaded[0] for importer in used)

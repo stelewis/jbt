@@ -44,7 +44,7 @@
         "descriptive": ["broker_lot_id"]
       },
       "inventory_pools": {
-        "identifier": ["pool_id", "position_id", "declaration_id", "book_commodity_id"]
+        "identifier": ["pool_id", "position_id", "declaration_id", "book_commodity_id", "transfer_declaration_id"]
       },
       "inventory_allocations": {
         "identifier": ["allocation_id", "step_id", "allocation_kind", "method_declaration_id", "action_id"]
@@ -87,7 +87,7 @@
         "identifier": ["action_id", "action_kind", "commodity_id", "txn_id"]
       },
       "corporate_action_effects": {
-        "identifier": ["effect_id", "action_id", "effect_key", "effect_kind", "input_commodity_id", "resulting_commodity_id", "cash_commodity_id", "basis_commodity_id", "symbol_id", "scope_declaration_id"]
+        "identifier": ["effect_id", "action_id", "effect_key", "effect_kind", "input_commodity_id", "resulting_commodity_id", "cash_commodity_id", "basis_commodity_id", "symbol_id", "scope_declaration_id", "output_effect_key", "cash_position_id"]
       },
       "action_applications": {
         "identifier": ["effect_id", "target_kind", "target_id", "step_id", "application_role"]
@@ -174,7 +174,7 @@
     "opening_lots": {"lot_id": "lots", "declaration_id": "declarations"},
     "inventory_pools": {
       "position_id": "positions", "declaration_id": "declarations",
-      "book_commodity_id": "commodities"
+      "book_commodity_id": "commodities", "transfer_declaration_id": "declarations"
     },
     "inventory_allocations": {
       "step_id": "book_steps", "method_declaration_id": "declarations",
@@ -220,7 +220,7 @@
       "action_id": "corporate_actions", "input_commodity_id": "commodities",
       "resulting_commodity_id": "commodities", "cash_commodity_id": "commodities",
       "basis_commodity_id": "commodities", "symbol_id": "commodity_symbols",
-      "scope_declaration_id": "declarations"
+      "scope_declaration_id": "declarations", "cash_position_id": "positions"
     },
     "action_applications": {"effect_id": "corporate_action_effects", "step_id": "book_steps"},
     "accounts": {"declaration_id": "declarations", "operating_commodity_id": "commodities"},
@@ -467,7 +467,8 @@
         "pool_id": "string",
         "position_id": "string",
         "declaration_id": "string",
-        "book_commodity_id": "string"
+        "book_commodity_id": "string",
+        "transfer_declaration_id": "string?"
       }
     },
     {
@@ -743,6 +744,10 @@
         "basis_per_unit": "decimal?",
         "basis_total": "decimal?",
         "basis_commodity_id": "string?",
+        "basis_fraction": "decimal?",
+        "output_effect_key": "string?",
+        "unit_increment": "decimal?",
+        "cash_position_id": "string?",
         "symbol_id": "string?",
         "scope_declaration_id": "string?"
       }
@@ -1266,7 +1271,8 @@
       "corporate_action",
       "identity",
       "statement_revision",
-      "ordering",
+      "order",
+      "lot_selection",
       "rule",
       "assign",
       "split",
@@ -1309,6 +1315,7 @@
       "date"
     ],
     "links.link_kind": [
+      "action_settlement",
       "transfer",
       "settlement",
       "document",

@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from jbt.artifacts.beancount import BeancountProjectionError
-from jbt.artifacts.reader import read_pinned
+from jbt.artifacts.reader import PinnedSnapshot, read_pinned
+from jbt.artifacts.snapshot import SnapshotContent
 from jbt.contracts.primitives import ContractError
 from jbt.domain.canonical import encode_json
 from jbt.domain.errors import NumericLimitError
@@ -20,12 +21,15 @@ from jbt.runtime import inputs, stages, worker
 from jbt.runtime.decisions import report
 from jbt.runtime.execution import ObservedExecution, decode_execution
 from jbt.runtime.network import NetworkAccessError
+from jbt.runtime.project import objects
 from jbt.storage.local import acquire, writer_lock
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from jbt.runtime.build import BuildResult
+    from jbt.model.corrections import Decision
+    from jbt.runtime.build import BuildResult, BuildReview
+    from jbt.runtime.execution import SelectedExecution
     from jbt.runtime.inputs import InputSnapshot
     from jbt.runtime.project import Project
 
@@ -69,6 +73,7 @@ def test_missing_importer_retains_located_failure_without_cache(
         run_build(financial_root, release_execution)
     retained = report(financial_root, failure.value.attempt)
     assert retained["model"] is None
+    assert retained["failure"] == {"code": "importer_missing", "location": "ofx"}
     assert not (financial_root / "cache").exists()
 
 
@@ -172,9 +177,24 @@ def test_build_reuses_release_but_replay_allows_environment_changes(
     financial_root: Path, release_execution: ObservedExecution
 ) -> None:
     result = run_build(financial_root, release_execution)
+    envelope = json.loads(
+        (financial_root / "inputs" / result["review_report_digest"]).read_bytes()
+    )
+    model_digest = envelope["model_digest"]
+    model_path = financial_root / "review-models" / model_digest
+    model_path.write_bytes(b"damaged review model")
     warm = run_build(financial_root, release_execution)
     assert warm["executed"] == 0
     assert warm["reused"] > 0
+    assert warm["attempt_digest"] != result["attempt_digest"]
+    warm_envelope = json.loads(
+        (financial_root / "inputs" / warm["review_report_digest"]).read_bytes()
+    )
+    assert warm_envelope["model_digest"] == model_digest
+    assert (
+        model_path.read_bytes()
+        == (financial_root / warm["generation"] / "model.json").read_bytes()
+    )
     document = release_execution.document()
     document["runtime"]["version"] = "3.14.8"
     document["runtime"]["platform"] = "darwin"
@@ -182,12 +202,15 @@ def test_build_reuses_release_but_replay_allows_environment_changes(
     document["distributions"].insert(0, {"name": "harmless-extra", "version": "1"})
     changed = decode_execution(encode_json(document, integer_strings=False))
     current = (financial_root / "current.json").read_bytes()
+    staging = financial_root / "staging"
+    staging.rmdir()
     replay = worker.verify(
         financial_root, baseline_digest=result["descriptor_digest"], execution=changed
     )
     assert replay["equal"] is True
     assert replay["reused"] == 0
     assert replay["recorded_environment"] != replay["observed_environment"]
+    assert not staging.exists()
     assert (financial_root / "current.json").read_bytes() == current
     drifted = run_build(financial_root, changed)
     assert drifted["reused"] == 0
@@ -243,19 +266,19 @@ def test_caught_network_attempt_blocks_publication_and_verification(
         root: Path,
         snapshot: InputSnapshot,
         project: Project,
-        destination: Path,
         *,
-        execution: ObservedExecution,
+        selected: SelectedExecution,
+        decisions: tuple[Decision, ...],
         cache: Path | None,
         baseline: Mapping[str, Sequence[dict[str, object]]] | None,
-        review: dict[str, object] | None = None,
+        review: BuildReview | None = None,
     ) -> BuildResult:
         result = original(
             root,
             snapshot,
             project,
-            destination,
-            execution=execution,
+            selected=selected,
+            decisions=decisions,
             cache=cache,
             baseline=baseline,
             review=review,
@@ -318,32 +341,96 @@ def test_failed_invocation_does_not_poison_identical_input_retry(
     assert report(financial_root, failure.value.attempt) == blocked
 
 
-def test_compare_checks_financial_fields_outputs_and_findings(
-    financial_root: Path, release_execution: ObservedExecution
-) -> None:
-    result = run_build(financial_root, release_execution)
-    original = read_pinned(financial_root, result["descriptor_digest"])
-    for table in ("postings", "provenance", "observations"):
-        changed = {
-            name: [dict(row) for row in rows] for name, rows in original.tables.items()
-        }
-        key = next(key for key in changed[table][0] if key != "entity_id")
-        changed[table][0][key] = "changed"
-        with pytest.raises(ContractError, match=rf"table_mismatch: {table}"):
-            worker._compare(original, replace(original, tables=changed))  # noqa: SLF001
-    for artifact in original.manifest["artifacts"]:
-        if artifact["kind"] not in {"ledger", "summary"}:
-            continue
-        path = artifact["path"]
-        with pytest.raises(ContractError, match="output_mismatch"):
+def test_compare_checks_financial_fields_outputs_and_findings() -> None:
+    model = {
+        "findings": [{"code": "example", "scope": "bank", "blocking": False}],
+        "review": {
+            "receipts": [
+                {
+                    "entry_digest": "a" * 64,
+                    "outcome": "applied",
+                    "expected_digest": "b" * 64,
+                    "observed_digest": "b" * 64,
+                }
+            ],
+        },
+    }
+    original = PinnedSnapshot(
+        descriptor_digest="a" * 64,
+        tables={"postings": [{"amount_coefficient": "100"}]},
+        manifest={
+            "artifacts": [
+                {"kind": "ledger", "path": "ledger.beancount"},
+                {"kind": "model", "path": "model.json"},
+            ],
+            "numeric_limits": {},
+            "bindings": [],
+            "effective_declarations": [],
+            "derivations": [],
+            "checks": [{"check_id": "balance", "status": "pass"}],
+            "outputs": [],
+            "logical_content_digest": "b" * 64,
+            "entities": [{"entity_id": "synthetic", "as_of": "2026-01-31"}],
+        },
+        configuration={},
+        outputs={
+            "ledger.beancount": b"original ledger",
+            "model.json": encode_json(model, integer_strings=False),
+        },
+    )
+    candidate = SnapshotContent(
+        original.tables, original.manifest, original.outputs, "b" * 64
+    )
+    with pytest.raises(
+        ContractError, match=r"table_mismatch: postings\[row=0\]\.amount_coefficient"
+    ):
+        worker._compare(  # noqa: SLF001
+            original,
+            replace(candidate, tables={"postings": [{"amount_coefficient": "101"}]}),
+        )
+    with pytest.raises(ContractError, match=r"output_mismatch: ledger\.beancount"):
+        worker._compare(  # noqa: SLF001
+            original,
+            replace(
+                candidate,
+                payloads={**candidate.payloads, "ledger.beancount": b"changed ledger"},
+            ),
+        )
+    with pytest.raises(ContractError, match="financial_manifest_mismatch: checks"):
+        worker._compare(  # noqa: SLF001
+            original, replace(candidate, metadata={**candidate.metadata, "checks": []})
+        )
+    with pytest.raises(
+        ContractError, match="financial_manifest_mismatch: logical_content_digest"
+    ):
+        worker._compare(  # noqa: SLF001
+            original, replace(candidate, financial_digest="c" * 64)
+        )
+    for changed, code in (
+        ({**model, "findings": []}, "model_findings_mismatch"),
+        (
+            {
+                **model,
+                "review": {
+                    "receipts": [
+                        {**model["review"]["receipts"][0], "observed_digest": "c" * 64}
+                    ]
+                },
+            },
+            "decision_outcomes_mismatch",
+        ),
+    ):
+        with pytest.raises(ContractError, match=code):
             worker._compare(  # noqa: SLF001
                 original,
-                replace(original, outputs={**original.outputs, path: b"changed"}),
+                replace(
+                    candidate,
+                    payloads={
+                        **candidate.payloads,
+                        "model.json": encode_json(changed, integer_strings=False),
+                    },
+                ),
             )
-    with pytest.raises(ContractError, match="financial_manifest_mismatch"):
-        worker._compare(  # noqa: SLF001
-            original, replace(original, manifest={**original.manifest, "checks": []})
-        )
 
 
 def test_replay_diagnostic_preserves_location_and_environment_facts(
@@ -418,3 +505,49 @@ def test_replay_processing_failures_keep_environment_and_leave_baseline_unchange
             for path in financial_root.rglob("*")
             if path.is_file()
         }
+
+
+def test_invalid_projected_rows_and_manifest_references_do_not_publish(
+    financial_root: Path,
+    release_execution: ObservedExecution,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_build(financial_root, release_execution)
+    current = (financial_root / "current.json").read_bytes()
+    generations = financial_root / "generations"
+    published = set(generations.iterdir())
+    decode_tables = build_module._decode_tables  # noqa: SLF001 - inject bad projected rows
+
+    def duplicate_posting(model: object) -> dict[str, list[dict[str, object]]]:
+        tables = decode_tables(model)
+        tables["postings"].append(tables["postings"][-1])
+        return tables
+
+    with monkeypatch.context() as patch:
+        patch.setattr(build_module, "_decode_tables", duplicate_posting)
+        with pytest.raises(
+            worker.BuildAttemptError, match="primary_key_unique"
+        ) as invalid:
+            run_build(financial_root, release_execution)
+        failed = report(financial_root, invalid.value.attempt)
+        assert all(
+            check["check_id"] != "structure"
+            for check in objects(failed["checks"], "checks")
+        )
+        assert (financial_root / "current.json").read_bytes() == current
+        assert set(generations.iterdir()) == published
+
+    monkeypatch.setattr(build_module, "_bindings", lambda *_args: [])
+    with pytest.raises(
+        worker.BuildAttemptError, match="source_custody_reference"
+    ) as inconsistent:
+        run_build(financial_root, release_execution)
+    failed = report(financial_root, inconsistent.value.attempt)
+    structure = [
+        check
+        for check in objects(failed["checks"], "checks")
+        if check["check_id"] == "structure"
+    ]
+    assert [check["status"] for check in structure] == ["pass"]
+    assert (financial_root / "current.json").read_bytes() == current
+    assert set(generations.iterdir()) == published

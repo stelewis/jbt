@@ -20,7 +20,14 @@ from jbt.runtime.inputs import (
     require_source_size,
     source_importers,
 )
-from jbt.storage.local import Acquisition, acquire, put_retained, writer_lock
+from jbt.storage.local import (
+    Acquisition,
+    StorageCode,
+    StorageError,
+    acquire,
+    put_retained,
+    writer_lock,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -143,12 +150,48 @@ def test_capture_and_reload_only_selected_retained_inventory(
             lock=lock,
         )
     snapshot = captured.snapshot
-    loaded, project = inputs.load_inputs(tmp_path, snapshot.digest)
+    loaded, project, _ = inputs.load_inputs(tmp_path, snapshot.digest)
     assert loaded == snapshot
     assert project.entity.value == project_document["entity_id"]
     selected = ()
     with pytest.raises(ContractError, match="acquisition_inventory_changed"):
         inputs.load_inputs(tmp_path, snapshot.digest)
+
+
+def test_replay_selection_requires_attachment_bytes(
+    tmp_path: Path,
+    project_document: dict,
+    release_execution: ObservedExecution,
+) -> None:
+    attachment = tmp_path / "receipt.txt"
+    attachment.write_text("invented receipt", encoding="utf-8")
+    root = tmp_path / "record"
+    root.mkdir()
+    with writer_lock(root) as lock:
+        receipt = acquire(
+            root,
+            attachment,
+            retry_key="receipt",
+            acquired_at="2026-01-01T00:00:00Z",
+            source_scope_id="documents",
+            importer_id=None,
+            lock=lock,
+        )
+        project_document.update(sources=[], documents=[receipt.accession_id])
+        (root / "project.json").write_bytes(
+            encode_json(project_document, integer_strings=False)
+        )
+        captured = inputs.capture_inputs(
+            root,
+            project_path="project.json",
+            execution=release_execution,
+            baseline=None,
+            lock=lock,
+        )
+    (root / "objects" / receipt.object_digest).unlink()
+    with pytest.raises(StorageError) as missing:
+        inputs.load_inputs(root, captured.snapshot.digest)
+    assert missing.value.code is StorageCode.MISSING
 
 
 @pytest.mark.parametrize("operation", ["capture", "load"])
@@ -180,13 +223,13 @@ def test_oversized_source_binding_fails_before_inventory_reads(
         project_payload = encode_json(project_document, integer_strings=False)
         (root / "project.json").write_bytes(project_payload)
         project_digest = put_retained(root, project_payload, lock=lock)
-        selected_execution, _ = select_importers(release_execution, ("ofx",))
+        selected_execution = select_importers(release_execution, ("ofx",)).record
         execution_digest = put_retained(root, selected_execution.payload, lock=lock)
         digest = put_retained(
             root,
             encode_json(
                 {
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "project_digest": project_digest,
                     "execution_digest": execution_digest,
                     "timezone_rules": inputs.timezone_provenance(),

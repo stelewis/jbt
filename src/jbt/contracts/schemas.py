@@ -20,6 +20,7 @@ from jbt.contracts.primitives import (
     validate_json_values,
 )
 from jbt.domain.errors import TemporalError
+from jbt.domain.journal import DecisionKind
 from jbt.domain.time import validate_source_date
 
 _FORMATS = FormatChecker()
@@ -53,13 +54,39 @@ def _source_date_format(value: object) -> bool:
     return True
 
 
-def _object(properties: dict) -> dict:
+def _object(properties: dict, *, optional: tuple[str, ...] = ()) -> dict:
     return {
         "type": "object",
         "properties": properties,
-        "required": list(properties),
+        "required": [name for name in properties if name not in optional],
         "additionalProperties": False,
     }
+
+
+def _with_broker_matches(leg: dict) -> dict:
+    leg["properties"]["broker_matches"] = _array(
+        _shape("broker_lot_id:S units:N"), minimum=1
+    )
+    return leg
+
+
+def _action_effect(*, extracted: bool = False) -> dict:
+    fields = _table_fields(
+        "corporate_action_effects", exclude=("action_id", "effect_id", "effect_index")
+    )
+    if extracted:
+        for role in ("input", "resulting", "cash", "basis"):
+            field = f"{role}_commodity_id"
+            fields[f"{role}_commodity_token"] = fields.pop(field)
+    return _object(
+        fields,
+        optional=(
+            "output_effect_key",
+            "basis_fraction",
+            "unit_increment",
+            "cash_position_id",
+        ),
+    )
 
 
 def _array(item: dict, *, minimum: int = 0) -> dict:
@@ -68,6 +95,10 @@ def _array(item: dict, *, minimum: int = 0) -> dict:
 
 def _enum(values: str) -> dict:
     return {"enum": values.split("/")}
+
+
+def _decision_kind() -> dict:
+    return {"enum": [kind.value for kind in DecisionKind]}
 
 
 def _ref(name: str) -> dict:
@@ -162,7 +193,6 @@ def _common_definitions() -> dict:
         ),
         "Money": _shape("amount:N commodity_id:ID"),
         "EvidenceRef": _shape("kind:source_record/declaration id:ID"),
-        "StepRef": _shape("txn_id:ID step_key:ID"),
         "Binding": _shape(
             "source_scope_id:ID source_section:ID source_position_key:ID?"
         ),
@@ -198,13 +228,6 @@ def _common_definitions() -> dict:
             )
         )
     definitions["RecordRef"] = {"oneOf": ref_variants}
-    definitions["Guard"] = _object(
-        {
-            "target": _ref("RecordRef"),
-            "fields": {**_ref("L"), "minItems": 1},
-            "expected_digest": _ref("Digest"),
-        }
-    )
     definitions["TypedValue"] = {
         "oneOf": [
             _ref("S"),
@@ -312,7 +335,8 @@ def _declaration_definitions() -> dict:
             **_fields(
                 "opening_txn_id:ID posting_key:ID origin_key:ID position_id:ID "
                 "units:N acquisition_date:D? principal:Money? fees_complete:B "
-                "broker_lot_id:S? reference:N? reference_commodity_id:ID?"
+                "broker_lot_id:S? book_commodity_id:ID? "
+                "reference:N? reference_commodity_id:ID?"
             ),
             "fees": _array(
                 _shape(
@@ -328,16 +352,12 @@ def _declaration_definitions() -> dict:
         {
             **_table_fields("corporate_actions", exclude=("action_id", "txn_id")),
             **_fields(
-                "event_key:ID event_state:pending/recognized/cancelled/retracted "
-                "review_state:reviewed/unreviewed/ignored"
+                "event_key:ID event_state:pending/recognized/cancelled/retracted"
             ),
-            "effects": _array(
-                _object(
-                    _table_fields(
-                        "corporate_action_effects",
-                        exclude=("action_id", "effect_id", "effect_index"),
-                    )
-                )
+            "reason": {**_ref("S"), "pattern": r"\S"},
+            "effects": _array(_action_effect(), minimum=1),
+            "settlement": _nullable(
+                _shape("declaration_key:ID event_key:ID posting_key:ID")
             ),
             "evidence": _array(_ref("EvidenceRef")),
         },
@@ -348,7 +368,8 @@ def _declaration_definitions() -> dict:
             **_fields(
                 "method:STRICT/FIFO/LIFO/AVERAGE/NONE "
                 "acquisition_date_role:traded/posted/settled/value "
-                "fee_attribution_declaration_id:ID rounding:Rounding"
+                "fee_attribution_declaration_id:ID result_category_id:ID? "
+                "rounding:Rounding"
             ),
             "position_ids": {**_ref("L"), "minItems": 1},
             "tie_break": {"const": "origin_key"},
@@ -372,7 +393,7 @@ def _declaration_definitions() -> dict:
                             "source_commodity_id:ID target_commodity_id:ID "
                             "rate:N rounding:Rounding"
                         ),
-                        "evidence": _array(_ref("EvidenceRef")),
+                        "evidence": _array(_ref("EvidenceRef"), minimum=1),
                     }
                 )
             ),
@@ -389,14 +410,6 @@ def _declaration_definitions() -> dict:
             "slices": _array(
                 _shape("fee_source:RecordRef target:RecordRef amount:Money")
             ),
-        },
-    )
-    variant(
-        "ordering",
-        {
-            **_fields("before:StepRef after:StepRef reason:S"),
-            "guards": _array(_ref("Guard"), minimum=1),
-            "evidence": _array(_ref("EvidenceRef")),
         },
     )
     variant(
@@ -423,7 +436,7 @@ def _declaration_definitions() -> dict:
         },
     )
     transaction = _table_fields("transactions", exclude=("txn_id",))
-    transaction["legs"] = _array(
+    authored_leg = _with_broker_matches(
         _object(
             {
                 "posting_key": _ref("ID"),
@@ -434,6 +447,18 @@ def _declaration_definitions() -> dict:
             }
         )
     )
+    authored_leg["properties"]["components"] = _array(
+        _object(
+            {
+                **_fields(
+                    "component_key:ID amount:N commodity_id:ID basis:total/per_unit"
+                ),
+                "component_kind": {"const": "principal"},
+            }
+        ),
+        minimum=1,
+    )
+    transaction["legs"] = _array(authored_leg)
     assertion = _table_fields(
         "balance_assertions", exclude=("assertion_set_id", "statement_id")
     )
@@ -578,6 +603,8 @@ def declaration_schema() -> dict:
         "statement_revision",
         "transfer",
         "link",
+        "order",
+        "lot_selection",
     ):
         defs[kind] = {
             key: value
@@ -625,7 +652,7 @@ def journal_entry_schema() -> dict:
                 "previous_entry_digest": _nullable(digest),
                 "entity_id": _ref("ID"),
                 "declaration_key": _ref("ID"),
-                "kind": _enum("assign/split/identity/statement_revision/transfer/link"),
+                "kind": _decision_kind(),
                 "operation": _enum("record/supersede/retract"),
                 "prior_entry_digest": _nullable(digest),
                 "reviewed_attempt_digest": digest,
@@ -730,6 +757,7 @@ def decision_body_schema() -> dict:
     ]
     definitions["Assignment"] = {"oneOf": [*event_assignments, *leg_assignments]}
     definitions["SplitChild"] = _shape("child_key:ID amount:N")
+    definitions["LotSlice"] = _shape("position_id:ID lot_id:Digest units:N")
 
     def body(kind: str, fields: dict) -> dict:
         return _object(
@@ -765,6 +793,14 @@ def decision_body_schema() -> dict:
                 {
                     "parent": _ref("LegRef"),
                     "children": _array(_ref("SplitChild"), minimum=2),
+                },
+            ),
+            body("order", _fields("before:Digest after:Digest")),
+            body(
+                "lot_selection",
+                {
+                    "target": _ref("Digest"),
+                    "slices": _array(_ref("LotSlice"), minimum=1),
                 },
             ),
             body(
@@ -816,6 +852,14 @@ def decision_body_schema() -> dict:
                     "link_kind": {"const": "lifecycle"},
                     "attempt": _ref("EventRef"),
                     "fee": _ref("EventRef"),
+                },
+            ),
+            body(
+                "link",
+                {
+                    "link_kind": {"const": "action_settlement"},
+                    "action": _ref("EventRef"),
+                    "cash": _ref("LegRef"),
                 },
             ),
         ],
@@ -956,27 +1000,33 @@ def extraction_schema() -> dict:
     }
     roles = ("authorized", "traded", "posted", "settled", "value")
     dates = {f"date_{role}": _nullable(_ref("SourceDate")) for role in roles}
-    leg = _object(
-        {
-            **_fields(
-                "posting_key:ID source_account_identifier:S? source_position_key:ID? "
-                "commodity_token:S amount:N symbol_as_stated:S? broker_lot_id:S? "
-                "price_per_unit:N? price_commodity_token:S? original_amount:N? "
-                "original_commodity_token:S? fx_rate_as_stated:N? "
-                "fx_base_commodity_token:S? fx_quote_commodity_token:S?"
-            ),
-            **dates,
-            **{f"date_{role}_mode": _enum("inherit/value/unknown") for role in roles},
-            "posting_role": _table_fields("postings")["posting_role"],
-            "components": _array(
-                _shape(
-                    "component_key:ID "
-                    "component_kind:principal/commission/fee/"
-                    "tax_withheld/accrued_interest "
-                    "amount:Money basis:total/per_unit"
-                )
-            ),
-        }
+    leg = _with_broker_matches(
+        _object(
+            {
+                **_fields(
+                    "posting_key:ID source_account_identifier:S? "
+                    "source_position_key:ID? "
+                    "commodity_token:S amount:N symbol_as_stated:S? broker_lot_id:S? "
+                    "price_per_unit:N? price_commodity_token:S? original_amount:N? "
+                    "original_commodity_token:S? fx_rate_as_stated:N? "
+                    "fx_base_commodity_token:S? fx_quote_commodity_token:S?"
+                ),
+                **dates,
+                **{
+                    f"date_{role}_mode": _enum("inherit/value/unknown")
+                    for role in roles
+                },
+                "posting_role": _table_fields("postings")["posting_role"],
+                "components": _array(
+                    _shape(
+                        "component_key:ID "
+                        "component_kind:principal/commission/fee/"
+                        "tax_withheld/accrued_interest "
+                        "amount:N commodity_token:S basis:total/per_unit"
+                    )
+                ),
+            }
+        )
     )
     variants = {
         "transaction": _object(
@@ -1033,15 +1083,15 @@ def extraction_schema() -> dict:
                     "record_date:SourceDate? payment_date:SourceDate? status_token:S?"
                 ),
                 "action_kind": _table_fields("corporate_actions")["action_kind"],
-                "effects": _array(
-                    _object(
-                        _table_fields(
-                            "corporate_action_effects",
-                            exclude=("effect_id", "effect_index", "action_id"),
-                        )
+                "effects": _array(_action_effect(extracted=True), minimum=1),
+                "settlement": _nullable(
+                    _shape(
+                        "source_key_domain:ID source_key:ID event_key:ID posting_key:ID"
                     )
                 ),
-            }
+                "legs": _array(leg),
+            },
+            optional=("legs", "settlement"),
         ),
         "observation": _shape(
             "subject_source_record_id:ID? field_name:ID "
@@ -1412,6 +1462,10 @@ def _artifact_column_schema(column: dict) -> dict:
     return _nullable(definition) if column["nullable"] else definition
 
 
+MODEL_ARTIFACT_VERSION = 2
+REVIEW_REPORT_VERSION = 3
+
+
 @_isolated_schema
 def model_artifact_schema() -> dict:
     """Describe the complete shared-table execution model wrapper."""
@@ -1432,7 +1486,7 @@ def model_artifact_schema() -> dict:
         "$defs": _publication_definitions(),
         **_object(
             {
-                "schema_version": {"const": 1},
+                "schema_version": {"type": "integer", "const": MODEL_ARTIFACT_VERSION},
                 "tables": _object(tables),
                 "findings": _artifact_array(
                     _shape("code:ID scope:ID blocking:B severity:info/warning/error")
@@ -1444,6 +1498,28 @@ def model_artifact_schema() -> dict:
                     **_artifact_array(_ref("ID")),
                     "uniqueItems": True,
                 },
+                "booking_checks": checks_artifact_schema()["properties"]["checks"],
+                "inventory_issues": _artifact_array(
+                    _object(
+                        {
+                            **_fields(
+                                "code:ID event_id:ID posting_id:ID position_id:ID "
+                                "requested_units:N policy_declaration_id:ID blocking:B"
+                            ),
+                            "candidates": _array(
+                                {
+                                    "oneOf": [
+                                        _shape(
+                                            "lot_id:ID available_units:N "
+                                            "acquisition_date:D? broker_lot_id:S?"
+                                        ),
+                                        _shape("pool_id:ID available_units:N"),
+                                    ]
+                                }
+                            ),
+                        }
+                    )
+                ),
                 "review": review_evidence_schema(),
             }
         ),
@@ -1475,7 +1551,7 @@ def review_evidence_schema() -> dict:
             "entity_id": _ref("ID"),
             "table": _enum(
                 "review_events/review_legs/review_sources/review_statements/"
-                "review_merge/review_documents"
+                "review_merge/review_documents/review_steps/review_lot_selections"
             ),
             "key": {"type": "array", "items": _ref("ID"), "minItems": 1, "maxItems": 1},
             "active": {"type": "boolean"},
@@ -1497,7 +1573,6 @@ def review_evidence_schema() -> dict:
     return _object(
         {
             "tail": _array(target),
-            "counts": _shape("pending_events:I blocked_records:I"),
             "proposals": _array(
                 {
                     "oneOf": [
@@ -1540,7 +1615,8 @@ def review_evidence_schema() -> dict:
                                     "entity_id": _ref("ID"),
                                     "table": _enum(
                                         "review_events/review_legs/review_sources/"
-                                        "review_statements/review_merge/review_documents"
+                                        "review_statements/review_merge/review_documents/"
+                                        "review_steps/review_lot_selections"
                                     ),
                                     "key": {
                                         "type": "array",
@@ -1606,14 +1682,28 @@ def review_evidence_schema() -> dict:
 @_isolated_schema
 def review_report_schema() -> dict:
     """Seal attempt lineage independently of financial output publication."""
-    model = model_artifact_schema()
     head = journal_head_schema()
+    definitions = _publication_definitions()
+    names = (
+        "Check",
+        "CheckValue",
+        "RecordRef",
+        "EvidenceRef",
+        "ID",
+        "S",
+        "I",
+        "B",
+        "D",
+        "L",
+        "N",
+        "Digest",
+    )
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$defs": model["$defs"],
+        "$defs": {name: definitions[name] for name in names},
         **_object(
             {
-                "schema_version": {"type": "integer", "const": 1},
+                "schema_version": {"type": "integer", "const": REVIEW_REPORT_VERSION},
                 "attempt_digest": _ref("Digest"),
                 "selection": _object(
                     {
@@ -1625,24 +1715,18 @@ def review_report_schema() -> dict:
                                 if key not in {"$defs", "$schema"}
                             }
                         ),
-                        "journal_headers": _array(_ref("Digest")),
-                        "journal_bases": _array(_ref("Digest")),
                         "uncommitted_sequences": _array(
                             {"type": "integer", "minimum": 1}
                         ),
                     }
                 ),
-                "model": _nullable(
-                    {
-                        key: value
-                        for key, value in model.items()
-                        if key not in {"$defs", "$schema"}
-                    }
-                ),
+                "model_digest": _nullable(_ref("Digest")),
                 "checks": _array(_ref("Check")),
                 "failure": _nullable(_shape("code:ID location:S")),
             }
         ),
+        "if": {"properties": {"model_digest": {"type": "null"}}},
+        "then": {"properties": {"failure": {"type": "object"}}},
     }
 
 
@@ -1677,11 +1761,12 @@ def summary_artifact_schema() -> dict:
                             "sequence": _ref("I"),
                             "entry_digest": _nullable(_ref("Digest")),
                             "active": _array(
-                                _shape(
-                                    "decision_key:ID "
-                                    "kind:assign/split/identity/statement_revision/"
-                                    "transfer/link "
-                                    "logical_position:I"
+                                _object(
+                                    {
+                                        "decision_key": _ref("ID"),
+                                        "kind": _decision_kind(),
+                                        "logical_position": _ref("I"),
+                                    }
                                 )
                             ),
                             "uncommitted_sequences": _array(_ref("I")),

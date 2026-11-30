@@ -7,28 +7,39 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
-from jbt.artifacts.attempt import encode_review_report
+from jbt.artifacts.attempt import ModelPayload, encode_review_report
 from jbt.artifacts.beancount import BeancountProjectionError
 from jbt.artifacts.integrity import (
     ArtifactIntegrityError,
     decode_document,
     require_digest,
 )
-from jbt.artifacts.reader import PinnedSnapshot, read_pinned, read_snapshot
+from jbt.artifacts.reader import PinnedSnapshot, read_pinned
 from jbt.contracts.primitives import ContractError, require
+from jbt.contracts.schemas import REVIEW_REPORT_VERSION
 from jbt.domain.canonical import encode_json
 from jbt.domain.errors import DomainError
+from jbt.domain.journal import encode_head
 from jbt.extraction import ExtractionError
-from jbt.runtime.build import execute, review_document
-from jbt.runtime.execution import ObservedExecution, decode_execution, select_importers
+from jbt.runtime.build import BuildReview, execute
+from jbt.runtime.decisions import authenticate_decisions
+from jbt.runtime.execution import ObservedExecution, select_importers
 from jbt.runtime.inputs import capture_inputs, confined, load_inputs, source_importers
 from jbt.runtime.network import NetworkAccessError, processing
 from jbt.runtime.project import document, objects, text
-from jbt.storage.attempts import retain_report
-from jbt.storage.local import Current, StorageError, publish, read_retained, writer_lock
+from jbt.storage.attempts import retain_model, retain_report
+from jbt.storage.local import (
+    Current,
+    StorageError,
+    publish,
+    read_retained,
+    writer_lock,
+)
 
 if TYPE_CHECKING:
-    from jbt.runtime.inputs import InputSnapshot
+    from jbt.artifacts.snapshot import SnapshotContent
+    from jbt.runtime.inputs import CapturedInputs, InputSnapshot
+    from jbt.storage.local import WriterLock
 
 type ReplayFailure = (
     ContractError
@@ -153,21 +164,47 @@ def _selection(baseline: PinnedSnapshot) -> str:
     return digest
 
 
-def _financial_outputs(snapshot: PinnedSnapshot) -> dict[str, bytes]:
+def _financial_outputs(
+    metadata: dict[str, object], payloads: dict[str, bytes]
+) -> dict[str, bytes]:
     return {
-        text(item["path"], "output"): snapshot.outputs[text(item["path"], "output")]
-        for item in objects(snapshot.manifest["artifacts"], "artifacts")
+        text(item["path"], "output"): payloads[text(item["path"], "output")]
+        for item in objects(metadata["artifacts"], "artifacts")
         if item["kind"] in {"ledger", "summary"}
     }
 
 
-def _compare(baseline: PinnedSnapshot, candidate: PinnedSnapshot) -> None:
-    """Compare financial facts without requiring identical runtime metadata."""
+def _replay_model(metadata: dict[str, object], payloads: dict[str, bytes]) -> bytes:
     require(
-        baseline.outputs.get("model.json") == candidate.outputs.get("model.json"),
-        "model_review_mismatch",
+        any(
+            item["kind"] == ModelPayload.kind and item["path"] == ModelPayload.path
+            for item in objects(metadata["artifacts"], "artifacts")
+        ),
+        "model_artifact_inventory_mismatch",
         "verify",
     )
+    return payloads[ModelPayload.path]
+
+
+def _replay_evidence(payload: bytes) -> tuple[object, list[tuple[object, ...]]]:
+    model = decode_document(payload, ModelPayload.path)
+    receipts = objects(document(model["review"])["receipts"], "receipts")
+    return model["findings"], [
+        tuple(
+            receipt[field]
+            for field in (
+                "entry_digest",
+                "outcome",
+                "expected_digest",
+                "observed_digest",
+            )
+        )
+        for receipt in receipts
+    ]
+
+
+def _compare(baseline: PinnedSnapshot, candidate: SnapshotContent) -> None:
+    """Compare financial facts without requiring identical runtime metadata."""
     require(
         set(baseline.tables) == set(candidate.tables),
         "table_inventory_mismatch",
@@ -186,8 +223,8 @@ def _compare(baseline: PinnedSnapshot, candidate: PinnedSnapshot) -> None:
                     f"{name}[row={ordinal}].{field}",
                 )
     expected_outputs, observed_outputs = (
-        _financial_outputs(baseline),
-        _financial_outputs(candidate),
+        _financial_outputs(baseline.manifest, baseline.outputs),
+        _financial_outputs(candidate.metadata, candidate.payloads),
     )
     require(
         expected_outputs.keys() == observed_outputs.keys(),
@@ -203,13 +240,17 @@ def _compare(baseline: PinnedSnapshot, candidate: PinnedSnapshot) -> None:
         "derivations",
         "checks",
         "outputs",
-        "logical_content_digest",
     ):
         require(
-            baseline.manifest[key] == candidate.manifest[key],
+            baseline.manifest[key] == candidate.metadata[key],
             "financial_manifest_mismatch",
             key,
         )
+    require(
+        baseline.manifest["logical_content_digest"] == candidate.financial_digest,
+        "financial_manifest_mismatch",
+        "logical_content_digest",
+    )
     require(
         [
             (item["entity_id"], item["as_of"])
@@ -217,10 +258,56 @@ def _compare(baseline: PinnedSnapshot, candidate: PinnedSnapshot) -> None:
         ]
         == [
             (item["entity_id"], item["as_of"])
-            for item in objects(candidate.manifest["entities"], "entities")
+            for item in objects(candidate.metadata["entities"], "entities")
         ],
         "financial_manifest_mismatch",
         "entities",
+    )
+    expected_model = _replay_model(baseline.manifest, baseline.outputs)
+    observed_model = _replay_model(candidate.metadata, candidate.payloads)
+    if expected_model != observed_model:
+        expected_findings, expected_guards = _replay_evidence(expected_model)
+        observed_findings, observed_guards = _replay_evidence(observed_model)
+        require(
+            expected_findings == observed_findings, "model_findings_mismatch", "verify"
+        )
+        require(
+            expected_guards == observed_guards, "decision_outcomes_mismatch", "verify"
+        )
+
+
+def _seal_review(
+    root: Path,
+    captured: CapturedInputs,
+    review: BuildReview,
+    *,
+    lock: WriterLock,
+    failure: ReplayFailure | None,
+) -> str:
+    snapshot = captured.snapshot
+    model_digest = (
+        retain_model(root, review.model.content, lock=lock)
+        if review.model is not None
+        else None
+    )
+    diagnostic = None
+    if failure is not None:
+        code, location = _failure_facts(failure)
+        diagnostic = {"code": code, "location": location}
+    envelope = {
+        "schema_version": REVIEW_REPORT_VERSION,
+        "attempt_digest": captured.attempt_digest,
+        "selection": {
+            "input_digest": snapshot.digest,
+            "journal_head": decode_document(encode_head(snapshot.journal.head), "head"),
+            "uncommitted_sequences": list(snapshot.journal_uncommitted),
+        },
+        "model_digest": model_digest,
+        "checks": review.checks,
+        "failure": diagnostic,
+    }
+    return retain_report(
+        root, captured.attempt_digest, encode_review_report(envelope), lock=lock
     )
 
 
@@ -248,12 +335,8 @@ def build(
                 baseline=pinned,
                 lock=lock,
             )
-            selected = captured.snapshot
-            snapshot, project_document = load_inputs(root, selected.digest)
-            require(snapshot == selected, "input_snapshot_changed", "build")
-            execution = decode_execution(read_retained(root, snapshot.execution_digest))
-            review = review_document(snapshot)
-            review["attempt_digest"] = captured.attempt_digest
+            execution = captured.execution.record
+            review = BuildReview()
             staging = confined(root, "staging")
             staging.mkdir(mode=0o700, exist_ok=True)
             with tempfile.TemporaryDirectory(
@@ -263,14 +346,15 @@ def build(
                 try:
                     result = execute(
                         root,
-                        snapshot,
-                        project_document,
-                        destination,
-                        execution=execution,
+                        captured.snapshot,
+                        captured.project,
+                        selected=captured.execution,
+                        decisions=captured.decisions,
                         cache=confined(root, "cache") if execution.is_release else None,
                         baseline=baseline.tables if baseline else None,
                         review=review,
                     )
+                    snapshot = result.snapshot.write(destination)
                     guard.check()
                 except (
                     ContractError,
@@ -281,26 +365,16 @@ def build(
                     StorageError,
                     NetworkAccessError,
                 ) as failure:
-                    code, location = _failure_facts(failure)
-                    review["failure"] = {"code": code, "location": location}
-                    retain_report(
-                        root,
-                        captured.attempt_digest,
-                        encode_review_report(review),
-                        lock=lock,
-                    )
+                    _seal_review(root, captured, review, lock=lock, failure=failure)
                     raise BuildAttemptError(
                         failure, captured.attempt_digest
                     ) from failure
-                report_digest = retain_report(
-                    root,
-                    captured.attempt_digest,
-                    encode_review_report(review),
-                    lock=lock,
-                )
                 try:
+                    report_digest = _seal_review(
+                        root, captured, review, lock=lock, failure=None
+                    )
                     published = publish(
-                        root, destination, result.snapshot.descriptor_digest, lock=lock
+                        root, destination, snapshot.descriptor_digest, lock=lock
                     )
                 except (StorageError, ArtifactIntegrityError) as failure:
                     raise BuildAttemptError(
@@ -309,8 +383,8 @@ def build(
         return {
             "generation": published.path.relative_to(root).as_posix(),
             "descriptor_digest": published.descriptor_digest,
-            "manifest_digest": result.snapshot.manifest_digest,
-            "financial_digest": result.snapshot.financial_digest,
+            "manifest_digest": snapshot.manifest_digest,
+            "financial_digest": snapshot.financial_digest,
             "executed": len(result.executed),
             "reused": len(result.reused),
             "producer": execution.document()["producer"],
@@ -326,8 +400,7 @@ def verify(
     with processing() as guard:
         baseline = _pin(root, baseline_digest)
         digest = _selection(baseline)
-        snapshot, project = load_inputs(root, digest)
-        historical = decode_execution(read_retained(root, snapshot.execution_digest))
+        snapshot, project, historical = load_inputs(root, digest)
         require(
             execution.is_release
             and historical.is_release
@@ -335,9 +408,8 @@ def verify(
             "historical_producer_mismatch_install_recorded_release",
             historical.producer_version,
         )
-        execution, _ = select_importers(
-            execution, source_importers(snapshot.acquisitions)
-        )
+        selected = select_importers(execution, source_importers(snapshot.acquisitions))
+        execution = selected.record
         require(
             execution.is_release,
             "historical_importer_mismatch_install_recorded_release",
@@ -354,33 +426,28 @@ def verify(
             "historical_selection_mismatch",
             "verify",
         )
-        staging = confined(root, "staging")
-        staging.mkdir(mode=0o700, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            prefix="jbt-verify-", dir=staging
-        ) as directory:
-            destination = Path(directory)
-            try:
-                result = execute(
-                    root,
-                    snapshot,
-                    project,
-                    destination,
-                    execution=execution,
-                    cache=None,
-                    baseline=_comparison(root, snapshot),
-                )
-                candidate = read_snapshot(
-                    destination, result.snapshot.descriptor_digest
-                )
-                _compare(baseline, candidate)
-            except (
-                ContractError,
-                DomainError,
-                ExtractionError,
-                BeancountProjectionError,
-            ) as error:
-                raise ReplayMismatchError(error, historical, execution) from error
+        try:
+            comparison = _comparison(root, snapshot)
+            decisions = authenticate_decisions(
+                root, journal=snapshot.journal, pinned_bases=snapshot.journal_bases
+            )
+            result = execute(
+                root,
+                snapshot,
+                project,
+                selected=selected,
+                decisions=decisions.active,
+                cache=None,
+                baseline=comparison,
+            )
+            _compare(baseline, result.snapshot.content)
+        except (
+            ContractError,
+            DomainError,
+            ExtractionError,
+            BeancountProjectionError,
+        ) as error:
+            raise ReplayMismatchError(error, historical, execution) from error
         guard.check()
         return {
             "baseline": baseline_digest,

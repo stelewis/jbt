@@ -4,7 +4,6 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 from math import gcd
-from unicodedata import normalize
 
 from jbt.domain.errors import (
     ArithmeticDomainError,
@@ -281,81 +280,38 @@ def _stored(coefficient: int, scale: int) -> ExactDecimal:
     return ExactDecimal(str(coefficient), scale, None)
 
 
-@dataclass(frozen=True, slots=True)
-class WeightedSlice:
-    """A caller-selected stable allocation key and nonnegative weight."""
-
-    key: str
-    weight: ExactDecimal
-
-    def __post_init__(self) -> None:
-        """Require a named slice and a known nonnegative weight."""
-        if (
-            not isinstance(self.key, str)
-            or not self.key
-            or normalize("NFC", self.key) != self.key
-        ):
-            raise ArithmeticDomainError(
-                constraint="slice_key_required", location="allocation"
-            )
-        if not isinstance(
-            self.weight, ExactDecimal
-        ) or self.weight.coefficient.startswith("-"):
-            raise ArithmeticDomainError(
-                constraint="nonnegative_weight_required", location="allocation"
-            )
-
-
-@dataclass(frozen=True, slots=True)
-class AllocatedSlice:
-    """An exact allocation with its separately observable rounding residual."""
-
-    key: str
-    amount: ExactDecimal
-    residual: ExactDecimal
-
-
 def allocate_residual(
     total: ExactDecimal,
-    slices: tuple[WeightedSlice, ...],
+    weights: tuple[ExactDecimal, ...],
     policy: RoundingPolicy,
-) -> tuple[AllocatedSlice, ...]:
-    """Allocate in supplied stable order; assign the residual to its last key."""
-    if (
-        not isinstance(slices, tuple)
-        or not slices
-        or len({item.key for item in slices}) != len(slices)
-    ):
+) -> tuple[ExactDecimal, ...]:
+    """Allocate by rounded cumulative shares in the supplied stable order."""
+    if any(weight.coefficient.startswith("-") for weight in weights):
         raise ArithmeticDomainError(
-            constraint="unique_nonempty_slices_required", location="allocation"
+            constraint="nonnegative_weight_required", location="allocation"
         )
     if total.scale > policy.scale:
         raise ArithmeticDomainError(
             constraint="total_not_at_rounding_scale", location="allocation"
         )
-    weight = BoundedRational(0, 1, 0)
-    for item in slices:
-        weight = weight.add(item.weight.rational())
-    if not weight.numerator:
+    zero = BoundedRational(0, 1, 0)
+    weight_total = zero
+    for weight in weights:
+        weight_total = weight_total.add(weight.rational())
+    if not weight_total.numerator:
         raise ArithmeticDomainError(
             constraint="positive_total_weight_required", location="allocation"
         )
-    allocated = BoundedRational(0, 1, 0)
-    result: list[AllocatedSlice] = []
-    zero = ExactDecimal("0", 0, None)
-    for item in slices:
-        share = total.rational().multiply(item.weight.rational()).divide(weight)
-        amount = share.round(policy)
-        result.append(AllocatedSlice(item.key, amount, zero))
-        allocated = allocated.add(amount.rational())
-    residual = total.rational().subtract(allocated).exact_decimal()
-    final = result[-1]
-    amount = final.amount.rational().add(residual.rational()).exact_decimal()
-    if amount.coefficient != "0" and amount.coefficient.startswith(
-        "-"
-    ) != total.coefficient.startswith("-"):
-        raise ArithmeticDomainError(
-            constraint="residual_reverses_slice_sign", location="allocation"
+    allocated = consumed = zero
+    amount = total.rational()
+    result = []
+    for weight in weights:
+        consumed = consumed.add(weight.rational())
+        boundary = (
+            amount
+            if consumed == weight_total
+            else amount.multiply(consumed).divide(weight_total).round(policy).rational()
         )
-    result[-1] = AllocatedSlice(final.key, amount, residual)
+        result.append(boundary.subtract(allocated).exact_decimal())
+        allocated = boundary
     return tuple(result)

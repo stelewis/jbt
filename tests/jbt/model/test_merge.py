@@ -14,6 +14,7 @@ from jbt.domain.identity import (
     source_record_digest,
 )
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, FactKind
 from jbt.domain.time import Precision, TimeObservation, TimeRole
@@ -134,7 +135,11 @@ def movement(  # noqa: PLR0913 - independent synthetic source coordinates
         None,
         (
             SourceLeg(
-                SemanticKey("cash"), "USD", ExactDecimal(str(amount), 0, None), None
+                SemanticKey("cash"),
+                "USD",
+                ExactDecimal(str(amount), 0, None),
+                None,
+                role=PostingRole.CASH,
             ),
         ),
         False,  # noqa: FBT003
@@ -948,3 +953,17 @@ def test_occurrence_split_and_family_redirect_retire_only_wholly_moved_ids() -> 
         ),
     )
     assert len(redirected.events) == 1
+
+
+def test_same_key_confirmations_cannot_disagree_on_economic_role() -> None:
+    original = movement("original", "A", -5)
+    confirming = movement("confirming", "A", -5)
+    confirming = replace(
+        confirming,
+        legs=tuple(replace(leg, role=PostingRole.PRINCIPAL) for leg in confirming.legs),
+    )
+    resolution = merge(inputs((original, confirming)))
+    assert {finding.code for finding in resolution.findings if finding.blocking} == {
+        FindingCode.KEY_CONFLICT
+    }
+    assert resolution.events == ()

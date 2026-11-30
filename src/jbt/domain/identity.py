@@ -187,7 +187,12 @@ def child_id(parent: RecordId, kind: RecordKind, key: SemanticKey) -> RecordId:
         RecordKind.ACTION: {RecordKind.EFFECT},
         RecordKind.EFFECT: {RecordKind.ALLOCATION, RecordKind.CHANGE},
         RecordKind.STEP: {RecordKind.ALLOCATION, RecordKind.CHANGE},
-        RecordKind.ALLOCATION: {RecordKind.ALLOCATION, RecordKind.CHANGE},
+        RecordKind.ALLOCATION: {
+            RecordKind.ALLOCATION,
+            RecordKind.CHANGE,
+            RecordKind.DISPOSAL,
+            RecordKind.FEE_ALLOCATION,
+        },
     }
     if kind not in allowed.get(parent.kind, set()):
         raise IdentityError(
@@ -206,22 +211,43 @@ def child_id(parent: RecordId, kind: RecordKind, key: SemanticKey) -> RecordId:
     return RecordId(parent.entity, kind, digest)
 
 
+def action_id(event: RecordId) -> RecordId:
+    """Address an action separately from its transaction projection."""
+    return child_id(event, RecordKind.ACTION, SemanticKey("action"))
+
+
+def transit_pool_id(
+    entity: EntityId, pool: SemanticKey, transfer: SemanticKey
+) -> SemanticKey:
+    """Partition a declared transit pool by stable reviewed transfer key."""
+    return SemanticKey(
+        digest_record(
+            "transit-pool",
+            (
+                ("entity", entity.value),
+                ("pool", pool.value),
+                ("transfer", transfer.value),
+            ),
+        )
+    )
+
+
 def successor_lot_id(
-    root: RecordId, determining_event: RecordId, output_key: SemanticKey
+    predecessor: RecordId, determining_event: RecordId, output_key: SemanticKey
 ) -> RecordId:
     """Name a successor branch by retained lineage and determining output."""
-    root.require(entity=root.entity, kind=RecordKind.LOT)
-    determining_event.require(entity=root.entity, kind=RecordKind.EVENT)
+    predecessor.require(entity=predecessor.entity, kind=RecordKind.LOT)
+    determining_event.require(entity=predecessor.entity, kind=RecordKind.EVENT)
     digest = digest_record(
         "successor-lot",
         (
-            ("entity", root.entity.value),
-            ("root", root.value),
+            ("entity", predecessor.entity.value),
+            ("predecessor", predecessor.value),
             ("event", determining_event.value),
             ("output", output_key.value),
         ),
     )
-    return RecordId(root.entity, RecordKind.LOT, digest)
+    return RecordId(predecessor.entity, RecordKind.LOT, digest)
 
 
 def revision_id(

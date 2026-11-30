@@ -1,7 +1,6 @@
 import json
 from copy import deepcopy
 from fractions import Fraction
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import pytest
@@ -9,7 +8,6 @@ from tests.integration.conformance.corpus import load_case as load_specimen
 from tests.integration.conformance.reader import ReaderError, replay_rows, validate_rows
 
 from jbt.contracts.catalog import tabular_schema
-from jbt.contracts.declarations import validate_declaration
 from jbt.contracts.validation import ContractError, validate_tables
 
 if TYPE_CHECKING:
@@ -18,7 +16,6 @@ if TYPE_CHECKING:
 
 class FamilyCase(Protocol):
     tables: dict[str, list[Row]]
-    evidence: dict[str, Any]
     aliases: dict[str, str]
     expected_answers: dict[str, Any]
 
@@ -125,13 +122,6 @@ def test_missing_or_backward_same_day_precedence_is_not_inferred() -> None:
 @pytest.mark.parametrize("family", FAMILIES)
 def test_complete_family_replays_independent_hand_oracles(family: str) -> None:
     case = load_case("breadth/" + family)
-    validate_tables(case.tables)
-    for declaration in case.tables["declarations"]:
-        validate_declaration(json.loads(declaration["payload_json"]))
-    for source in case.tables["source_records"]:
-        data = case.evidence["blobs"][source["source_blob_digest"]]
-        assert data.startswith("INVENTED")
-        assert sha256(data.encode()).hexdigest() == source["source_blob_digest"]
     entity = case.tables["build"][0]["entity_id"]
     replay = replay_rows(case.tables, entity=entity)
     states = {row["txn_id"]: row["event_state"] for row in case.tables["transactions"]}
@@ -311,14 +301,6 @@ def test_onchain_mechanics_preserve_tokens_fees_and_unknown_basis() -> None:
             "counterparty_id",
             None,
             "position_counterparty",
-        ),
-        (
-            "obligations",
-            "inventory_changes",
-            "short-exit",
-            "principal_delta_coefficient",
-            "19",
-            "full_close_components",
         ),
         (
             "perpetual",

@@ -1,8 +1,9 @@
 """Decode retained source evidence for the independent check engine."""
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
@@ -45,6 +46,7 @@ from jbt.runtime.project import (
     Project,
     boolean,
     document,
+    exact,
     integer,
     nullable_text,
     objects,
@@ -53,14 +55,14 @@ from jbt.runtime.project import (
 )
 from jbt.runtime.resolution import (
     ExtractInput,
-    exact,
     model_boundary,
+    source_action_time,
     source_civil_context,
     source_role_time,
 )
 
 if TYPE_CHECKING:
-    from jbt.domain.numbers import ExactDecimal
+    from jbt.domain.numbers import BoundedRational, ExactDecimal
 
 
 def _source_points(
@@ -107,13 +109,26 @@ def _source_movements(
     section: SemanticKey,
 ) -> tuple[SourceMovement, ...]:
     payload = document(record["payload"])
-    posted = source_role_time(payload, TimeRole.POSTED)
+    action = record["kind"] == "corporate_action"
+    posted = (
+        source_action_time(payload)
+        if action
+        else source_role_time(payload, TimeRole.POSTED)
+    )
     _, _, time = source_civil_context(
         project, scope=scope, section=section, time=posted
     )
+    legs = objects(payload.get("legs", []), "legs")
+    require(
+        all(leg["date_posted_mode"] != "unknown" for leg in legs),
+        "source_posting_date_unknown",
+        "source-checks",
+    )
     return tuple(
         SourceMovement(
-            time.date,
+            date.fromisoformat(text(leg["date_posted"], "date_posted"))
+            if leg["date_posted_mode"] == "value"
+            else time.date,
             text(leg["commodity_token"], "commodity_token"),
             exact(leg["amount"]),
             _key(record["source_record_id"]),
@@ -122,7 +137,40 @@ def _source_movements(
             if leg["source_position_key"] is not None
             else None,
         )
-        for leg in objects(payload["legs"], "legs")
+        for leg in legs
+    )
+
+
+def _action_source_movements(
+    project: Project,
+    record: Mapping[str, object],
+    *,
+    scope: SemanticKey,
+    section: SemanticKey,
+) -> tuple[SourceMovement, ...]:
+    stated = _source_movements(project, record, scope=scope, section=section)
+    payload = document(record["payload"])
+    outputs = {
+        text(effect["resulting_commodity_token"], "action result")
+        for effect in objects(payload["effects"], "effects")
+        if effect["effect_kind"] == "units"
+    }
+    if not outputs:
+        return stated
+    _, _, time = source_civil_context(
+        project, scope=scope, section=section, time=source_action_time(payload)
+    )
+    symbols = {text(payload["commodity_token"], "action commodity"), *outputs}
+    return stated + tuple(
+        SourceMovement(
+            time.date,
+            symbol,
+            None,
+            _key(record["source_record_id"]),
+            recognized=True,
+            source_position_key=None,
+        )
+        for symbol in sorted(symbols - {movement.symbol for movement in stated})
     )
 
 
@@ -140,9 +188,12 @@ def _section_evidence(
     movements: list[SourceMovement] = []
     points: list[SourcePoint] = []
     unavailable: list[SemanticKey] = []
-    for record in objects(extract["records"], "records"):
-        if record["source_section"] != section.value:
-            continue
+    records = tuple(
+        record
+        for record in objects(extract["records"], "records")
+        if record["source_section"] == section.value
+    )
+    for record in records:
         payload = document(record["payload"])
         try:
             if record["kind"] == "assertion" and payload["measurement"] == "units":
@@ -157,9 +208,69 @@ def _section_evidence(
                 movements.extend(
                     _source_movements(project, record, scope=scope, section=section)
                 )
+            elif record["kind"] == "corporate_action" and (
+                payload["status_token"] is None
+                or states.get((payload["status_token"], record["event_key"]))
+                == "recognized"
+            ):
+                movements.extend(
+                    _action_source_movements(
+                        project, record, scope=scope, section=section
+                    )
+                )
         except ContractError, ValueError:
             unavailable.append(_key(record["source_record_id"]))
     return movements, points, unavailable
+
+
+def _covered_movements(
+    records: Mapping[SemanticKey, Mapping[str, object]],
+    movements: list[SourceMovement],
+) -> tuple[SourceMovement, ...]:
+    covered = tuple(m for m in movements if m.evidence in records)
+    if not any(record["kind"] == "corporate_action" for record in records.values()):
+        return covered
+    keyed: dict[tuple[object, ...], dict[object, list[SourceMovement]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    result = []
+    for movement in covered:
+        record = records[movement.evidence]
+        if record["source_key"] is None:
+            result.append(movement)
+            continue
+        key = (
+            record["source_key_domain"],
+            record["source_key"],
+            record["event_key"],
+            movement.when,
+            movement.symbol,
+        )
+        keyed[key][record["kind"]].append(movement)
+    for group in keyed.values():
+        direct = group.get("corporate_action", [])
+        companion = group.get("transaction", [])
+        if not direct or not companion:
+            result.extend(direct or companion)
+        elif all(m.amount is None for m in direct):
+            result.extend(companion)
+        elif _stated_units(direct) == _stated_units(companion):
+            result.extend(direct)
+        else:
+            result.extend(
+                replace(movement, amount=None) for movement in (*direct, *companion)
+            )
+    return tuple(result)
+
+
+def _stated_units(
+    movements: list[SourceMovement],
+) -> Counter[tuple[SemanticKey | None, BoundedRational]]:
+    return Counter(
+        (movement.source_position_key, movement.amount.rational())
+        for movement in movements
+        if movement.amount is not None
+    )
 
 
 def _source_interval(  # noqa: PLR0913 - retained coordinates and independent membership
@@ -187,9 +298,9 @@ def _source_interval(  # noqa: PLR0913 - retained coordinates and independent me
     )
     locators = strings(part["record_locators"], "record_locators")
     members = {
-        _key(record["source_record_id"])
+        _key(record["source_record_id"]): record
         for record in objects(extract["records"], "records")
-        if record["kind"] == "transaction"
+        if record["kind"] in {"transaction", "corporate_action"}
         and record["source_section"] == section_id.value
         and record["record_locator"] in locators
     }
@@ -199,8 +310,8 @@ def _source_interval(  # noqa: PLR0913 - retained coordinates and independent me
         start.date,
         end.date,
         _interval_key(extract, section, part),
-        tuple(m for m in movements if m.evidence in members),
-        tuple(p for p in points if start.date <= p.when <= end.date),
+        _covered_movements(members, movements),
+        tuple(p for p in points if start.date < p.when <= end.date),
         account=account,
     )
 

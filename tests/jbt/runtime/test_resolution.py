@@ -23,6 +23,7 @@ from jbt.domain.quantity import EventState, FactKind
 from jbt.domain.time import TimeRole
 from jbt.extraction import ExtractionContext
 from jbt.extraction import extract as extract_wire
+from jbt.model.booking import book
 from jbt.model.quantity import (
     AuthorityMode,
     EventKind,
@@ -138,7 +139,7 @@ def test_ofx_source_replacement_preserves_identity_and_selected_evidence(
         if support.kind == SupportKind.SELECTED
     )
     assert (event.support[0].kind == SupportKind.REPLACED) == bool(suffix)
-    tables = project_resolution(prepared, resolution)
+    tables = project_resolution(prepared, book(prepared.booking, resolution))
     transaction = next(
         row for row in tables["transactions"] if row["txn_id"] == event.identity.value
     )
@@ -257,7 +258,9 @@ def test_synthetic_empty_statement_only_covers_period_when_explicitly_complete(
         s for s in prepared.inputs.statements if s.section.value == SECTION
     )
     assert statement.parts[0].complete == complete
-    tables = project_resolution(prepared, resolve(prepared.inputs))
+    tables = project_resolution(
+        prepared, book(prepared.booking, resolve(prepared.inputs))
+    )
     checks = [
         check
         for check in projected_account_checks(project, tables)
@@ -349,7 +352,7 @@ def test_section_reissue_retains_native_statement_parts_and_source_scope(
     assert original_assertions <= {
         row["assertion_set_id"] for row in prepared.rows.tables["balance_assertions"]
     }
-    tables = project_resolution(prepared, resolution)
+    tables = project_resolution(prepared, book(prepared.booking, resolution))
     assert not original_assertions & {
         row["assertion_set_id"] for row in tables["balance_assertions"]
     }
@@ -488,7 +491,7 @@ def test_reviewed_membership_and_retirement_publish_declaration_provenance() -> 
         ),
         retired=(original.identity,),
     )
-    tables = project_resolution(prepared, resolution)
+    tables = project_resolution(prepared, book(prepared.booking, resolution))
     identity = next(
         row
         for row in tables["economic_identities"]
@@ -518,7 +521,7 @@ def test_reviewed_membership_and_retirement_publish_declaration_provenance() -> 
             for determination in resolution.determinations
         ),
     )
-    live_tables = project_resolution(prepared, live_resolution)
+    live_tables = project_resolution(prepared, book(prepared.booking, live_resolution))
     assert {
         row["field_name"]
         for row in live_tables["provenance"]
@@ -576,7 +579,7 @@ def test_preparation_decodes_declarations_once_and_preserves_authored_metadata(
     )
 
     resolution = resolve(prepared.inputs)
-    tables = project_resolution(prepared, resolution)
+    tables = project_resolution(prepared, book(prepared.booking, resolution))
     assert decoded.call_count == len(project.declarations)
     revision = next(d.revision for d in project.declarations if d.key == "initial-cash")
     event = next(
@@ -667,11 +670,14 @@ def test_authored_currency_is_native_and_projects_under_derived_leg_keys(
     )
     tables = project_resolution(
         prepared,
-        replace(
-            resolution,
-            determinations=tuple(
-                replace(d, event=derived) if d.identity == event.identity else d
-                for d in resolution.determinations
+        book(
+            prepared.booking,
+            replace(
+                resolution,
+                determinations=tuple(
+                    replace(d, event=derived) if d.identity == event.identity else d
+                    for d in resolution.determinations
+                ),
             ),
         ),
     )
@@ -833,7 +839,7 @@ def test_authored_effective_role_controls_dates_without_inventing_participation(
         assert event.effective_role == TimeRole(role)
         assert event.when == date(2026, 1, 24)
         assert not any(f.blocking for f in resolution.findings)
-        tables = project_resolution(prepared, resolution)
+        tables = project_resolution(prepared, book(prepared.booking, resolution))
         assert not any(
             s["txn_id"] == event.identity.value for s in tables["book_steps"]
         )
@@ -854,7 +860,7 @@ def test_exact_source_time_stays_retained_when_interpretation_is_blocked(
     transaction = next(r for r in document["records"] if r["kind"] == "transaction")
     payload = transaction["payload"]
     civil, local, offset = source_time
-    payload["date_posted"] = payload["legs"][0]["date_posted"] = civil
+    payload["date_posted"] = civil
     payload["times"][0].update(
         timestamp_date=civil,
         timestamp_local=local,
@@ -863,7 +869,7 @@ def test_exact_source_time_stays_retained_when_interpretation_is_blocked(
     )
     prepared = prepare_changed_download(value, extracts, document)
     resolution = resolve(prepared.inputs)
-    tables = project_resolution(prepared, resolution)
+    tables = project_resolution(prepared, book(prepared.booking, resolution))
     assert any(f.code == FindingCode.TIME and f.blocking for f in resolution.findings)
     assert transaction["source_record_id"] in {
         r["source_record_id"] for r in tables["source_records"]
@@ -1011,8 +1017,6 @@ def test_unresolved_clock_blocks_only_its_required_movement_role(
     if failure == "calendar_range":
         payload[f"date_{failed_role}"] = "0000-02-29"
         payload["times"].remove(failed)
-    if failed_role == "posted":
-        payload["legs"][0]["date_posted"] = payload["date_posted"]
     prepared = prepare_changed_download(value, extracts, retained)
     resolution = resolve(prepared.inputs)
     expected_block = failed_role == "posted"
@@ -1029,7 +1033,7 @@ def test_unresolved_clock_blocks_only_its_required_movement_role(
         assert movement.when == date(2026, 3, 9)
         assert movement.dates[0] is None
         assert {role for role, _ in movement.times} == {TimeRole.POSTED}
-        tables = project_resolution(prepared, resolution)
+        tables = project_resolution(prepared, book(prepared.booking, resolution))
         assert any(
             row["date_posted"] == "2026-03-09" and row["date_authorized"] is None
             for row in tables["transactions"]

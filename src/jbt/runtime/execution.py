@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib import metadata
 from inspect import signature
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from jsonschema import ValidationError
 
@@ -22,6 +22,9 @@ from jbt.extraction import (
     ExtractionError,
     Importer,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z", re.ASCII)
 _SEPARATORS = re.compile(r"[-_.]+")
@@ -235,9 +238,17 @@ def observe_execution() -> ObservedExecution:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SelectedExecution:
+    """Observed provenance paired with the adapters that established it."""
+
+    record: ObservedExecution
+    importers: Mapping[str, Importer]
+
+
 def select_importers(
     execution: ObservedExecution, names: tuple[str, ...]
-) -> tuple[ObservedExecution, dict[str, Importer]]:
+) -> SelectedExecution:
     """Resolve every name from metadata before loading only selected adapters."""
     selected = {}
     entries = metadata.entry_points(group="jbt.importers")
@@ -301,7 +312,7 @@ def select_importers(
         )
     document = execution.document()
     document["importers"] = records
-    return (
+    return SelectedExecution(
         decode_execution(encode_json(document, integer_strings=False)),
         plugins,
     )

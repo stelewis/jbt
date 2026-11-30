@@ -19,6 +19,7 @@ from jbt.artifacts.integrity import (
     byte_digest,
     decode_document,
     require_digest,
+    require_filename,
 )
 from jbt.contracts.primitives import ContractError
 from jbt.contracts.schemas import descriptor_schema
@@ -799,49 +800,13 @@ def inventory(root: Path, expected: tuple[Acquisition, ...]) -> None:
             os.close(root_fd)
 
 
-def _relative(path: str) -> tuple[str, ...]:
-    if (
-        not isinstance(path, str)
-        or not path
-        or "\\" in path
-        or ":" in path
-        or any(part in {"", ".", ".."} for part in path.split("/"))
-    ):
-        raise StorageError(StorageCode.PATH)
-    return tuple(path.split("/"))
-
-
-def _tree(fd: int, prefix: str = "") -> dict[str, str]:
-    result: dict[str, str] = {}
-    for name in os.listdir(fd):
-        _relative(name)
-        entry = f"{prefix}{name}"
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            child = _directory(fd, name)
-            try:
-                result.update(_tree(child, f"{entry}/"))
-            finally:
-                os.close(child)
-        elif stat.S_ISREG(info.st_mode):
-            result[entry] = _fingerprint(fd, name)[0]
-        else:
-            raise StorageError(StorageCode.PATH)
-    return result
-
-
-def _verify_generation(fd: int, digest: str) -> None:
-    require_digest(digest)
-    actual = _tree(fd)
+def _verify_generation(fd: int, digest: str) -> tuple[str, ...]:
     try:
-        descriptor_digest = actual["descriptor.json"]
-    except KeyError as error:
+        descriptor_bytes = _read(fd, "descriptor.json")
+    except FileNotFoundError as error:
         raise StorageError(StorageCode.MISSING) from error
-    if descriptor_digest != digest:
-        raise StorageError(StorageCode.CORRUPT, "descriptor.json digest")
-    descriptor_bytes = _read(fd, "descriptor.json")
     if byte_digest(descriptor_bytes) != digest:
-        raise StorageError(StorageCode.CHANGED)
+        raise StorageError(StorageCode.CORRUPT, "descriptor.json digest")
     from jbt.artifacts.reader import (  # noqa: PLC0415 - keep acquisition imports light
         decode_typed_document,
     )
@@ -866,15 +831,15 @@ def _verify_generation(fd: int, digest: str) -> None:
     if not isinstance(manifest_digest, str):
         raise StorageError(StorageCode.CORRUPT)
     expected = {"descriptor.json": digest, manifest_path: manifest_digest}
-    _check_payloads(actual, expected, payloads, manifest_path)
+    return _verify_generation_files(fd, expected, payloads, manifest_path)
 
 
-def _check_payloads(
-    actual: dict[str, str],
+def _verify_generation_files(
+    fd: int,
     expected: dict[str, str],
     payloads: list[object],
     manifest_path: str,
-) -> None:
+) -> tuple[str, ...]:
     for row in payloads:
         if not isinstance(row, dict):
             raise StorageError(StorageCode.CORRUPT)
@@ -882,34 +847,32 @@ def _check_payloads(
         if not isinstance(name, str) or not isinstance(checksum, str):
             raise StorageError(StorageCode.CORRUPT)
         expected[name] = checksum
-    if len(expected) != len(payloads) + 2 or set(expected) != set(actual):
+    if len(expected) != len(payloads) + 2 or expected.keys() != set(os.listdir(fd)):
         raise StorageError(StorageCode.INVENTORY, "generation file set")
     for name, expected_digest in expected.items():
-        _relative(name)
-        if actual[name] != expected_digest:
+        if name == "descriptor.json":
+            continue
+        try:
+            require_filename(name)
+        except ArtifactIntegrityError as error:
+            raise StorageError(StorageCode.PATH) from error
+        if _fingerprint(fd, name)[0] != expected_digest:
             location = "manifest digest" if name == manifest_path else "payload digest"
             raise StorageError(StorageCode.CORRUPT, location)
+    return tuple(expected)
 
 
-def _sync_tree(fd: int) -> None:
-    for name in os.listdir(fd):
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            child = _directory(fd, name)
-            try:
-                os.fchmod(child, 0o700)
-                _sync_tree(child)
-            finally:
-                os.close(child)
-        elif stat.S_ISREG(info.st_mode):
-            file_fd = os.open(name, _FILE_FLAGS, dir_fd=fd)
-            try:
-                os.fchmod(file_fd, 0o600)
-                os.fsync(file_fd)
-            finally:
-                os.close(file_fd)
-        else:
-            raise StorageError(StorageCode.PATH)
+def _sync_generation(fd: int, files: tuple[str, ...]) -> None:
+    os.fchmod(fd, 0o700)
+    for name in files:
+        file_fd = _opened_file(fd, name)
+        try:
+            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                raise StorageError(StorageCode.PATH)
+            os.fchmod(file_fd, 0o600)
+            os.fsync(file_fd)
+        finally:
+            os.close(file_fd)
     os.fsync(fd)
 
 
@@ -920,34 +883,28 @@ def _install_generation(root_fd: int, stage_name: str, digest: str) -> None:
         generations = _directory(root_fd, "generations", create=True)
         try:
             try:
-                stage = _directory(staging, stage_name)
+                generation = _directory(generations, digest)
             except FileNotFoundError:
-                stage = None
-            if stage is not None:
                 try:
-                    _verify_generation(stage, digest)
-                    os.fchmod(stage, 0o700)
-                    _sync_tree(stage)
-                    _verify_generation(stage, digest)
-                finally:
-                    os.close(stage)
-            try:
-                existing = _directory(generations, digest)
-            except FileNotFoundError as error:
-                if stage is None:
+                    generation = _directory(staging, stage_name)
+                except FileNotFoundError as error:
                     raise StorageError(StorageCode.MISSING) from error
-                os.rename(
-                    stage_name,
-                    digest,
-                    src_dir_fd=staging,
-                    dst_dir_fd=generations,
-                )
-                existing = _directory(generations, digest)
+                install = True
+            else:
+                install = False
             try:
-                _verify_generation(existing, digest)
-                _sync_tree(existing)
+                files = _verify_generation(generation, digest)
+                _sync_generation(generation, files)
+                if install:
+                    os.rename(
+                        stage_name,
+                        digest,
+                        src_dir_fd=staging,
+                        dst_dir_fd=generations,
+                    )
             finally:
-                os.close(existing)
+                os.close(generation)
+            # A prior invocation may have renamed without syncing either parent.
             os.fsync(generations)
             os.fsync(staging)
         finally:

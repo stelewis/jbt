@@ -500,12 +500,91 @@ class LifecycleLinkBody:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ActionSettlementBody:
+    """Affirm that one retained cash posting settles an action."""
+
+    entity: EntityId
+    review: ReviewBasisRef
+    action: EventReviewRef
+    cash: LegReviewRef
+
+    def __post_init__(self) -> None:
+        _common(self.entity, self.review, "action_settlement_body")
+        _typed(self.action, (EventReviewRef,), "action_settlement_body.action")
+        _typed(self.cash, (LegReviewRef,), "action_settlement_body.cash")
+        self.action.event.require(entity=self.entity, kind=RecordKind.EVENT)
+        self.cash.leg.require(entity=self.entity, kind=RecordKind.LEG)
+
+
+@dataclass(frozen=True, slots=True)
+class OrderBody:
+    """Precedence between two stable booking steps, never sequence ranks."""
+
+    entity: EntityId
+    review: ReviewBasisRef
+    before: RecordId
+    after: RecordId
+
+    def __post_init__(self) -> None:
+        _common(self.entity, self.review, "order_body")
+        for step in (self.before, self.after):
+            _typed(step, (RecordId,), "order_body.step")
+            step.require(entity=self.entity, kind=RecordKind.STEP)
+        _require(self.before != self.after, "order_body", "distinct_steps_required")
+
+
+@dataclass(frozen=True, slots=True)
+class LotSlice:
+    """Positive units from one stable lot in a named source position."""
+
+    position: SemanticKey
+    lot: RecordId
+    units: ExactDecimal
+
+    def __post_init__(self) -> None:
+        _typed(self.position, (SemanticKey,), "lot_slice.position")
+        _typed(self.lot, (RecordId,), "lot_slice.lot")
+        _typed(self.units, (ExactDecimal,), "lot_slice.units")
+        _require(
+            self.units.rational().numerator > 0, "lot_slice", "positive_units_required"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LotSelectionBody:
+    """Ordered, exact slices of individual inventory for one position leg."""
+
+    entity: EntityId
+    review: ReviewBasisRef
+    target: RecordId
+    slices: tuple[LotSlice, ...]
+
+    def __post_init__(self) -> None:
+        _common(self.entity, self.review, "lot_selection_body")
+        _typed(self.target, (RecordId,), "lot_selection_body.target")
+        self.target.require(entity=self.entity, kind=RecordKind.LEG)
+        _items(self.slices, (LotSlice,), "lot_selection_body.slices")
+        _require(
+            bool(self.slices)
+            and len({item.lot for item in self.slices}) == len(self.slices),
+            "lot_selection_body.slices",
+            "distinct_lots_required",
+        )
+        for item in self.slices:
+            item.__post_init__()
+            item.lot.require(entity=self.entity, kind=RecordKind.LOT)
+
+
 type StructuralBody = (
     IdentityBody
     | StatementRevisionBody
     | TransferBody
     | DocumentLinkBody
     | LifecycleLinkBody
+    | ActionSettlementBody
+    | OrderBody
+    | LotSelectionBody
 )
 type Body = AssignBody | SplitBody | StructuralBody
 
@@ -522,8 +601,12 @@ def decision_kind(body: Body) -> DecisionKind:
         return DecisionKind.STATEMENT_REVISION
     if type(body) is TransferBody:
         return DecisionKind.TRANSFER
-    if type(body) in {DocumentLinkBody, LifecycleLinkBody}:
+    if type(body) in {DocumentLinkBody, LifecycleLinkBody, ActionSettlementBody}:
         return DecisionKind.LINK
+    if type(body) is OrderBody:
+        return DecisionKind.ORDER
+    if type(body) is LotSelectionBody:
+        return DecisionKind.LOT_SELECTION
     raise DecisionError(constraint="closed_body_required", location="decision.body")
 
 
@@ -561,10 +644,30 @@ def structural_references(
             )
         case LifecycleLinkBody():
             references = (body.attempt.guard_reference, body.fee.guard_reference)
+        case ActionSettlementBody():
+            references = (body.action.guard_reference, body.cash.guard_reference)
+        case OrderBody():
+            references = tuple(
+                step_review_reference(step) for step in (body.before, body.after)
+            )
+        case LotSelectionBody():
+            references = (lot_selection_reference(body.target),)
         case _:
             raise DecisionError(
                 constraint="structural_body_required", location="decision.body"
             )
     return tuple(
         sorted(references, key=lambda reference: (reference.table.value, reference.key))
+    )
+
+
+def step_review_reference(step: RecordId) -> GuardReference:
+    """Address a step descriptor before economic ordering."""
+    return GuardReference(step.entity, SemanticKey("review_steps"), (step.value,))
+
+
+def lot_selection_reference(posting: RecordId) -> GuardReference:
+    """Address the inventory available to a position posting."""
+    return GuardReference(
+        posting.entity, SemanticKey("review_lot_selections"), (posting.value,)
     )

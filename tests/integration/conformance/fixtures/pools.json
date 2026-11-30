@@ -44,6 +44,7 @@
         ],
         "method": "AVERAGE",
         "acquisition_date_role": "traded",
+        "result_category_id": "@result",
         "tie_break": "origin_key",
         "fee_attribution_declaration_id": "@declaration:fees",
         "rounding": {
@@ -62,6 +63,7 @@
         ],
         "method": "AVERAGE",
         "acquisition_date_role": "traded",
+        "result_category_id": "@result",
         "tie_break": "origin_key",
         "fee_attribution_declaration_id": "@declaration:fees",
         "rounding": {
@@ -706,38 +708,6 @@
             "source_commodity_id": "@EUR",
             "target_amount": {
               "n": "100"
-            },
-            "target_commodity_id": "@USD",
-            "rate": {
-              "n": "2"
-            },
-            "method_declaration_id": "@declaration:PFX"
-          },
-          {
-            "allocation_id": "@fx-contribute",
-            "component_kind": "capitalized_fee",
-            "source_amount": {
-              "n": "0"
-            },
-            "source_commodity_id": "@EUR",
-            "target_amount": {
-              "n": "0"
-            },
-            "target_commodity_id": "@USD",
-            "rate": {
-              "n": "2"
-            },
-            "method_declaration_id": "@declaration:PFX"
-          },
-          {
-            "allocation_id": "@fx-contribute",
-            "component_kind": "expensed_fee",
-            "source_amount": {
-              "n": "0"
-            },
-            "source_commodity_id": "@EUR",
-            "target_amount": {
-              "n": "0"
             },
             "target_commodity_id": "@USD",
             "rate": {

@@ -35,6 +35,9 @@ Repository: stelewis/jbt
 - Add a full-build or installed history only for a boundary that cheaper tests cannot establish.
 - Reuse existing contract evidence and remove superseded paths and redundant tests in the same slice.
 - Tests must earn their place; report default-suite time at integration boundaries; explain any material increase. Keep feedback loops fast.
+- Progress comes first. Use the simplest design that answers the current question; add generality or guards only when concrete requirements or observed defects demand it.
+- Proportional rigor. Before adding a check, provenance copy, artifact, or abstraction, weight its runtime and maintenance cost against the defect it prevents.
+- Adopt heavier machinery only when a concrete requirement demands it. Remove that which no longer earns its place. Keep the codebase lean and fast.
 
 ## Security
 

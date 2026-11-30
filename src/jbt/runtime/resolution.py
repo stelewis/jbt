@@ -1,7 +1,8 @@
 """Adapt project evidence and project quantity determinations into catalog rows."""
 
+from collections import defaultdict
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
@@ -24,11 +25,20 @@ from jbt.domain.identity import (
     AuthoredAnchor,
     Occurrence,
     SourceKeyAnchor,
+    action_id,
     child_id,
     event_id,
     source_record_digest,
 )
 from jbt.domain.ids import RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import (
+    BrokerMatch,
+    ComponentBasis,
+    ComponentKind,
+    Money,
+    PostingRole,
+    StatedComponent,
+)
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, FactKind, LegKind, ReviewState
 from jbt.domain.rules import MatchType, MatchValue, Operator, Predicate, RuleField
@@ -54,6 +64,7 @@ from jbt.model.quantity import (
     IgnoredSection,
     Inputs,
     Leg,
+    LinkKind,
     Movement,
     Position,
     PositionPurpose,
@@ -71,15 +82,30 @@ from jbt.model.quantity import (
     Validity,
     event_dates,
     leg_dates,
+    resolve_commodity,
     resolve_source_location,
     source_section_key,
 )
 from jbt.model.rules import MATCH_FIELDS, Rule, RuleAssignment
+from jbt.runtime.actions import (
+    authored_action,
+    decode_action,
+    project_action,
+    validate_action_symbols,
+)
+from jbt.runtime.inventory import (
+    SEQUENCE_DOMAIN,
+    SEQUENCE_FIELD,
+    decode_inputs,
+    project_book,
+    source_sequences,
+)
 from jbt.runtime.project import (
     Declaration,
     Project,
     SourceSelection,
     document,
+    exact,
     integer,
     nullable_integer,
     nullable_text,
@@ -90,7 +116,10 @@ from jbt.runtime.project import (
 from jbt.runtime.temporal import convert_time, validate_zone
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
+
+    from jbt.model.booking import Book, BookInputs
+    from jbt.model.ordering import SourceSequence
 
 type Declarations = tuple[tuple[Declaration, Mapping[str, object]], ...]
 QUANTITY_DERIVATIONS = {
@@ -98,7 +127,10 @@ QUANTITY_DERIVATIONS = {
         "version": 1,
         "position": "Stated signed quantity, with identity retained across zero.",
         "boundary": "Exact opposite boundary quantity; classification is independent.",
-        "ordering": "Posted civil date, opening first, then stable event identity.",
+        "weights": (
+            "Signed units; cash consideration, boundary principal or expense "
+            "by role and category."
+        ),
         "identity": "Source-key family plus component, or exact retained occurrence.",
     },
     "enrichment-rule-v1": {
@@ -124,26 +156,12 @@ class ExtractInput:
 
 @dataclass(frozen=True, slots=True)
 class Prepared:
-    """Inputs, base rows, and catalog-only supplemental evidence.
-
-    Transaction fields use source-record or authored-event IDs. Posting
-    fields use authored-event IDs and native leg keys.
-    """
+    """Inputs, base rows, and supplemental fields keyed by source or event."""
 
     inputs: Inputs
     rows: Rows
     transaction_fields: Mapping[RecordId, Mapping[str, object]]
-    posting_fields: Mapping[RecordId, Mapping[SemanticKey, Mapping[str, object]]]
-
-
-def exact(value: object) -> ExactDecimal:
-    """Decode retained decimal units without rounding or scale coercion."""
-    row = document(value)
-    scale, source = row["scale"], row["source_scale"]
-    if type(scale) is not int or (source is not None and type(source) is not int):
-        code = "decimal_scale"
-        raise ContractError(code, "resolution")
-    return ExactDecimal(text(row["coefficient"], "decimal"), scale, source)
+    booking: BookInputs
 
 
 def _match_wire(value: MatchValue) -> object:
@@ -357,7 +375,9 @@ def _source_temporal_finding(error: ValueError) -> FindingCode:
     )
 
 
-def _dimensions(rows: Rows, declarations: Declarations, *, horizon: date) -> None:
+def _dimensions(
+    rows: Rows, declarations: Declarations, *, horizon: date
+) -> Declarations:
     dimensions = {
         "account": "accounts",
         "category": "categories",
@@ -409,6 +429,7 @@ def _dimensions(rows: Rows, declarations: Declarations, *, horizon: date) -> Non
         evidence = ("declaration", item.revision, "declaration", None)
         rows.add(table, fields, evidence=evidence)
     _dimension_symbols(rows, declarations)
+    return tuple(selected.values())
 
 
 def _dimension_symbols(rows: Rows, declarations: Declarations) -> None:
@@ -436,16 +457,10 @@ def _dimension_symbols(rows: Rows, declarations: Declarations) -> None:
 
 def _position_policies(
     project: Project, item: Declaration, payload: Mapping[str, object]
-) -> tuple[tuple[Position, ...], tuple[Finding, ...]]:
+) -> tuple[Position, ...]:
     revision = _revision(project, item)
     validity = Validity(item.valid_from, item.valid_to)
-    findings = (
-        (Finding(FindingCode.CONTENT, revision, blocking=True),)
-        if payload["measurement_kind"] != "quantity"
-        or payload["inventory_method"] != "quantity"
-        else ()
-    )
-    positions = tuple(
+    return tuple(
         Position(
             _key(payload["position_id"]),
             _key(payload["account_id"]),
@@ -459,7 +474,6 @@ def _position_policies(
         )
         for binding in objects(payload["bindings"], item.key) or (None,)
     )
-    return positions, findings
 
 
 def _commodity_symbols(
@@ -487,6 +501,7 @@ def _commodity_symbols(
                 _nullable_key(symbol["source_scope_id"]),
                 Validity(max(starts) if starts else None, min(ends) if ends else None),
                 _revision(project, item),
+                identity=_key(symbol["symbol_id"]),
             )
         )
     return tuple(symbols)
@@ -624,11 +639,7 @@ def _policies(
                     )
                 )
         elif item.kind == "position":
-            stated_positions, position_findings = _position_policies(
-                project, item, payload
-            )
-            positions.extend(stated_positions)
-            findings.extend(position_findings)
+            positions.extend(_position_policies(project, item, payload))
         elif item.kind == "commodity":
             symbols.extend(_commodity_symbols(project, item, payload))
         elif item.kind == "rule":
@@ -649,7 +660,7 @@ def _policies(
                     tuple(_rule_assignment(assignment) for assignment in assignments),
                 )
             )
-        elif item.kind in {"identity", "correction", "link", "ordering", "booking"}:
+        elif item.kind in {"identity", "correction", "link"}:
             findings.append(Finding(FindingCode.IDENTITY, revision, blocking=True))
     _require_rule_orders(rules)
     return (
@@ -980,42 +991,79 @@ def _source_anchors(
     return anchor, key
 
 
-def _source_legs(
-    source_id: RecordId, payload: Mapping[str, object]
-) -> tuple[tuple[SourceLeg, ...], list[Finding]]:
-    findings: list[Finding] = []
-    legs: list[SourceLeg] = []
-    for leg in objects(payload["legs"], "legs"):
-        if leg["components"] or any(
-            leg[field] is not None
-            for field in (
-                "price_per_unit",
-                "original_amount",
-                "broker_lot_id",
-            )
-        ):
-            findings.append(Finding(FindingCode.CONTENT, source_id, blocking=True))
-        legs.append(
-            SourceLeg(
-                _key(leg["posting_key"]),
-                text(leg["commodity_token"], "commodity"),
-                exact(leg["amount"]),
-                _nullable_key(leg["source_position_key"]),
-                original_symbol=nullable_text(
-                    leg["original_commodity_token"], "original_commodity"
-                ),
-                fx_rate=exact(leg["fx_rate_as_stated"])
-                if leg["fx_rate_as_stated"] is not None
-                else None,
-                fx_base_symbol=nullable_text(
-                    leg["fx_base_commodity_token"], "fx_base_commodity"
-                ),
-                fx_quote_symbol=nullable_text(
-                    leg["fx_quote_commodity_token"], "fx_quote_commodity"
-                ),
-            )
+def _optional_exact(value: object) -> ExactDecimal | None:
+    return exact(value) if value is not None else None
+
+
+def _stated_leg_dates(leg: Mapping[str, object]) -> tuple[LegDate, ...]:
+    return tuple(
+        LegDate(
+            DateMode(text(leg[f"date_{role}_mode"], "date_mode")),
+            date.fromisoformat(text(leg[f"date_{role}"], "date"))
+            if leg[f"date_{role}"] is not None
+            else None,
         )
-    return tuple(legs), findings
+        for role in DATE_ROLES
+    )
+
+
+def _broker_matches(leg: Mapping[str, object]) -> tuple[BrokerMatch, ...]:
+    return tuple(
+        BrokerMatch(
+            text(match["broker_lot_id"], "broker_lot_id"), exact(match["units"])
+        )
+        for match in objects(leg.get("broker_matches", []), "broker_matches")
+    )
+
+
+def _components[Currency](
+    leg: Mapping[str, object], currency: Callable[[Mapping[str, object]], Currency]
+) -> tuple[StatedComponent[Currency], ...]:
+    return tuple(
+        StatedComponent(
+            _key(item["component_key"]),
+            ComponentKind(text(item["component_kind"], "component_kind")),
+            Money(exact(item["amount"]), currency(item)),
+            ComponentBasis(text(item["basis"], "basis")),
+        )
+        for item in objects(leg.get("components", []), "components")
+    )
+
+
+def _source_legs(payload: Mapping[str, object]) -> tuple[SourceLeg, ...]:
+    return tuple(
+        SourceLeg(
+            _key(leg["posting_key"]),
+            text(leg["commodity_token"], "commodity"),
+            exact(leg["amount"]),
+            _nullable_key(leg["source_position_key"]),
+            role=PostingRole(text(leg["posting_role"], "posting_role")),
+            original_symbol=nullable_text(
+                leg["original_commodity_token"], "original_commodity"
+            ),
+            original_amount=_optional_exact(leg["original_amount"]),
+            fx_rate=_optional_exact(leg["fx_rate_as_stated"]),
+            fx_base_symbol=nullable_text(
+                leg["fx_base_commodity_token"], "fx_base_commodity"
+            ),
+            fx_quote_symbol=nullable_text(
+                leg["fx_quote_commodity_token"], "fx_quote_commodity"
+            ),
+            price=Money(
+                exact(leg["price_per_unit"]),
+                text(leg["price_commodity_token"], "price_commodity_token"),
+            )
+            if leg["price_per_unit"] is not None
+            else None,
+            broker_lot=nullable_text(leg["broker_lot_id"], "broker_lot_id"),
+            matches=_broker_matches(leg),
+            components=_components(
+                leg, lambda item: text(item["commodity_token"], "commodity_token")
+            ),
+            dates=_stated_leg_dates(leg),
+        )
+        for leg in objects(payload["legs"], "legs")
+    )
 
 
 def _source_text(
@@ -1043,6 +1091,126 @@ def source_role_time(
         "timestamp_precision": "date",
         "timestamp_fraction_digits": None,
     }
+
+
+def source_action_time(payload: Mapping[str, object]) -> Mapping[str, object]:
+    """The stated clock belongs to effectiveness, not announcement or payment."""
+    require(
+        payload["timestamp_date"] == payload["effective_date"],
+        "action_effective_clock",
+        "extraction",
+    )
+    return payload
+
+
+def _source_action(
+    inputs: Inputs,
+    source_id: RecordId,
+    record: Mapping[str, object],
+    extract: Mapping[str, object],
+    declarations: Declarations,
+) -> tuple[RecordId, Movement | None, list[Finding]]:
+    payload = document(record["payload"])
+    anchor, source_key = _source_anchors(record, extract)
+    key = _key(record["event_key"])
+    identity = event_id(source_id.entity, Occurrence(source_key or anchor, key))
+    try:
+        _, _, time = _source_civil_context(
+            declarations,
+            scope=anchor.namespace,
+            section=anchor.section,
+            time=source_action_time(payload),
+        )
+        commodity, issue = resolve_commodity(
+            inputs,
+            anchor.namespace,
+            time.date,
+            text(payload["commodity_token"], "action"),
+        )
+        if commodity is None:
+            return (
+                identity,
+                None,
+                [Finding(issue or FindingCode.ACTION_TERMS, source_id, blocking=True)],
+            )
+        effects = []
+        for stated in objects(payload["effects"], "effects"):
+            effect = dict(stated)
+            for role in ("input", "resulting", "cash", "basis"):
+                effect_token = effect.pop(f"{role}_commodity_token")
+                if effect_token is None:
+                    effect[f"{role}_commodity_id"] = None
+                    continue
+                resolved, error = resolve_commodity(
+                    inputs,
+                    anchor.namespace,
+                    time.date,
+                    text(effect_token, "action commodity"),
+                )
+                if resolved is None:
+                    return (
+                        identity,
+                        None,
+                        [
+                            Finding(
+                                error or FindingCode.ACTION_TERMS,
+                                source_id,
+                                blocking=True,
+                            )
+                        ],
+                    )
+                effect[f"{role}_commodity_id"] = resolved.value
+            effects.append(effect)
+        action = decode_action(
+            source_id.entity,
+            {**payload, "effects": effects},
+            commodity,
+            source=(anchor.namespace, anchor.section),
+        )
+        validate_action_symbols(action, time.date, inputs.symbols)
+        token = payload["status_token"]
+        statuses = [
+            status["candidate_state"]
+            for status in objects(extract["status_mappings"], "status")
+            if status["source_field"] == "source.status"
+            and status["source_token"] == token
+            and status["event_key"] == record["event_key"]
+        ]
+        require(token is None or len(statuses) == 1, "action_status", "extraction")
+        state = (
+            EventState(text(statuses[0], "action_status"))
+            if token is not None
+            else EventState.RECOGNIZED
+        )
+        legs = _source_legs({"legs": payload.get("legs", [])})
+    except ContractError, ValueError:
+        return (
+            identity,
+            None,
+            [Finding(FindingCode.ACTION_TERMS, source_id, blocking=True)],
+        )
+    return (
+        identity,
+        Movement(
+            source_id,
+            anchor,
+            source_key,
+            key,
+            time.date,
+            state,
+            None,
+            None,
+            legs,
+            False,  # noqa: FBT003 - Movement's transfer discriminator
+            tuple(time.date if role == "posted" else None for role in DATE_ROLES),
+            ((TimeRole.POSTED, time),),
+            None,
+            None,
+            effective_role=TimeRole.POSTED,
+            action=action,
+        ),
+        [],
+    )
 
 
 def _movement_times(
@@ -1156,14 +1324,13 @@ def _source_movement(  # noqa: PLR0913 - decoded source identity, facts, and con
             record_locator=text(record["record_locator"], "record_locator"),
             civil_zone=zone,
         )
+        legs = _source_legs(payload)
     except (ContractError, ValueError) as error:
         return (
             identity,
             None,
             [Finding(_source_temporal_finding(error), source_id, blocking=True)],
         )
-    legs, findings = _source_legs(source_id, payload)
-    findings.extend(time_findings)
     txn_type = _source_text(observations, identifier, "source.trntype")
     return (
         identity,
@@ -1189,7 +1356,7 @@ def _source_movement(  # noqa: PLR0913 - decoded source identity, facts, and con
             effective_role=primary,
             description=nullable_text(payload["description_as_stated"], "description"),
         ),
-        findings,
+        time_findings,
     )
 
 
@@ -1207,6 +1374,7 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
     list[Statement],
     list[SourceRevision],
     list[SourceStatementRevision],
+    dict[RecordId, SourceSequence | None],
 ]:
     findings: list[Finding] = []
     movements: list[Movement] = []
@@ -1216,19 +1384,24 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
     source_revisions: list[SourceRevision] = []
     balance_facts: dict[RecordId, tuple[BalanceEvidence, ...]] = {}
     statement_revisions: list[SourceStatementRevision] = []
-    bases = objects(
-        document(decode_document(project.registries, "registries"))["coverage_bases"],
-        "bases",
-    )
+    registries = document(decode_document(project.registries, "registries"))
+    bases = objects(registries["coverage_bases"], "bases")
+    directions = {
+        (
+            text(row["source_scope_id"], "sequence scope"),
+            text(row["sequence_domain"], "sequence domain"),
+        ): row["direction"] == "ascending"
+        for row in objects(registries["source_sequences"], "source sequences")
+        if row["field_name"] == SEQUENCE_FIELD
+    }
+    ordinals: dict[RecordId, SourceSequence | None] = {}
     status_profiles: dict[tuple[str, str, str, str], str] = {}
     seen_payloads = set()
     ignored_sections: dict[tuple[str, str], str] = {}
     definitions = rule_match_fields(
         tuple(
             objects(
-                document(decode_document(project.registries, "registries"))[
-                    "observation_fields"
-                ],
+                registries["observation_fields"],
                 "observation_fields",
             )
         )
@@ -1264,6 +1437,7 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
                 )
             status_profiles[key] = state
         observations: dict[tuple[str | None, str], tuple[object, ...]] = {}
+        sequence_observations: dict[str, list[Mapping[str, object]]] = defaultdict(list)
         match_observations: dict[str, dict[SemanticKey, MatchValue]] = {}
         for record in records:
             if record["kind"] == "observation":
@@ -1276,6 +1450,8 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
                 )
                 observations[key] = (*observations.get(key, ()), payload["text_value"])
                 subject, field = key
+                if subject is not None and field in {SEQUENCE_FIELD, SEQUENCE_DOMAIN}:
+                    sequence_observations[subject].append(payload)
                 if subject is not None and field in source_match_fields:
                     definition = definitions[field]
                     value_field = {
@@ -1301,6 +1477,9 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
                         _key(field) not in values, "source_observation_ambiguous", field
                     )
                     values[_key(field)] = _match_value(payload[value_field], definition)
+        ordinals.update(
+            source_sequences(project.entity, scope, sequence_observations, directions)
+        )
         sections = {
             text(s["section_id"], "section_id"): s
             for s in objects(document(extract["source_scope"])["sections"], "sections")
@@ -1406,7 +1585,11 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
                                     if record["source_section"] == section["section_id"]
                                     and record["record_locator"] in locators
                                     and record["kind"]
-                                    == ("transaction" if point is None else "assertion")
+                                    in (
+                                        {"transaction", "corporate_action"}
+                                        if point is None
+                                        else {"assertion"}
+                                    )
                                 ),
                                 point=point,
                             )
@@ -1493,22 +1676,27 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
                 findings.extend(assertion_findings)
                 balance_facts[source_id] = assertion_balances
                 continue
-            if record["kind"] != "transaction":
+            if record["kind"] not in {"transaction", "corporate_action"}:
                 findings.append(Finding(FindingCode.CONTENT, source_id, blocking=True))
                 continue
-            payload = document(record["payload"])
-            transaction_fields[source_id] = {
-                "description_as_stated": payload["description_as_stated"]
-            }
-            identity, movement, movement_findings = _source_movement(
-                source_id,
-                record,
-                payload,
-                extract=extract,
-                section=sections[text(record["source_section"], "source_section")],
-                observations=observations,
-                declarations=declarations,
-            )
+            if record["kind"] == "corporate_action":
+                identity, movement, movement_findings = _source_action(
+                    inputs, source_id, record, extract, declarations
+                )
+            else:
+                payload = document(record["payload"])
+                transaction_fields[source_id] = {
+                    "description_as_stated": payload["description_as_stated"]
+                }
+                identity, movement, movement_findings = _source_movement(
+                    source_id,
+                    record,
+                    payload,
+                    extract=extract,
+                    section=sections[text(record["source_section"], "source_section")],
+                    observations=observations,
+                    declarations=declarations,
+                )
             if movement is not None:
                 movements.append(
                     replace(
@@ -1570,6 +1758,7 @@ def _prepare_sources(  # noqa: C901, PLR0912, PLR0915 - one retained-evidence tr
         model_statements,
         source_revisions,
         statement_revisions,
+        ordinals,
     )
 
 
@@ -1616,23 +1805,72 @@ def _authored_effective_role(record: Mapping[str, object]) -> TimeRole:
     return roles[0]
 
 
-def _prepare_authored(
+def _prepare_authored(  # noqa: C901, PLR0915 - handle declared fact families at one boundary
     project: Project, inputs: Inputs, rows: Rows, declarations: Declarations
 ) -> tuple[
     list[Event],
     list[Finding],
     dict[RecordId, Mapping[str, object]],
-    dict[RecordId, Mapping[SemanticKey, Mapping[str, object]]],
     list[RecordId],
 ]:
     authored: list[Event] = []
     findings: list[Finding] = []
     transaction_fields: dict[RecordId, Mapping[str, object]] = {}
-    posting_fields: dict[RecordId, Mapping[SemanticKey, Mapping[str, object]]] = {}
     authored_blocked: list[RecordId] = []
-    retained_ids = {row["source_record_id"] for row in rows.tables["source_records"]}
+    retained_ids = {
+        text(row["source_record_id"], "source_record_id")
+        for row in rows.tables["source_records"]
+    }
+    retained_declarations = {item.revision for item, _ in declarations}
     for item, payload in declarations:
-        if item.kind != "authored_fact" or not item.applies(inputs.horizon):
+        if item.kind not in {"authored_fact", "corporate_action"} or not item.applies(
+            inputs.horizon
+        ):
+            continue
+        if item.kind == "corporate_action":
+            occurrence = Occurrence(
+                AuthoredAnchor(_key(item.key)), _key(payload["event_key"])
+            )
+            identity = event_id(project.entity, occurrence)
+            try:
+                require(
+                    all(
+                        ref["id"]
+                        in (
+                            retained_ids
+                            if ref["kind"] == "source_record"
+                            else retained_declarations
+                        )
+                        for ref in objects(payload["evidence"], item.key)
+                    ),
+                    FindingCode.ACTION_EVIDENCE,
+                    item.key,
+                )
+                authored.append(
+                    authored_action(
+                        identity,
+                        occurrence,
+                        _revision(project, item),
+                        payload,
+                        inputs.symbols,
+                    )
+                )
+            except (ContractError, ValueError) as error:
+                code = (
+                    FindingCode.ACTION_EVIDENCE
+                    if isinstance(error, ContractError)
+                    and error.code == FindingCode.ACTION_EVIDENCE
+                    else FindingCode.ACTION_TERMS
+                )
+                findings.append(
+                    Finding(
+                        code,
+                        _revision(project, item),
+                        blocking=True,
+                    )
+                )
+                authored_blocked.append(identity)
+                continue
             continue
         record = document(payload["record"])
         if payload["fact_kind"] == "note":
@@ -1703,7 +1941,7 @@ def _prepare_authored(
         )
         identity = event_id(project.entity, occurrence)
         if (
-            record["event_kind"] not in EventKind
+            record["event_kind"] not in {EventKind.TRANSACTION, EventKind.OPENING}
             or record["event_state"] not in EventState
         ):
             findings.append(
@@ -1712,21 +1950,6 @@ def _prepare_authored(
             authored_blocked.append(identity)
             continue
         stated_legs = objects(record["legs"], item.key)
-        if any(
-            leg[field] is not None
-            for leg in stated_legs
-            for field in (
-                "price_per_unit",
-                "original_amount",
-                "fx_rate_as_stated",
-                "broker_lot_id",
-            )
-        ):
-            findings.append(
-                Finding(FindingCode.CONTENT, _revision(project, item), blocking=True)
-            )
-            authored_blocked.append(identity)
-            continue
         evidence = objects(payload["evidence"], item.key)
         if record["event_kind"] == "opening":
             require(
@@ -1764,37 +1987,24 @@ def _prepare_authored(
                 _nullable_key(leg["category_id"]),
                 nullable_text(leg["symbol_as_stated"], "symbol_as_stated"),
                 _revision(project, item),
-                dates=tuple(
-                    LegDate(
-                        DateMode(text(leg[f"date_{role}_mode"], "date_mode")),
-                        date.fromisoformat(text(leg[f"date_{role}"], "date"))
-                        if leg[f"date_{role}"] is not None
-                        else None,
-                    )
-                    for role in DATE_ROLES
-                ),
+                role=PostingRole(text(leg["posting_role"], "posting_role")),
+                dates=_stated_leg_dates(leg),
                 original_commodity=_nullable_key(leg["original_commodity_id"]),
-                fx_rate=exact(leg["fx_rate_as_stated"])
-                if leg["fx_rate_as_stated"] is not None
+                original_amount=_optional_exact(leg["original_amount"]),
+                price=Money(
+                    exact(leg["price_per_unit"]), _key(leg["price_commodity_id"])
+                )
+                if leg["price_per_unit"] is not None
                 else None,
+                broker_lot=nullable_text(leg["broker_lot_id"], "broker_lot_id"),
+                matches=_broker_matches(leg),
+                components=_components(leg, lambda item: _key(item["commodity_id"])),
+                fx_rate=_optional_exact(leg["fx_rate_as_stated"]),
                 fx_base_commodity=_nullable_key(leg["fx_base_commodity_id"]),
                 fx_quote_commodity=_nullable_key(leg["fx_quote_commodity_id"]),
             )
             for leg in stated_legs
         )
-        posting_fields[identity] = {
-            leg.key: {
-                field: stated[field]
-                for field in (
-                    "posting_role",
-                    "broker_lot_id",
-                    "price_per_unit",
-                    "price_commodity_id",
-                    "original_amount",
-                )
-            }
-            for leg, stated in zip(legs, stated_legs, strict=True)
-        }
         authored.append(
             Event(
                 identity,
@@ -1821,7 +2031,7 @@ def _prepare_authored(
                 ),
             )
         )
-    return authored, findings, transaction_fields, posting_fields, authored_blocked
+    return authored, findings, transaction_fields, authored_blocked
 
 
 def prepare(project: Project, extracts: tuple[ExtractInput, ...]) -> Prepared:
@@ -1829,7 +2039,7 @@ def prepare(project: Project, extracts: tuple[ExtractInput, ...]) -> Prepared:
     declarations = tuple((item, item.decode()) for item in project.declarations)
     inputs, findings = _initial_inputs(project, declarations)
     rows = Rows(project.entity.value)
-    _dimensions(rows, declarations, horizon=inputs.horizon)
+    dimensions = _dimensions(rows, declarations, horizon=inputs.horizon)
     (
         movements,
         source_findings,
@@ -1838,9 +2048,10 @@ def prepare(project: Project, extracts: tuple[ExtractInput, ...]) -> Prepared:
         statements,
         source_revisions,
         statement_revisions,
+        ordinals,
     ) = _prepare_sources(project, inputs, rows, extracts, declarations)
-    authored, authored_findings, authored_fields, posting_fields, authored_blocked = (
-        _prepare_authored(project, inputs, rows, declarations)
+    authored, authored_findings, authored_fields, authored_blocked = _prepare_authored(
+        project, inputs, rows, declarations
     )
     interpreted_sources = {m.source_record for m in movements}
     return Prepared(
@@ -1866,7 +2077,16 @@ def prepare(project: Project, extracts: tuple[ExtractInput, ...]) -> Prepared:
         ),
         rows,
         {**source_fields, **authored_fields},
-        posting_fields,
+        replace(
+            decode_inputs(project.entity, declarations, dimensions=dimensions),
+            locations=inputs.positions,
+            source_sequences=tuple(
+                sequence for sequence in ordinals.values() if sequence is not None
+            ),
+            invalid_sequences=frozenset(
+                record for record, sequence in ordinals.items() if sequence is None
+            ),
+        ),
     )
 
 
@@ -1952,6 +2172,56 @@ def _project_transaction(
     _project_event_times(rows, event, evidence=evidence)
 
 
+def _project_leg_observations(
+    rows: Rows, leg: Leg, posting: str, evidence: Evidence
+) -> None:
+    if not leg.components and not leg.matches:
+        return
+    subject = {
+        "record_kind": "postings",
+        "record_id": encode_json([posting], integer_strings=False).decode().strip(),
+        "source_record_id": evidence[1] if evidence[0] == "source_record" else None,
+        "declaration_id": evidence[1] if evidence[0] == "declaration" else None,
+    }
+    for item in leg.components:
+        field = f"component.{item.kind.value}.{item.basis.value}:{item.key.value}"
+        rows.add(
+            "observations",
+            {
+                **subject,
+                "observation_id": projection_key("leg-observation", posting, field),
+                "field_name": field,
+                "observation_kind": "source_field",
+                "value_type": "decimal",
+                "decimal_value": item.money.amount,
+                "commodity_id": item.money.commodity.value,
+            },
+            evidence=None,
+        )
+    for index, match in enumerate(leg.matches):
+        rows.add(
+            "observations",
+            {
+                **subject,
+                "observation_id": projection_key("broker-lot-match", posting, index),
+                "field_name": "broker.lot_match",
+                "observation_kind": "broker_match",
+                "value_type": "text",
+                "text_value": encode_json(
+                    {
+                        "broker_lot_id": match.label,
+                        "units": asdict(match.units),
+                        "match_index": index,
+                    },
+                    integer_strings=False,
+                )
+                .decode()
+                .strip(),
+            },
+            evidence=None,
+        )
+
+
 def _retained_record(event: Event) -> RecordId:
     if event.declaration is not None:
         return event.identity
@@ -1996,10 +2266,12 @@ def _project_coverage(rows: Rows, inputs: Inputs) -> None:
                 )
 
 
-def project_resolution(  # noqa: C901 - catalog mapping with field-level provenance
-    prepared: Prepared, resolution: Resolution
+def project_resolution(  # noqa: C901 - catalog projections share retained event provenance
+    prepared: Prepared, booked: Book
 ) -> dict[str, list[dict[str, object]]]:
     """Emit catalog grains from determinations while retaining source evidence."""
+    resolution = booked.resolution
+    steps = {step.event: step.identity.value for step in booked.ordering.steps}
     rows = deepcopy(prepared.rows)
     _project_coverage(rows, prepared.inputs)
     dispositions = balance_dispositions(prepared.inputs)
@@ -2040,7 +2312,6 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
             source["model_eligible"] = candidates[source_identifier]
         elif source["ignored_reason"] is not None:
             source["model_eligible"] = False
-    sequence = 0
     for event in sorted(
         resolution.events,
         key=lambda e: (e.when, e.kind != EventKind.OPENING, e.identity.value),
@@ -2059,39 +2330,40 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
         )
         derived: Evidence = (evidence[0], evidence[1], "booking", "quantity-v1")
         anchor = event.occurrence.anchor
+        identity_fields = {
+            "record_kind": "transaction",
+            "record_id": identifier,
+            "anchor_kind": "declaration"
+            if isinstance(anchor, AuthoredAnchor)
+            else "source_key"
+            if isinstance(anchor, SourceKeyAnchor)
+            else "source_record",
+            "anchor_id": anchor.record_key.value
+            if isinstance(anchor, AuthoredAnchor)
+            else encode_json(
+                [
+                    anchor.namespace.value,
+                    anchor.section.value,
+                    anchor.key_domain.value,
+                    anchor.source_key.value,
+                ],
+                integer_strings=False,
+            )
+            .decode()
+            .strip()
+            if isinstance(anchor, SourceKeyAnchor)
+            else source_record_digest(anchor),
+            "event_key": event.occurrence.event_key.value,
+            "identity_state": "retired"
+            if event.identity in resolution.retired
+            else "active",
+            "decision_declaration_id": event.identity_decision.value
+            if event.identity_decision is not None
+            else None,
+        }
         rows.add(
             "economic_identities",
-            {
-                "record_kind": "transaction",
-                "record_id": identifier,
-                "anchor_kind": "declaration"
-                if isinstance(anchor, AuthoredAnchor)
-                else "source_key"
-                if isinstance(anchor, SourceKeyAnchor)
-                else "source_record",
-                "anchor_id": anchor.record_key.value
-                if isinstance(anchor, AuthoredAnchor)
-                else encode_json(
-                    [
-                        anchor.namespace.value,
-                        anchor.section.value,
-                        anchor.key_domain.value,
-                        anchor.source_key.value,
-                    ],
-                    integer_strings=False,
-                )
-                .decode()
-                .strip()
-                if isinstance(anchor, SourceKeyAnchor)
-                else source_record_digest(anchor),
-                "event_key": event.occurrence.event_key.value,
-                "identity_state": "retired"
-                if event.identity in resolution.retired
-                else "active",
-                "decision_declaration_id": event.identity_decision.value
-                if event.identity_decision is not None
-                else None,
-            },
+            identity_fields,
             evidence=("declaration", event.identity_decision.value, "correction", None)
             if event.identity_decision is not None
             else None,
@@ -2143,50 +2415,35 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
             retained=prepared.transaction_fields.get(retained_id, {}),
             evidence=evidence,
         )
-        recognized = (
-            event.state == EventState.RECOGNIZED and event.kind != EventKind.NOTE
-        )
-        step_id = (
-            child_id(
-                event.identity,
-                RecordKind.STEP,
-                SemanticKey(
-                    "opening" if event.kind == EventKind.OPENING else "quantity"
-                ),
-            ).value
-            if recognized
-            else None
-        )
-        if recognized:
+        if event.action is not None:
+            project_action(rows, event, evidence)
             rows.add(
-                "book_steps",
+                "economic_identities",
                 {
-                    "step_id": step_id,
-                    "txn_id": identifier,
-                    "step_key": "opening"
-                    if event.kind == EventKind.OPENING
-                    else "quantity",
-                    "sequence": sequence,
-                    "operation_kind": "opening"
-                    if event.kind == EventKind.OPENING
-                    else "quantity",
-                    "effective_date": event.when.isoformat(),
+                    **identity_fields,
+                    "record_kind": "corporate_action",
+                    "record_id": action_id(event.identity).value,
                 },
-                evidence=derived,
+                evidence=None,
             )
-            sequence += 1
+        step_id = steps.get(event.identity)
         for index, leg in enumerate(event.legs):
+            stated_leg: Evidence = (
+                ("source_record", event.action_movement_source.value, "extracted", None)
+                if event.action_movement_source is not None and leg.symbol is not None
+                else (evidence[0], evidence[1], "action", "corporate-action-v1")
+                if event.action is not None and leg.symbol is None
+                else evidence
+            )
             leg_derived: Evidence = (
                 ("declaration", leg.transfer.value, "booking", "transfer-v1")
                 if leg.transfer is not None
+                else ("declaration", leg.policy.value, "booking", "individual-cost-v1")
+                if leg.role == PostingRole.BOOK_RESULT and leg.policy is not None
                 else derived
             )
             posting_id = child_id(event.identity, RecordKind.LEG, leg.key).value
-            retained_leg = prepared.posting_fields.get(event.identity, {}).get(
-                leg.key, {}
-            )
             fields = {
-                **retained_leg,
                 "posting_id": posting_id,
                 "posting_index": index,
                 "txn_id": identifier,
@@ -2196,12 +2453,13 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
                 "position_id": leg.position.value if leg.position else None,
                 "category_id": leg.category.value if leg.category else None,
                 "step_id": step_id,
-                "posting_role": retained_leg.get(
-                    "posting_role",
-                    "cash" if leg.kind == LegKind.POSITION else "principal",
-                ),
+                "posting_role": leg.role.value,
                 "leg_kind": leg.kind.value,
                 "symbol_as_stated": leg.symbol,
+                "price_per_unit": leg.price.amount if leg.price else None,
+                "price_commodity_id": leg.price.commodity.value if leg.price else None,
+                "original_amount": leg.original_amount,
+                "broker_lot_id": leg.broker_lot,
                 "original_commodity_id": leg.original_commodity.value
                 if leg.original_commodity is not None
                 else None,
@@ -2267,7 +2525,16 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
                         for revision in leg.rules
                     )
                     if key == "category_id" and leg.rules
-                    else (evidence,)
+                    else (stated_leg,)
+                    if key
+                    in {
+                        "broker_lot_id",
+                        "price_per_unit",
+                        "price_commodity_id",
+                        "original_amount",
+                    }
+                    and fields[key] is not None
+                    else (stated_leg,)
                     if key
                     in {
                         "amount",
@@ -2281,19 +2548,10 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
                     for key in fields
                 },
             )
-            if recognized:
-                rows.add(
-                    "posting_weights",
-                    {
-                        "posting_id": posting_id,
-                        "component_key": "consideration",
-                        "weight_kind": "consideration",
-                        "commodity_id": leg.commodity.value,
-                        "amount": leg.amount,
-                    },
-                    evidence=leg_derived,
-                )
+            _project_leg_observations(rows, leg, posting_id, stated_leg)
     for link in resolution.links:
+        if link.kind == LinkKind.ACTION_SETTLEMENT:
+            continue
         identifier = projection_key("reviewed-link", link.key.value)
         for member in link.members:
             rows.add(
@@ -2311,4 +2569,5 @@ def project_resolution(  # noqa: C901 - catalog mapping with field-level provena
                 },
                 evidence=("declaration", link.decision.value, "correction", None),
             )
+    project_book(rows, booked)
     return rows.finish()

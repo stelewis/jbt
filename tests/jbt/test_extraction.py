@@ -328,8 +328,8 @@ def test_generic_price_action_and_document_section_has_no_ofx_requirements() -> 
                         {
                             "effect_key": "split-units",
                             "effect_kind": "units",
-                            "input_commodity_id": "SHARE",
-                            "resulting_commodity_id": "SHARE",
+                            "input_commodity_token": "SHARE",
+                            "resulting_commodity_token": "SHARE",
                             "ratio_numerator": number,
                             "ratio_denominator": {
                                 "coefficient": "1",
@@ -338,10 +338,10 @@ def test_generic_price_action_and_document_section_has_no_ofx_requirements() -> 
                             },
                             "cash_per_unit": None,
                             "cash_total": None,
-                            "cash_commodity_id": None,
+                            "cash_commodity_token": None,
                             "basis_per_unit": None,
                             "basis_total": None,
-                            "basis_commodity_id": None,
+                            "basis_commodity_token": None,
                             "symbol_id": None,
                             "scope_declaration_id": None,
                         }

@@ -33,22 +33,8 @@ jobs:
         run: |
           gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/$GH_REPO/releases/$RELEASE_ID" > "$RELEASE_METADATA"
-          uv run --locked python - <<'PY'
-          import json
-          import os
-          import pathlib
-          import runpy
-          import tomllib
-
-          project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]
-          check = runpy.run_path(".github/scripts/check_release.py")["check_publication"]
-          check(
-              project["version"],
-              os.environ["RELEASE_TAG"],
-              json.loads(pathlib.Path(os.environ["RELEASE_METADATA"]).read_bytes()),
-              release_id=int(os.environ["RELEASE_ID"]),
-          )
-          PY
+          uv run --locked python .github/scripts/check_publication.py \
+            "$RELEASE_METADATA" --tag "$RELEASE_TAG" --id "$RELEASE_ID"
       - name: Run quality gates
         run: |
           uv run --no-sync ruff check .
@@ -58,15 +44,11 @@ jobs:
           uv run --no-sync pytest
       - name: Build distributions
         run: uv build --no-sources
-      - name: Check the final distribution archives
-        run: uv run --no-sync python .github/scripts/check_release.py --distributions dist
-      - name: Exercise installed release CLI and checked replay
+      - name: Smoke-test the final wheel
         run: |
           wheels=(dist/*.whl)
           test "${#wheels[@]}" -eq 1
-          wheel="${wheels[0]}"
-          test -f "$wheel"
-          uv run --locked pytest -q -m e2e --release-wheel "$wheel"
+          uv run --no-sync pytest -q -m e2e --release-wheel "${wheels[0]}"
       - name: Store distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -493,6 +493,15 @@ def _policy_semantics(payload: dict) -> None:
         _ordered(
             payload["conversions"], ("lot_id", "component_kind"), "pool.conversions"
         )
+        for quote in payload["conversions"]:
+            require(
+                _exact(quote["rate"]) > 0
+                and quote["target_commodity_id"] == payload["book_commodity_id"]
+                and quote["source_commodity_id"] != quote["target_commodity_id"],
+                "pool_conversion_quote",
+                "pool.conversions",
+            )
+            _ordered(quote["evidence"], ("kind", "id"), "pool.conversions.evidence")
     elif kind == "fee_attribution":
         require(
             bool(payload["slices"]) == (payload["method"] in {"source", "explicit"}),
@@ -506,19 +515,6 @@ def _policy_semantics(payload: dict) -> None:
                 "fee_slice_target",
                 kind,
             )
-    elif kind == "ordering":
-        require(payload["before"] != payload["after"], "ordering_distinct", kind)
-        guarded = {
-            tuple(g["target"]["key"])
-            for g in payload["guards"]
-            if g["target"]["table"] == "transactions"
-        }
-        require(
-            (payload["before"]["txn_id"],) in guarded
-            and (payload["after"]["txn_id"],) in guarded,
-            "ordering_event_guards",
-            kind,
-        )
     elif kind == "commodity":
         _ordered(payload["symbols"], ("symbol_id",), "commodity.symbols")
         for symbol in payload["symbols"]:
@@ -539,6 +535,28 @@ def _policy_semantics(payload: dict) -> None:
         )
 
 
+def _authored_fact(payload: dict) -> None:
+    if payload["fact_kind"] != "transaction":
+        return
+    for leg in payload["record"]["legs"]:
+        components = leg.get("components", ())
+        require(
+            not components
+            or (
+                leg["leg_kind"] == "position"
+                and leg["posting_role"] in {"principal", "cash"}
+            ),
+            "component_position_leg",
+            "authored_fact.legs",
+        )
+        require(
+            len({component["component_key"] for component in components})
+            == len(components),
+            "component_key_unique",
+            "authored_fact.legs",
+        )
+
+
 def validate_declaration(payload: object) -> None:
     """Validate one payload; snapshot-dependent references are checked later."""
     if not isinstance(payload, dict):
@@ -552,6 +570,8 @@ def validate_declaration(payload: object) -> None:
         "statement_revision",
         "transfer",
         "link",
+        "order",
+        "lot_selection",
     }:
         from jbt.contracts.schemas import journal_entry_schema  # noqa: PLC0415
 
@@ -575,6 +595,7 @@ def validate_declaration(payload: object) -> None:
     kind = payload["kind"]
     handlers = {
         "account": _account,
+        "authored_fact": _authored_fact,
         "contract_terms": _terms,
     }
     if kind in handlers:

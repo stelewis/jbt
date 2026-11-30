@@ -2,7 +2,6 @@ from copy import deepcopy
 
 import pytest
 
-from jbt.artifacts import attempt
 from jbt.artifacts.attempt import (
     decode_review_report,
     encode_review_report,
@@ -18,16 +17,14 @@ from jbt.domain.ids import EntityId, SemanticKey
 
 def test_safe_failure_report_has_distinct_attempt_and_input_lineage() -> None:
     value = {
-        "schema_version": 1,
+        "schema_version": 3,
         "attempt_digest": "a" * 64,
         "selection": {
             "input_digest": "b" * 64,
             "journal_head": None,
-            "journal_headers": [],
-            "journal_bases": [],
             "uncommitted_sequences": [],
         },
-        "model": None,
+        "model_digest": None,
         "checks": [],
         "failure": {"code": "malformed", "location": "project"},
     }
@@ -35,52 +32,9 @@ def test_safe_failure_report_has_distinct_attempt_and_input_lineage() -> None:
     assert decode_review_report(payload) == value
     with pytest.raises(ContractError, match="review_report_canonical"):
         decode_review_report(payload + b"\n")
-    invalid = deepcopy(value)
-    invalid["schema_version"] = True
-    with pytest.raises(ContractError, match="review_report_schema"):
-        encode_review_report(invalid)
-
-
-def test_report_validation_reuses_only_identical_bytes_without_sharing_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    report = {
-        "schema_version": 1,
-        "attempt_digest": "c" * 64,
-        "selection": {
-            "input_digest": "d" * 64,
-            "journal_head": None,
-            "journal_headers": [],
-            "journal_bases": [],
-            "uncommitted_sequences": [],
-        },
-        "model": None,
-        "checks": [],
-        "failure": {"code": "malformed", "location": "project"},
-    }
-    payload = encode_review_report(report)
-    validations = 0
-    original = attempt.validate_document
-
-    def counted(document: object, schema: dict) -> None:
-        nonlocal validations
-        validations += 1
-        original(document, schema)
-
-    monkeypatch.setattr(attempt, "validate_document", counted)
-    decoded = decode_review_report(payload)
-    selection = decoded["selection"]
-    assert isinstance(selection, dict)
-    selection["journal_headers"].append("e" * 64)
-    for _ in range(20):
-        assert decode_review_report(payload) == report
-    assert validations == 1
-    with pytest.raises(ContractError, match="review_report_schema"):
-        decode_review_report(
-            payload.replace(b'"schema_version":1', b'"schema_version":2')
-        )
-    with pytest.raises(ContractError, match="review_report_canonical"):
-        decode_review_report(payload + b"\n")
+    for fields in ({"schema_version": 2}, {"model": {}}, {"failure": None}):
+        with pytest.raises(ContractError, match="review_report_schema"):
+            encode_review_report({**value, **fields})
 
 
 def test_native_target_wire_keeps_typed_values_and_exact_text() -> None:

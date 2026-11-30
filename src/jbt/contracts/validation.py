@@ -3,7 +3,7 @@
 import json
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import date, timedelta
 from fractions import Fraction
 from itertools import pairwise
@@ -27,8 +27,10 @@ from jbt.domain.identity import (
     event_id,
     revision_id,
     successor_lot_id,
+    transit_pool_id,
 )
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.numbers import ExactDecimal, RoundingMode, RoundingPolicy
 
 type Row = dict
 type Tables = Mapping[str, list[Row]]
@@ -244,29 +246,20 @@ def _contiguous(
         )
 
 
+_SEQUENCE_FIELDS = {"source.sequence", "source.sequence_domain"}
+type SourceOrdinal = tuple[str, str, Fraction]
+
+
 def _sequence_observation(
-    step: Row, tables: Tables, indexes: dict
-) -> tuple[str, str, Fraction]:
-    names = {"source.sequence", "source.sequence_domain"}
+    step: Row,
+    observations: Mapping[tuple[str, str, str], list[Row]],
+    sources: Mapping[tuple[str, str], Row],
+) -> SourceOrdinal:
     entity = step["entity_id"]
     step_id = json.dumps([step["step_id"]], ensure_ascii=False, separators=(",", ":"))
     txn_id = json.dumps([step["txn_id"]], ensure_ascii=False, separators=(",", ":"))
-    step_rows = [
-        row
-        for row in tables["observations"]
-        if row["entity_id"] == entity
-        and row["record_kind"] == "book_steps"
-        and row["record_id"] == step_id
-        and row["field_name"] in names
-    ]
-    transaction_rows = [
-        row
-        for row in tables["observations"]
-        if row["entity_id"] == entity
-        and row["record_kind"] == "transactions"
-        and row["record_id"] == txn_id
-        and row["field_name"] in names
-    ]
+    step_rows = observations.get((entity, "book_steps", step_id), [])
+    transaction_rows = observations.get((entity, "transactions", txn_id), [])
     require(
         not (step_rows and transaction_rows),
         "source_sequence_ambiguous",
@@ -275,7 +268,7 @@ def _sequence_observation(
     rows = step_rows or transaction_rows
     by_name = {row["field_name"]: row for row in rows}
     require(
-        len(rows) == len(by_name) == len(names)
+        len(rows) == len(by_name) == len(_SEQUENCE_FIELDS)
         and len({row["source_record_id"] for row in rows}) == 1,
         "source_sequence_observation",
         "observations",
@@ -297,7 +290,7 @@ def _sequence_observation(
         "source_sequence_observation",
         "observations",
     )
-    source = indexes["source_records"][(entity, sequence["source_record_id"])]
+    source = sources[(entity, sequence["source_record_id"])]
     return (
         source["source_scope_id"],
         domain["text_value"],
@@ -305,21 +298,42 @@ def _sequence_observation(
     )
 
 
-def _source_sequence_edge(
-    before: Row, after: Row, tables: Tables, indexes: dict
-) -> None:
-    left = _sequence_observation(before, tables, indexes)
-    right = _sequence_observation(after, tables, indexes)
-    require(
-        left[:2] == right[:2],
-        "source_sequence_domain",
-        "book_step_dependencies",
-    )
-    require(
-        left[2] != right[2],
-        "source_sequence_distinct",
-        "book_step_dependencies",
-    )
+def _sequence_edges(tables: Tables) -> Iterator[tuple[SourceOrdinal, SourceOrdinal]]:
+    edges = [
+        row
+        for row in tables["book_step_dependencies"]
+        if row["constraint_kind"] == "source_sequence"
+    ]
+    if not edges:
+        return
+    observations: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
+    for row in tables["observations"]:
+        if row["field_name"] in _SEQUENCE_FIELDS:
+            observations[row["entity_id"], row["record_kind"], row["record_id"]].append(
+                row
+            )
+    steps = {(row["entity_id"], row["step_id"]): row for row in tables["book_steps"]}
+    sources = {
+        (row["entity_id"], row["source_record_id"]): row
+        for row in tables["source_records"]
+    }
+    ordinals: dict[tuple[str, str], SourceOrdinal] = {}
+
+    def ordinal(key: tuple[str, str]) -> SourceOrdinal:
+        if key not in ordinals:
+            ordinals[key] = _sequence_observation(steps[key], observations, sources)
+        return ordinals[key]
+
+    for edge in edges:
+        entity = edge["entity_id"]
+        left = ordinal((entity, edge["before_step_id"]))
+        right = ordinal((entity, edge["after_step_id"]))
+        require(
+            left[:2] == right[:2],
+            "source_sequence_domain",
+            "book_step_dependencies",
+        )
+        yield left, right
 
 
 def validate_source_sequence_directions(tables: Tables, registries: list[dict]) -> None:
@@ -328,25 +342,7 @@ def validate_source_sequence_directions(tables: Tables, registries: list[dict]) 
     for registry in registries:
         for rule in registry["source_sequences"]:
             definitions[(rule["source_scope_id"], rule["sequence_domain"])].append(rule)
-    steps = {(row["entity_id"], row["step_id"]): row for row in tables["book_steps"]}
-    sources = {
-        (row["entity_id"], row["source_record_id"]): row
-        for row in tables["source_records"]
-    }
-    indexes = {"source_records": sources}
-    for edge in tables["book_step_dependencies"]:
-        if edge["constraint_kind"] != "source_sequence":
-            continue
-        entity = edge["entity_id"]
-        before = steps[(entity, edge["before_step_id"])]
-        after = steps[(entity, edge["after_step_id"])]
-        left = _sequence_observation(before, tables, indexes)
-        right = _sequence_observation(after, tables, indexes)
-        require(
-            left[:2] == right[:2],
-            "source_sequence_domain",
-            "book_step_dependencies",
-        )
+    for left, right in _sequence_edges(tables):
         rules = definitions[left[:2]]
         require(
             len(rules) == 1 and rules[0]["field_name"] == "source.sequence",
@@ -378,12 +374,14 @@ def _step_dependencies(tables: Tables, indexes: dict) -> None:
             )
             declaration = _lookup(indexes, "declarations", edge, "declaration_id")
             require(
-                declaration["declaration_kind"] == "ordering",
+                declaration["declaration_kind"] == "order",
                 "ordering_declaration",
                 "book_step_dependencies",
             )
-        if edge["constraint_kind"] == "source_sequence":
-            _source_sequence_edge(before, after, tables, indexes)
+    for left, right in _sequence_edges(tables):
+        require(
+            left[2] != right[2], "source_sequence_distinct", "book_step_dependencies"
+        )
 
 
 def _participation(tables: Tables, indexes: dict) -> None:
@@ -507,9 +505,30 @@ def _positions_and_lineage(tables: Tables, indexes: dict) -> None:
         position = _lookup(indexes, "positions", row, "position_id")
         declaration = _lookup(indexes, "declarations", row, "declaration_id")
         require(
-            declaration["declaration_kind"] == "pool"
-            and row["pool_id"]
-            == decode_declaration(declaration["payload_json"])["pool_id"],
+            declaration["declaration_kind"] == "pool",
+            "pool_identity",
+            "inventory_pools",
+        )
+        policy = decode_declaration(declaration["payload_json"])
+        expected = policy["pool_id"]
+        if row["transfer_declaration_id"] is not None:
+            transfer = _lookup(indexes, "declarations", row, "transfer_declaration_id")
+            require(
+                transfer["declaration_kind"] == "transfer",
+                "pool_transfer_declaration",
+                "inventory_pools",
+            )
+            expected = transit_pool_id(
+                EntityId(row["entity_id"]),
+                SemanticKey(expected),
+                SemanticKey(transfer["declaration_key"]),
+            ).value
+        require(
+            row["pool_id"] == expected
+            and row["position_id"] == policy["position_id"]
+            and row["book_commodity_id"] == policy["book_commodity_id"]
+            and (row["transfer_declaration_id"] is not None)
+            == (position["purpose"] == "in_transit"),
             "pool_identity",
             "inventory_pools",
         )
@@ -585,12 +604,9 @@ def _lot_identities(tables: Tables, indexes: dict) -> None:
                 output,
             )
         else:
-            root = row
-            while root["parent_lot_id"] is not None:
-                root = _lookup(indexes, "lots", root, "parent_lot_id")
             step = _lookup(indexes, "book_steps", row, "creation_step_id")
             canonical = successor_lot_id(
-                RecordId(entity, RecordKind.LOT, root["lot_id"]),
+                RecordId(entity, RecordKind.LOT, row["parent_lot_id"]),
                 RecordId(entity, RecordKind.EVENT, step["txn_id"]),
                 output,
             )
@@ -672,6 +688,7 @@ def _inventory(tables: Tables, indexes: dict) -> dict:
 
 
 def _allocation_shapes(tables: Tables, indexes: dict, by_allocation: dict) -> None:
+    realized = {(row["entity_id"], row["allocation_id"]) for row in tables["disposals"]}
     for allocation in tables["inventory_allocations"]:
         rows = by_allocation[(allocation["entity_id"], allocation["allocation_id"])]
         sources = [r for r in rows if r["change_role"] == "source"]
@@ -687,7 +704,19 @@ def _allocation_shapes(tables: Tables, indexes: dict, by_allocation: dict) -> No
         }
         if kind == "transformation":
             require(
-                len(sources) == 1 and len(targets) >= 1,
+                len(sources) == 1
+                and (
+                    bool(targets)
+                    or (
+                        (allocation["entity_id"], allocation["allocation_id"])
+                        in realized
+                        and allocation["action_id"] is not None
+                        and _lookup(
+                            indexes, "corporate_actions", allocation, "action_id"
+                        )["action_kind"]
+                        in {"split", "reverse_split"}
+                    )
+                ),
                 "allocation_shape",
                 "inventory_allocations",
             )
@@ -741,18 +770,7 @@ def _allocation_shapes(tables: Tables, indexes: dict, by_allocation: dict) -> No
                         "inventory_allocations",
                     )
             if kind == "transfer":
-                require(
-                    sources[0]["lot_id"] == targets[0]["lot_id"]
-                    and (
-                        sources[0]["lot_id"] is not None
-                        or (
-                            sources[0]["pool_id"] is not None
-                            and targets[0]["pool_id"] is not None
-                        )
-                    ),
-                    "transfer_lineage",
-                    "inventory_allocations",
-                )
+                _transfer_shape(sources[0], targets[0], indexes)
             if kind == "pool_entry":
                 require(
                     sources[0]["lot_id"] is not None
@@ -768,6 +786,28 @@ def _allocation_shapes(tables: Tables, indexes: dict, by_allocation: dict) -> No
                     "pool_exit_shape",
                     "inventory_allocations",
                 )
+
+
+def _transfer_shape(source: Row, target: Row, indexes: dict) -> None:
+    require(
+        source["lot_id"] == target["lot_id"],
+        "transfer_lineage",
+        "inventory_allocations",
+    )
+    if source["pool_id"] is not None:
+        left = _lookup(indexes, "inventory_pools", source, "pool_id")
+        right = _lookup(indexes, "inventory_pools", target, "pool_id")
+        require(
+            left["book_commodity_id"] == right["book_commodity_id"]
+            and _lookup(indexes, "positions", left, "position_id")["commodity_id"]
+            == _lookup(indexes, "positions", right, "position_id")["commodity_id"]
+            and (
+                left["transfer_declaration_id"] is None
+                or right["transfer_declaration_id"] is None
+            ),
+            "pool_transfer_custody",
+            "inventory_allocations",
+        )
 
 
 def _disposals(tables: Tables, indexes: dict) -> None:
@@ -1108,6 +1148,8 @@ def _commodities_and_actions(tables: Tables, indexes: dict) -> None:
 
 
 def _action_effects(tables: Tables) -> None:
+    if not tables["corporate_actions"]:
+        return
     effect_fields = {
         "units": {
             "resulting_commodity_id",
@@ -1126,11 +1168,27 @@ def _action_effects(tables: Tables) -> None:
         },
         "symbol": {"symbol_id"},
     }
-    all_fields = set().union(*effect_fields.values())
+    optional_fields = {
+        "units": {"unit_increment_coefficient"},
+        "cash": {"cash_position_id"},
+        "basis": {"basis_fraction_coefficient", "output_effect_key"},
+        "symbol": set(),
+    }
+    all_fields = set().union(*effect_fields.values(), *optional_fields.values())
+    actions = {
+        (row["entity_id"], row["action_id"]): row for row in tables["corporate_actions"]
+    }
+    symbols = {
+        (row["entity_id"], row["symbol_id"]): row for row in tables["commodity_symbols"]
+    }
+    conversions = set()
     for row in tables["corporate_action_effects"]:
         kind = row["effect_kind"]
         require(
-            all(row[f] is None for f in all_fields - effect_fields[kind]),
+            all(
+                row.get(f) is None
+                for f in all_fields - effect_fields[kind] - optional_fields[kind]
+            ),
             "effect_unrelated_fields",
             "corporate_action_effects",
         )
@@ -1146,12 +1204,20 @@ def _action_effects(tables: Tables) -> None:
                 "effect_ratio",
                 "corporate_action_effects",
             )
+            if row["input_commodity_id"] != row["resulting_commodity_id"]:
+                conversions.add(
+                    (row["entity_id"], row["action_id"], row["input_commodity_id"])
+                )
         elif kind in {"cash", "basis"}:
             require(
                 row[f"{kind}_commodity_id"] is not None
                 and (
                     row[f"{kind}_per_unit_coefficient"] is not None
                     or row[f"{kind}_total_coefficient"] is not None
+                    or (
+                        kind == "basis"
+                        and row.get("basis_fraction_coefficient") is not None
+                    )
                 ),
                 "effect_amount",
                 "corporate_action_effects",
@@ -1168,17 +1234,23 @@ def _action_effects(tables: Tables) -> None:
                 "effect_symbol",
                 "corporate_action_effects",
             )
+            action = actions[row["entity_id"], row["action_id"]]
+            symbol = symbols[row["entity_id"], row["symbol_id"]]
+            when = action["effective_date"]
+            require(
+                symbol["commodity_id"]
+                == row["input_commodity_id"]
+                == action["commodity_id"]
+                and (symbol["valid_from"] is None or symbol["valid_from"] <= when)
+                and (symbol["valid_to"] is None or when < symbol["valid_to"]),
+                "effect_symbol_alias",
+                "corporate_action_effects",
+            )
     for action in tables["corporate_actions"]:
         if action["action_kind"] == "redenomination":
             require(
-                any(
-                    effect["entity_id"] == action["entity_id"]
-                    and effect["action_id"] == action["action_id"]
-                    and effect["effect_kind"] == "units"
-                    and effect["input_commodity_id"] == action["commodity_id"]
-                    and effect["resulting_commodity_id"] != action["commodity_id"]
-                    for effect in tables["corporate_action_effects"]
-                ),
+                (action["entity_id"], action["action_id"], action["commodity_id"])
+                in conversions,
                 "redenomination_units_effect",
                 "corporate_actions",
             )
@@ -1274,6 +1346,8 @@ def _evidence(tables: Tables, indexes: dict, specs: dict) -> None:
                     "statement_revision",
                     "transfer",
                     "link",
+                    "order",
+                    "lot_selection",
                 },
                 "correction_evidence",
                 "provenance",
@@ -1571,18 +1645,66 @@ def _inventory_fees(tables: Tables, indexes: dict) -> None:
             )
     for (entity, change_id, treatment), total in component_fees.items():
         if treatment in {"capitalized", "expensed"}:
+            component = number(
+                indexes["inventory_changes"][(entity, change_id)],
+                f"{treatment}_fee_delta",
+            )
             require(
-                total
-                == number(
-                    indexes["inventory_changes"][(entity, change_id)],
-                    f"{treatment}_fee_delta",
-                ),
+                component is None or total == component,
                 "inventory_fee_component_conservation",
                 "inventory_fee_changes",
             )
 
 
-def _conversions(tables: Tables, indexes: dict) -> None:
+def _conversion_quote(
+    row: Row, source: Row, pool: Row, indexes: dict, quotes: dict
+) -> None:
+    key = row["entity_id"], row["method_declaration_id"]
+    if key not in quotes:
+        declaration = _lookup(indexes, "declarations", row, "method_declaration_id")
+        require(
+            declaration["declaration_kind"] == "pool",
+            "conversion_quote",
+            "component_conversions",
+        )
+        policy = decode_declaration(declaration["payload_json"])
+        quotes[key] = (
+            (policy["pool_id"], policy["position_id"], policy["book_commodity_id"]),
+            {
+                (quote["lot_id"], quote["component_kind"]): quote
+                for quote in policy["conversions"]
+            },
+        )
+    component = row["component_kind"]
+    identity, by_component = quotes[key]
+    quote = by_component.get((source["lot_id"], component))
+    require(
+        identity == (pool["pool_id"], pool["position_id"], pool["book_commodity_id"])
+        and quote is not None
+        and quote["source_commodity_id"] == row["source_commodity_id"],
+        "conversion_quote",
+        "component_conversions",
+    )
+    rate = ExactDecimal(**quote["rate"])
+    amount = ExactDecimal(
+        row["source_amount_coefficient"], row["source_amount_scale"], None
+    )
+    rounding = quote["rounding"]
+    expected = (
+        amount.rational()
+        .multiply(rate.rational())
+        .round(RoundingPolicy(rounding["scale"], RoundingMode(rounding["mode"])))
+    )
+    require(
+        number(row, "rate") == Fraction(int(rate.coefficient), 10**rate.scale)
+        and number(row, "target_amount")
+        == Fraction(int(expected.coefficient), 10**expected.scale),
+        "conversion_quote_amount",
+        "component_conversions",
+    )
+
+
+def _conversions(tables: Tables, indexes: dict, by_allocation: dict) -> None:
     conversions = {
         (r["entity_id"], r["allocation_id"], r["component_kind"]): r
         for r in tables["component_conversions"]
@@ -1597,15 +1719,11 @@ def _conversions(tables: Tables, indexes: dict) -> None:
             "conversion_allocation",
             "component_conversions",
         )
+    quotes: dict = {}
     for allocation in tables["inventory_allocations"]:
         if allocation["allocation_kind"] != "pool_entry":
             continue
-        changes = [
-            r
-            for r in tables["inventory_changes"]
-            if r["entity_id"] == allocation["entity_id"]
-            and r["allocation_id"] == allocation["allocation_id"]
-        ]
+        changes = by_allocation[allocation["entity_id"], allocation["allocation_id"]]
         source = next(r for r in changes if r["change_role"] == "source")
         target = next(r for r in changes if r["change_role"] == "target")
         lot = _lookup(indexes, "lots", source, "lot_id")
@@ -1630,7 +1748,7 @@ def _conversions(tables: Tables, indexes: dict) -> None:
                     "pool_component_conservation",
                     "inventory_allocations",
                 )
-            elif before is not None:
+            elif before not in {None, 0}:
                 if conversion is None:
                     code = "conversion_required"
                     raise ContractError(code, "component_conversions")
@@ -1642,10 +1760,17 @@ def _conversions(tables: Tables, indexes: dict) -> None:
                     "conversion_component_conservation",
                     "component_conversions",
                 )
+                require(
+                    conversion["method_declaration_id"]
+                    == allocation["method_declaration_id"],
+                    "conversion_quote",
+                    "component_conversions",
+                )
+                _conversion_quote(conversion, source, pool, indexes, quotes)
             else:
                 require(
-                    conversion is None and after is None,
-                    "unknown_conversion",
+                    conversion is None and after == before,
+                    "empty_component_conversion",
                     "component_conversions",
                 )
 
@@ -1669,6 +1794,28 @@ def _held_units(state: InventoryState, key: InventoryKey) -> Fraction:
     return units
 
 
+def _step_credits(rows: list[Row], indexes: dict) -> dict[InventoryKey, Fraction]:
+    available_in_step: dict[InventoryKey, Fraction] = defaultdict(Fraction)
+    for row in rows:
+        if row["change_role"] != "target":
+            continue
+        kind = _lookup(indexes, "inventory_allocations", row, "allocation_id")[
+            "allocation_kind"
+        ]
+        if kind in {"acquisition", "opening"} or (
+            kind == "transfer"
+            and row["pool_id"] is not None
+            and _lookup(indexes, "inventory_pools", row, "pool_id")[
+                "transfer_declaration_id"
+            ]
+            is not None
+        ):
+            available_in_step[_inventory_key(row)] += _required_number(
+                row, "units_delta", "inventory_changes"
+            )
+    return available_in_step
+
+
 def _replay_inventory_step(
     rows: list[Row], state: InventoryState, indexes: dict
 ) -> None:
@@ -1676,13 +1823,7 @@ def _replay_inventory_step(
         lambda: [Fraction(0)] * 4
     )
     removals: dict[InventoryKey, Fraction] = defaultdict(Fraction)
-    origins: dict[InventoryKey, Fraction] = defaultdict(Fraction)
-    for row in rows:
-        allocation = _lookup(indexes, "inventory_allocations", row, "allocation_id")
-        if allocation["allocation_kind"] in {"acquisition", "opening"}:
-            origins[_inventory_key(row)] += _required_number(
-                row, "units_delta", "inventory_changes"
-            )
+    available_in_step = _step_credits(rows, indexes)
     for row in rows:
         key = _inventory_key(row)
         units = _required_number(row, "units_delta", "inventory_changes")
@@ -1695,8 +1836,8 @@ def _replay_inventory_step(
         if row["change_role"] == "source":
             allocation = _lookup(indexes, "inventory_allocations", row, "allocation_id")
             held = _held_units(state, key)
-            if allocation["allocation_kind"] == "pool_entry":
-                held += origins[key]
+            if allocation["allocation_kind"] in {"pool_entry", "transfer"}:
+                held += available_in_step[key]
             require(
                 held != 0 and abs(units) <= abs(held),
                 "inventory_source_available",
@@ -1715,7 +1856,7 @@ def _replay_inventory_step(
             )
     for key, removed in removals.items():
         require(
-            abs(removed) <= abs(_held_units(state, key) + origins[key]),
+            abs(removed) <= abs(_held_units(state, key) + available_in_step[key]),
             "inventory_source_available",
             "inventory_changes",
         )
@@ -1733,6 +1874,13 @@ def _replay_inventory_step(
             )
             state.pop(key, None)
         else:
+            require(
+                key[2] is None
+                or indexes["positions"][(key[0], key[1])]["inventory_method"]
+                != "pooled",
+                "pool_step_remainder",
+                "inventory_changes",
+            )
             state[key] = updated
 
 
@@ -1743,16 +1891,8 @@ def _inventory_replay(tables: Tables, indexes: dict) -> None:
         allocation = _lookup(indexes, "inventory_allocations", row, "allocation_id")
         changes[(row["entity_id"], allocation["step_id"])].append(row)
     for step in tables["book_steps"]:
-        _replay_inventory_step(
-            changes[(step["entity_id"], step["step_id"])], state, indexes
-        )
-        for key in state:
-            position = indexes["positions"][(key[0], key[1])]
-            require(
-                position["inventory_method"] != "pooled" or key[2] is None,
-                "pool_step_remainder",
-                "inventory_changes",
-            )
+        if rows := changes.get((step["entity_id"], step["step_id"])):
+            _replay_inventory_step(rows, state, indexes)
 
 
 def _reference_replay(tables: Tables, indexes: dict) -> None:
@@ -1892,6 +2032,10 @@ def validate_link_members(kind: str, members: list[dict], terms: str | None) -> 
             "trade": ({"transaction"}, 1, None),
             "settlement": ({"transaction"}, 1, None),
         },
+        "action_settlement": {
+            "action": ({"transaction"}, 1, 1),
+            "cash": ({"posting"}, 1, 1),
+        },
         "document": {
             "subject": ({"transaction", "posting"}, 1, None),
             "evidence": ({"blob"}, 1, None),
@@ -1992,7 +2136,118 @@ def _links_and_applications(tables: Tables, indexes: dict) -> None:
             )
 
 
-def _action_applications(tables: Tables, indexes: dict) -> None:
+def _basis_application(
+    indexes: dict, effect: Row, target: Row, source: Row | None
+) -> None:
+    holding = (
+        _lookup(indexes, "lots", target, "lot_id")
+        if target["lot_id"] is not None
+        else _lookup(indexes, "inventory_pools", target, "pool_id")
+    )
+    location = "action_applications"
+    require(
+        effect["basis_commodity_id"] == holding["book_commodity_id"],
+        "basis_application_currency",
+        location,
+    )
+    if effect.get("output_effect_key") is not None:
+        require(
+            target["change_role"] == "target"
+            and (
+                holding.get("origin_key") == effect["output_effect_key"]
+                or (source is not None and source["lot_id"] == target["lot_id"])
+            ),
+            "basis_application_output",
+            location,
+        )
+    if (fraction := number(effect, "basis_fraction")) is not None:
+        require(
+            source is not None
+            and -_required_number(source, "principal_delta", "inventory_changes")
+            * fraction
+            == number(target, "principal_delta"),
+            "basis_application_amount",
+            location,
+        )
+    if (per_unit := number(effect, "basis_per_unit")) is not None:
+        require(
+            per_unit * _required_number(target, "units_delta", "inventory_changes")
+            == number(target, "principal_delta"),
+            "basis_application_amount",
+            location,
+        )
+
+
+def _delivered_units(effect: Row, units: Fraction) -> Fraction:
+    location = "action_applications"
+    expected = (
+        units
+        * _required_number(effect, "ratio_numerator", location)
+        / _required_number(effect, "ratio_denominator", location)
+    )
+    if (increment := number(effect, "unit_increment")) is not None:
+        require(increment > 0, "effect_increment", location)
+        expected = int(expected / increment) * increment
+    return expected
+
+
+def _units_application(indexes: dict, effect: Row, changes: list[Row]) -> None:
+    location = "action_applications"
+    source = next((row for row in changes if row["change_role"] == "source"), None)
+    if source is None:
+        code = "units_application_source"
+        raise ContractError(code, location)
+    require(
+        source["lot_id"] is not None
+        and _lookup(indexes, "lots", source, "lot_id")["commodity_id"]
+        == effect["input_commodity_id"],
+        "units_application_source",
+        location,
+    )
+    targets = [
+        row
+        for row in changes
+        if row["change_role"] == "target"
+        and row["lot_id"] is not None
+        and (lot := _lookup(indexes, "lots", row, "lot_id"))["commodity_id"]
+        == effect["resulting_commodity_id"]
+        and (
+            row["lot_id"] == source["lot_id"]
+            or (
+                lot["parent_lot_id"] == source["lot_id"]
+                and lot["origin_key"] == effect["effect_key"]
+            )
+        )
+    ]
+    expected = _delivered_units(
+        effect, -_required_number(source, "units_delta", location)
+    )
+    require(
+        len(targets) == bool(expected)
+        and (not targets or number(targets[0], "units_delta") == expected),
+        "units_application_ratio",
+        location,
+    )
+
+
+def _quantity_units_target(indexes: dict, effect: Row, target: Row) -> None:
+    action = _lookup(indexes, "corporate_actions", effect, "action_id")
+    require(
+        target["position_id"] is not None
+        and _lookup(indexes, "positions", target, "position_id")["measurement_kind"]
+        == "quantity"
+        and target["txn_id"] == action["txn_id"]
+        and target["posting_role"] == "principal"
+        and target["commodity_id"] == effect["resulting_commodity_id"]
+        and effect["input_commodity_id"] == action["commodity_id"]
+        and action["action_kind"] in {"split", "reverse_split", "redenomination"},
+        "units_application_posting",
+        "action_applications",
+    )
+
+
+def _action_applications(tables: Tables, indexes: dict, by_allocation: dict) -> None:
+    basis_totals: dict[tuple[str, str], list[Fraction]] = defaultdict(list)
     for row in tables["action_applications"]:
         effect = _lookup(indexes, "corporate_action_effects", row, "effect_id")
         require(
@@ -2013,46 +2268,163 @@ def _action_applications(tables: Tables, indexes: dict) -> None:
             target is not None, "action_application_reference", "action_applications"
         )
         if table == "inventory_changes":
-            holding = (
-                _lookup(indexes, "lots", target, "lot_id")
-                if target["lot_id"] is not None
-                else _lookup(indexes, "inventory_pools", target, "pool_id")
-            )
-            require(
-                effect["basis_commodity_id"] == holding["book_commodity_id"],
-                "basis_application_currency",
-                "action_applications",
+            _basis_application(
+                indexes,
+                effect,
+                target,
+                next(
+                    (
+                        item
+                        for item in by_allocation[
+                            target["entity_id"], target["allocation_id"]
+                        ]
+                        if item["change_role"] == "source"
+                    ),
+                    None,
+                ),
             )
             if effect["basis_total_coefficient"] is not None:
-                require(
-                    number(effect, "basis_total") == number(target, "principal_delta"),
-                    "basis_application_amount",
-                    "action_applications",
-                )
-            if effect["basis_per_unit_coefficient"] is not None:
-                require(
-                    _required_number(
-                        effect, "basis_per_unit", "corporate_action_effects"
-                    )
-                    * _required_number(target, "units_delta", "inventory_changes")
-                    == number(target, "principal_delta"),
-                    "basis_application_amount",
-                    "action_applications",
+                basis_totals[row["entity_id"], row["effect_id"]].append(
+                    _required_number(target, "principal_delta", "action_applications")
                 )
             target = _lookup(indexes, "inventory_allocations", target, "allocation_id")
         elif table == "disposals":
             target = _lookup(indexes, "inventory_allocations", target, "allocation_id")
+        role = row["application_role"]
+        require(
+            (
+                role == "inventory"
+                and (
+                    (
+                        effect["effect_kind"] == "units"
+                        and table in {"postings", "inventory_allocations"}
+                    )
+                    or (
+                        effect["effect_kind"] == "basis"
+                        and table == "inventory_changes"
+                    )
+                )
+            )
+            or (
+                role == "consideration"
+                and effect["effect_kind"] == "cash"
+                and table in {"postings", "disposals"}
+            )
+            or (
+                role == "settlement"
+                and effect["effect_kind"] == "cash"
+                and table == "postings"
+            ),
+            "action_application_role",
+            "action_applications",
+        )
         require(
             target["step_id"] == row["step_id"],
             "action_application_step",
             "action_applications",
         )
-        if table in {"inventory_allocations", "inventory_changes"}:
+        if table in {"inventory_allocations", "inventory_changes", "disposals"}:
             require(
                 target["action_id"] == effect["action_id"],
                 "action_application_identity",
                 "action_applications",
             )
+        if table == "inventory_allocations" and effect["effect_kind"] == "units":
+            _units_application(
+                indexes,
+                effect,
+                by_allocation[target["entity_id"], target["allocation_id"]],
+            )
+        elif table == "postings" and role == "inventory":
+            _quantity_units_target(indexes, effect, target)
+    for key, amounts in basis_totals.items():
+        require(
+            sum(amounts)
+            == number(indexes["corporate_action_effects"][key], "basis_total"),
+            "basis_application_amount",
+            "action_applications",
+        )
+    _action_payments(tables, indexes)
+
+
+def _action_payments(tables: Tables, indexes: dict) -> None:
+    location = "action_applications"
+    cash: dict[tuple[str, str, str], Row] = {}
+    for row in tables[location]:
+        if row["target_kind"] != "posting" or row["application_role"] == "inventory":
+            continue
+        effect = _lookup(indexes, "corporate_action_effects", row, "effect_id")
+        action = _lookup(indexes, "corporate_actions", effect, "action_id")
+        target = indexes["postings"][row["entity_id"], row["target_id"]]
+        role = row["application_role"]
+        key = (row["entity_id"], row["effect_id"], role)
+        recognize = role == "consideration"
+        require(
+            key not in cash
+            and target["position_id"] is not None
+            and target["commodity_id"] == effect["cash_commodity_id"]
+            and _required_number(target, "amount", "postings") > 0
+            and (target["txn_id"] == action["txn_id"]) == recognize
+            and (
+                not recognize
+                or effect.get("cash_position_id") in {None, target["position_id"]}
+            ),
+            "action_cash_application",
+            location,
+        )
+        cash[key] = target
+    expected: set[tuple[str, str, str]] = set()
+    paid: set[tuple[str, str]] = set()
+    cleared: set[tuple[str, str, str]] = set()
+    postings = defaultdict(list)
+    if any(role == "settlement" for _, _, role in cash):
+        for row in tables["postings"]:
+            postings[row["entity_id"], row["txn_id"]].append(row)
+    for (entity, effect, role), receipt in cash.items():
+        if role != "settlement":
+            continue
+        recognition = cash.get((entity, effect, "consideration"))
+        if recognition is None:
+            code = "action_settlement_application"
+            raise ContractError(code, location)
+        amount = _required_number(receipt, "amount", "postings")
+        terms = indexes["corporate_action_effects"][entity, effect]
+        action = _lookup(indexes, "corporate_actions", terms, "action_id")
+        step = _lookup(indexes, "book_steps", receipt, "step_id")
+        require(
+            (entity, receipt["posting_id"]) not in paid
+            and (entity, receipt["txn_id"], recognition["position_id"]) not in cleared
+            and number(recognition, "amount") == amount
+            and receipt["position_id"] != recognition["position_id"]
+            and action["effective_date"] <= step["effective_date"]
+            and action["payment_date"] in {None, step["effective_date"]}
+            and sum(
+                row["position_id"] == recognition["position_id"]
+                and number(row, "amount") == -amount
+                for row in postings[entity, receipt["txn_id"]]
+            )
+            == 1,
+            "action_settlement_application",
+            location,
+        )
+        paid.add((entity, receipt["posting_id"]))
+        cleared.add((entity, receipt["txn_id"], recognition["position_id"]))
+        expected.add((entity, action["txn_id"], receipt["posting_id"]))
+    links: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+    for row in tables["links"]:
+        if row["link_kind"] == "action_settlement":
+            links[row["entity_id"], row["link_id"]][row["member_role"]] = row[
+                "member_id"
+            ]
+    actual = [
+        (entity, members["action"], members["cash"])
+        for (entity, _), members in links.items()
+    ]
+    require(
+        len(actual) == len(expected) and set(actual) == expected,
+        "action_settlement_link",
+        location,
+    )
 
 
 def _provenance_completeness(tables: Tables, specs: dict) -> None:
@@ -2170,10 +2542,10 @@ def validate_tables(tables: Tables) -> None:
     _evidence(tables, indexes, specs)
     _fees(tables, indexes)
     _inventory_fees(tables, indexes)
-    _conversions(tables, indexes)
+    _conversions(tables, indexes, by_allocation)
     _inventory_replay(tables, indexes)
     _reference_replay(tables, indexes)
     _reference_transfer_continuity(tables, indexes)
     _links_and_applications(tables, indexes)
-    _action_applications(tables, indexes)
+    _action_applications(tables, indexes, by_allocation)
     _provenance_completeness(tables, specs)

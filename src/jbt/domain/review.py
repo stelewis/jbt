@@ -91,6 +91,8 @@ def compound_references(target: GuardTarget) -> tuple[GuardReference, ...]:
                 "review_events",
                 "review_legs",
                 "review_documents",
+                "review_steps",
+                "review_lot_selections",
             }
             or not isinstance(member["key"], list)
             or len(member["key"]) != 1

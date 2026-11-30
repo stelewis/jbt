@@ -23,6 +23,7 @@
         "fees": [],
         "fees_complete": true,
         "broker_lot_id": "LOT-PAST",
+        "book_commodity_id": "@USD",
         "reference": null,
         "reference_commodity_id": null,
         "evidence": [

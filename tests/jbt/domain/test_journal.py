@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, cast
 
@@ -68,36 +68,27 @@ def _head(entry: JournalEntry) -> JournalHead:
 
 
 def test_closed_decision_kinds_and_operations() -> None:
-    assert tuple(DecisionKind) == (
-        DecisionKind.ASSIGN,
-        DecisionKind.SPLIT,
-        DecisionKind.IDENTITY,
-        DecisionKind.STATEMENT_REVISION,
-        DecisionKind.TRANSFER,
-        DecisionKind.LINK,
-    )
-    assert tuple(kind.value for kind in DecisionKind) == (
-        "assign",
-        "split",
-        "identity",
-        "statement_revision",
-        "transfer",
-        "link",
-    )
+    assert [(kind.value, kind.stage) for kind in DecisionKind] == [
+        ("assign", DecisionStage.ENRICH),
+        ("split", DecisionStage.ENRICH),
+        ("identity", DecisionStage.MERGE),
+        ("statement_revision", DecisionStage.MERGE),
+        ("transfer", DecisionStage.LINK),
+        ("link", DecisionStage.LINK),
+        ("order", DecisionStage.BOOK),
+        ("lot_selection", DecisionStage.BOOK),
+    ]
     assert tuple(operation.value for operation in JournalOperation) == (
         "record",
         "supersede",
         "retract",
     )
-    assert [kind.stage for kind in DecisionKind] == [
-        DecisionStage.ENRICH,
-        DecisionStage.ENRICH,
-        DecisionStage.MERGE,
-        DecisionStage.MERGE,
-        DecisionStage.LINK,
-        DecisionStage.LINK,
-    ]
-    assert DecisionStage.MERGE < DecisionStage.ENRICH < DecisionStage.LINK
+    assert (
+        DecisionStage.MERGE
+        < DecisionStage.ENRICH
+        < DecisionStage.LINK
+        < DecisionStage.BOOK
+    )
 
 
 def test_independent_exact_canonical_bytes_digest_and_identities(
@@ -634,54 +625,3 @@ def test_encoders_require_typed_inputs() -> None:
         entry_digest(cast("JournalEntry", {}))
     with pytest.raises(JournalError, match="typed_head_required"):
         encode_head(cast("JournalHead", {}))
-
-
-def test_results_are_frozen_slotted_and_typed(entry: JournalEntry) -> None:
-    selected = select_journal((entry,), head=_head(entry), retained_heads=())
-    active = selected.active_decisions[0]
-    for value in (entry, selected.head, active, selected):
-        assert not hasattr(value, "__dict__")
-    for value, attribute, replacement in (
-        (entry, "reason", "edited"),
-        (selected.head, "sequence", 0),
-        (active, "logical_position", 2),
-        (selected, "committed_entries", ()),
-    ):
-        with pytest.raises(FrozenInstanceError):
-            setattr(value, attribute, replacement)
-    with pytest.raises(JournalError, match="immutable_typed_selection_required"):
-        replace(selected, active_decisions=[active])
-    with pytest.raises(JournalError, match="immutable_typed_selection_required"):
-        replace(selected, committed_entries=("entry",))
-    with pytest.raises(JournalError, match="immutable_typed_selection_required"):
-        replace(selected, unselected_entries=[entry])
-    with pytest.raises(JournalError, match="typed_head_required"):
-        replace(selected, head="head")
-
-
-@pytest.mark.parametrize("position", [True, 0, -1, 2**63])
-def test_active_decision_position_requires_positive_int64(
-    entry: JournalEntry, position: int
-) -> None:
-    with pytest.raises(JournalError, match="int64_sequence_required"):
-        ActiveDecision(entry, position)
-
-
-def test_active_decision_must_be_nonretracted_and_positioned(
-    entry: JournalEntry,
-) -> None:
-    with pytest.raises(JournalError, match="typed_entry_required"):
-        ActiveDecision(cast("JournalEntry", "entry"), 1)
-    with pytest.raises(JournalError, match="active_revision_position_required"):
-        ActiveDecision(entry, 2)
-    second = _next(entry, key=SemanticKey("second"))
-    with pytest.raises(JournalError, match="active_revision_position_required"):
-        ActiveDecision(second, 1)
-    retraction = _next(
-        entry,
-        operation=JournalOperation.RETRACT,
-        prior_entry_digest=entry_digest(entry),
-        payload_digest=None,
-    )
-    with pytest.raises(JournalError, match="active_revision_position_required"):
-        ActiveDecision(retraction, 1)

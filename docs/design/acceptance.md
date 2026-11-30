@@ -270,11 +270,13 @@ The [analysis boundary](./analysis-boundary.md) owns consumer requirements. Its 
 
 - Multi-table publication is one immutable snapshot; mixed build IDs, incompatible schemas, broken references, and duplicate keys fail.
 - A joint account arrives through different formats and periods: explicit authority counts it once, compares compatible overlaps, and rejects an ambiguous authority gap or overlap.
-- Authority switches between invested feeds: lot lineage and opening/closing state are reconciled, not spliced by date alone.
+- At an invested-feed handoff, explicitly map the outgoing closing inventory to the incoming opening inventory and reconcile quantities, principal, fees, and lot or pool lineage. Reject the handoff if an original lot is missing or a carried fee differs, even when total units and market value agree.
 - Identical local IDs in independent projects: composite entity keys prevent collision without implying equivalence.
 - Group membership and ownership change over time: attribution and internal-flow elimination use explicit effective intervals.
 - Missing/stale prices, competing price bases, or missing FX: valuation is unavailable rather than zero or a partial total presented as complete.
-- Economic booking differs from tax matching: original flows remain sufficient to derive the alternative.
+- A valuation policy requires a direct USD-to-EUR quote, but only EUR-to-USD is available. Report valuation unavailable; do not invert the reverse quote under this policy.
+- A portfolio opens at 100 USD, receives a 50 USD contribution at the start of the period, and closes at 165 USD with no other external flows. Under a simple return convention that includes start-of-period contributions in invested capital, return is `(165 - 100 - 50) / (100 + 50) = 10%`, not the 65% balance increase. Without the contribution's flow classification, do not report a return.
+- A jurisdiction-specific model may match original acquisitions differently from economic booking. Derive the expected match from the jurisdiction and year; preserve the published disposal unchanged.
 - A declaration target survives by key but changes materially: guarded resolution fails until reviewed.
 - A filtered report excludes an acquisition: it aggregates authoritative results without rebooking a partial history.
 - Jurisdiction models satisfy the [release gate](./project-topology.md#jurisdiction-package-release-gate): authoritative validation, reviewed filing cycle, independent second use, and scoped release evidence; failure keeps them private without blocking private implementation.

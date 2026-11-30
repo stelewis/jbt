@@ -122,7 +122,6 @@ class _Bundle:
         self.sources: dict[str, str] = {}
         self.payloads: dict[str, dict] = {}
         self.positions: dict[str, dict] = {}
-        self.lot_roots: dict[str, str] = {}
         self.step_events: dict[str, str] = {}
         self.sequence = 0
 
@@ -194,9 +193,10 @@ class _Bundle:
                 ):
                     message = "Successor lot requires retained parent and step"
                     raise ValueError(message)
-                root = self.lot_roots[parent[1:]]
                 self.aliases[lot_id[1:]] = successor_lot_id(
-                    RecordId(EntityId(self.entity), RecordKind.LOT, root),
+                    RecordId(
+                        EntityId(self.entity), RecordKind.LOT, self.aliases[parent[1:]]
+                    ),
                     RecordId(
                         EntityId(self.entity),
                         RecordKind.EVENT,
@@ -204,7 +204,6 @@ class _Bundle:
                     ),
                     SemanticKey(origin_key),
                 ).value
-            self.lot_roots[lot_id[1:]] = root
         if table == "inventory_pools":
             pool_id = fields["pool_id"]
             declaration = fields["declaration_id"]

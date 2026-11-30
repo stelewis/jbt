@@ -27,6 +27,7 @@ from jbt.domain.errors import GuardError
 from jbt.domain.guards import GuardReference, GuardTarget, projection_digest
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.journal import (
     DecisionKind,
     JournalEntry,
@@ -76,6 +77,7 @@ def _event() -> Event:
                 None,
                 None,
                 None,
+                role=PostingRole.CASH,
             ),
             Leg(
                 SemanticKey("boundary"),
@@ -87,6 +89,7 @@ def _event() -> Event:
                 None,
                 None,
                 None,
+                role=PostingRole.PRINCIPAL,
             ),
         ),
         (),
@@ -133,7 +136,7 @@ def test_owned_profiles_ignore_descriptive_rule_and_lexical_changes() -> None:
         )
 
 
-@pytest.mark.parametrize("change", ["quantity", "original_currency"])
+@pytest.mark.parametrize("change", ["quantity", "original_currency", "role"])
 def test_changed_economics_keep_addresses_and_invalidate_guards(change: str) -> None:
     event = _event()
     original = replace(
@@ -153,6 +156,7 @@ def test_changed_economics_keep_addresses_and_invalidate_guards(change: str) -> 
                 original_commodity=SemanticKey("GBP")
                 if change == "original_currency"
                 else leg.original_commodity,
+                role=PostingRole.FEE if change == "role" else leg.role,
             )
             for leg in original.legs
         ),

@@ -18,6 +18,8 @@ KINDS = frozenset(
         "identity",
         "statement_revision",
         "transfer",
+        "order",
+        "lot_selection",
         "link",
     }
 )

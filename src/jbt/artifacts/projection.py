@@ -1,6 +1,7 @@
 """Catalog-aware physical rows and generic field provenance."""
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING, TypeIs
 
 from jbt.artifacts.integrity import byte_digest
 from jbt.contracts.catalog import tabular_schema
@@ -9,6 +10,26 @@ from jbt.domain.canonical import encode_json
 from jbt.domain.numbers import ExactDecimal
 
 type Evidence = tuple[str, str, str, str | None]
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+
+def _single_evidence(value: Evidence | tuple[Evidence, ...]) -> TypeIs[Evidence]:
+    return bool(value) and isinstance(value[0], str)
+
+
+def capitalized_postings(
+    allocations: Iterable[Mapping[str, object]],
+) -> frozenset[object]:
+    """Identify fee postings wholly included in carrying cost."""
+    capitalized, other = set(), set()
+    for allocation in allocations:
+        posting = allocation["fee_posting_id"]
+        if posting is not None:
+            target = capitalized if allocation["treatment"] == "capitalized" else other
+            target.add(posting)
+    return frozenset(capitalized - other)
 
 
 def projection_key(*parts: object) -> str:
@@ -32,7 +53,10 @@ class Rows:
         table: str,
         fields: Mapping[str, object],
         *,
-        evidence: Evidence | Mapping[str, tuple[Evidence, ...]] | None,
+        evidence: Evidence
+        | tuple[Evidence, ...]
+        | Mapping[str, tuple[Evidence, ...]]
+        | None,
     ) -> dict[str, object]:
         """Expand exact decimal groups and record non-null field provenance."""
         spec = self.specs[table]
@@ -68,9 +92,12 @@ class Rows:
             for field, value in fields.items():
                 if field in spec["primary_key"] or value is None:
                     continue
-                sources = (
-                    evidence[field] if isinstance(evidence, Mapping) else (evidence,)
-                )
+                if isinstance(evidence, Mapping):
+                    sources = evidence[field]
+                elif _single_evidence(evidence):
+                    sources = (evidence,)
+                else:
+                    sources = evidence
                 require(bool(sources), "missing_projection_evidence", table)
                 for kind, identifier, origin, derivation in sources:
                     self.add(

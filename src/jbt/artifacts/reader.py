@@ -36,7 +36,10 @@ from jbt.contracts.publication import (
     validate_registries,
 )
 from jbt.contracts.schemas import validate_document
-from jbt.contracts.validation import validate_source_sequence_directions
+from jbt.contracts.validation import (
+    validate_source_sequence_directions,
+    validate_tables,
+)
 from jbt.domain.canonical import encode_json
 
 if TYPE_CHECKING:
@@ -182,20 +185,19 @@ def _read_tables(
     return rows
 
 
-def _verify_schemas(root: Path, manifest: dict, expected: Mapping[str, dict]) -> None:
+def _verify_schemas(
+    payloads: Mapping[str, bytes], manifest: dict, expected: Mapping[str, dict]
+) -> None:
     schemas = {entry["schema_id"]: entry for entry in manifest["schemas"]}
     if set(schemas) != set(expected):
         raise ArtifactIntegrityError(IntegrityCode.INVENTORY, "<schemas>")
     for name, schema in expected.items():
         entry = schemas[name]
         path = f"{name}.json"
-        actual = read_payload(
-            root, path, entry["byte_digest"], maximum_bytes=MAXIMUM_PAYLOAD_BYTES
-        )
         if (
             entry["schema_version"] != 1
             or entry["path"] != path
-            or actual != encode_json(schema, integer_strings=False)
+            or payloads[path] != encode_json(schema, integer_strings=False)
         ):
             code = "unapproved_schema"
             raise ContractError(code, path)
@@ -296,7 +298,6 @@ def read_snapshot(
         root,
         frozenset({*declared, "descriptor.json", manifest_path}),
     )
-    _verify_schemas(root, manifest, expected_schemas)
     table_paths = {f"{table.name}.parquet" for table in catalog()}
     payloads = {
         path: read_payload(
@@ -305,7 +306,9 @@ def read_snapshot(
         for path, entry in declared.items()
         if path not in table_paths
     }
+    _verify_schemas(payloads, manifest, expected_schemas)
     rows = _read_tables(root, descriptor, manifest)
+    validate_tables(rows)
     validate_manifest(manifest, rows)
     build_digest = descriptor["manifest_digest"]
     schemas = {entry["schema_id"]: entry for entry in manifest["schemas"]}

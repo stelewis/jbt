@@ -13,7 +13,6 @@ from jbt.domain.numbers import (
     ExactDecimal,
     RoundingMode,
     RoundingPolicy,
-    WeightedSlice,
     allocate_residual,
 )
 
@@ -225,71 +224,37 @@ def test_rational_operations_match_independent_fraction_oracle() -> None:
                 )
 
 
-def test_residual_is_recorded_on_explicit_final_slice() -> None:
-    slices = tuple(
-        WeightedSlice(key, ExactDecimal("1", 0, None)) for key in ("a", "b", "c")
-    )
+def test_simultaneous_allocation_uses_rounded_cumulative_boundaries() -> None:
     result = allocate_residual(
-        ExactDecimal("10", 0, None), slices, RoundingPolicy(2, RoundingMode.HALF_EVEN)
+        ExactDecimal("10", 0, None),
+        (ExactDecimal("1", 0, None),) * 3,
+        RoundingPolicy(2, RoundingMode.HALF_EVEN),
     )
-    assert tuple(item.amount for item in result) == (
-        ExactDecimal("333", 2, None),
-        ExactDecimal("333", 2, None),
-        ExactDecimal("334", 2, None),
-    )
-    assert tuple(item.residual for item in result) == (
-        ExactDecimal("0", 0, None),
-        ExactDecimal("0", 0, None),
-        ExactDecimal("1", 2, None),
-    )
-    assert result[-1].key == "c"
-
-
-def test_negative_residual_and_sequential_remaining_totals() -> None:
-    slices = tuple(
-        WeightedSlice(key, ExactDecimal("1", 0, None))
-        for key in ("first", "second", "last")
-    )
-    policy = RoundingPolicy(2, RoundingMode.HALF_EVEN)
-    negative = allocate_residual(ExactDecimal("-10", 0, None), slices, policy)
-    assert tuple(item.amount.coefficient for item in negative) == (
-        "-333",
-        "-333",
-        "-334",
-    )
-    assert negative[-1].residual == ExactDecimal("-1", 2, None)
-    remaining = ExactDecimal("10", 0, None).rational()
-    first = remaining.divide(BoundedRational(3, 1, 0)).round(policy)
-    remaining = remaining.subtract(first.rational())
-    second = remaining.divide(BoundedRational(2, 1, 0)).round(policy)
-    last = remaining.subtract(second.rational()).exact_decimal()
-    assert (first, second, last) == (
+    assert result == (
         ExactDecimal("333", 2, None),
         ExactDecimal("334", 2, None),
         ExactDecimal("333", 2, None),
     )
 
 
-def test_residual_policy_rejects_unknown_order_or_unrepresentable_total() -> None:
-    one = WeightedSlice("a", ExactDecimal("1", 0, None))
+def test_allocation_requires_positive_weight_and_representable_total() -> None:
+    one = ExactDecimal("1", 0, None)
     policy = RoundingPolicy(2, RoundingMode.HALF_EVEN)
-    with pytest.raises(ArithmeticDomainError, match="unique_nonempty"):
-        allocate_residual(ExactDecimal("1", 0, None), (one, one), policy)
     with pytest.raises(ArithmeticDomainError, match="total_not_at_rounding_scale"):
         allocate_residual(ExactDecimal("1", 3, None), (one,), policy)
     with pytest.raises(ArithmeticDomainError, match="positive_total_weight"):
         allocate_residual(
             ExactDecimal("1", 0, None),
-            (WeightedSlice("zero", ExactDecimal("0", 0, None)),),
+            (ExactDecimal("0", 0, None),),
             policy,
         )
 
 
-def test_residual_cannot_reverse_a_positive_allocation() -> None:
-    slices = tuple(
-        WeightedSlice(key, ExactDecimal("1", 0, None)) for key in ("a", "b", "c", "d")
+@pytest.mark.parametrize(("total", "slice_"), [("3", "1"), ("-3", "-1")])
+def test_small_total_conserves_sign_and_amount(total: str, slice_: str) -> None:
+    result = allocate_residual(
+        ExactDecimal(total, 2, None),
+        (ExactDecimal("1", 0, None),) * 5,
+        RoundingPolicy(2, RoundingMode.HALF_EVEN),
     )
-    with pytest.raises(ArithmeticDomainError, match="residual_reverses_slice_sign"):
-        allocate_residual(
-            ExactDecimal("2", 2, None), slices, RoundingPolicy(2, RoundingMode.HALF_UP)
-        )
+    assert [item.coefficient for item in result] == [slice_, "0", slice_, "0", slice_]

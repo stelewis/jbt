@@ -18,6 +18,7 @@ from jbt.contracts.schemas import configuration_schema, validate_document
 from jbt.domain.canonical import JsonValue, encode_json
 from jbt.domain.identity import revision_id
 from jbt.domain.ids import EntityId, SemanticKey
+from jbt.domain.numbers import ExactDecimal
 
 
 def document(value: object) -> dict[str, JsonValue]:
@@ -80,6 +81,16 @@ def integer(value: object, location: str) -> int:
 def nullable_integer(value: object, location: str) -> int | None:
     """Keep absent precision distinct from an integer zero."""
     return None if value is None else integer(value, location)
+
+
+def exact(value: object) -> ExactDecimal:
+    """Decode a decimal without rounding or scale coercion."""
+    row = document(value)
+    return ExactDecimal(
+        text(row["coefficient"], "decimal"),
+        integer(row["scale"], "decimal.scale"),
+        nullable_integer(row["source_scale"], "decimal.source_scale"),
+    )
 
 
 def boolean(value: object, location: str) -> bool:
@@ -214,6 +225,12 @@ def read_project(payload: bytes) -> Project:
         "position",
         "assertion_scope",
         "authored_fact",
+        "booking",
+        "pool",
+        "fee_attribution",
+        "opening_lot",
+        "corporate_action",
+        "action_scope",
         "rule",
     }
     for item in objects(raw["declarations"], "declarations"):

@@ -5,6 +5,7 @@ import pytest
 
 from jbt.domain.identity import AcquiredAnchor, Occurrence, SourceKeyAnchor, event_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
 from jbt.domain.time import TimeRole
@@ -54,6 +55,7 @@ def _event(key: str, *, pending: bool, day: int) -> Event:
                 None,
                 None,
                 None,
+                role=PostingRole.CASH,
             ),
         ),
         (

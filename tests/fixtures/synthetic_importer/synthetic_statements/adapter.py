@@ -53,6 +53,81 @@ def _time(day: str) -> dict:
     }
 
 
+def _record(
+    context: ExtractionContext, kind: str, locator: str, key: str | None, payload: dict
+) -> dict:
+    anchor = AcquiredAnchor(
+        context.source_blob_digest,
+        SemanticKey(context.source_scope_id),
+        SemanticKey(SECTION),
+        SemanticKey(locator),
+    )
+    return {
+        "kind": kind,
+        "source_record_id": source_record_digest(anchor),
+        "source_section": SECTION,
+        "record_locator": locator,
+        "external_record_id": key,
+        "event_key": kind,
+        "source_account_identifier": "SYNTHETIC-ACCOUNT",
+        "source_key_domain": "synthetic-key" if key is not None else None,
+        "source_key": key,
+        "source_correction": None,
+        "payload": payload,
+    }
+
+
+def _leg(key: str, commodity: str, units: int, role: str, dates: dict) -> dict:
+    return {
+        "posting_key": key,
+        "source_account_identifier": "SYNTHETIC-ACCOUNT",
+        "source_position_key": None,
+        "commodity_token": commodity,
+        "amount": _number(units),
+        "posting_role": role,
+        **dict.fromkeys(
+            (
+                "symbol_as_stated",
+                "broker_lot_id",
+                "price_per_unit",
+                "price_commodity_token",
+                "original_amount",
+                "original_commodity_token",
+                "fx_rate_as_stated",
+                "fx_base_commodity_token",
+                "fx_quote_commodity_token",
+            )
+        ),
+        **dates,
+        **{
+            f"{name}_mode": "unknown" if day is None else "value"
+            for name, day in dates.items()
+        },
+        "components": [],
+    }
+
+
+def _posted_status(context: ExtractionContext, subject: dict) -> dict:
+    status = _record(
+        context,
+        "observation",
+        f"{subject['record_locator']}:status",
+        subject["source_key"],
+        {
+            "subject_source_record_id": subject["source_record_id"],
+            "field_name": "source.status",
+            "observation_kind": "source_status",
+            "value_type": "text",
+            "text_value": "posted",
+            "decimal_value": None,
+            "date_value": None,
+            "commodity_token": None,
+        },
+    )
+    status["event_key"] = subject["event_key"]
+    return status
+
+
 class StatementImporter:
     contract_version = 1
     profile = "synthetic-statements"
@@ -67,27 +142,6 @@ class StatementImporter:
             code = "synthetic_completeness_required"
             raise ExtractionError(code, "statement")
 
-        def record(kind: str, locator: str, key: str | None, payload: dict) -> dict:
-            anchor = AcquiredAnchor(
-                context.source_blob_digest,
-                SemanticKey(context.source_scope_id),
-                SemanticKey(SECTION),
-                SemanticKey(locator),
-            )
-            return {
-                "kind": kind,
-                "source_record_id": source_record_digest(anchor),
-                "source_section": SECTION,
-                "record_locator": locator,
-                "external_record_id": key,
-                "event_key": kind,
-                "source_account_identifier": "SYNTHETIC-ACCOUNT",
-                "source_key_domain": "synthetic-key" if key is not None else None,
-                "source_key": key,
-                "source_correction": None,
-                "payload": payload,
-            }
-
         records = []
         for entry in entries:
             dates = {
@@ -95,7 +149,8 @@ class StatementImporter:
                 for role in ("authorized", "traded", "posted", "settled", "value")
             }
             records.append(
-                record(
+                _record(
+                    context,
                     "transaction",
                     f"entry:{entry.key}",
                     entry.key,
@@ -105,55 +160,14 @@ class StatementImporter:
                         "payee_as_stated": entry.payee,
                         "status_token": "posted",
                         "times": [{"date_role": "posted", **_time(entry.date)}],
-                        "legs": [
-                            {
-                                "posting_key": "cash",
-                                "source_account_identifier": "SYNTHETIC-ACCOUNT",
-                                "source_position_key": None,
-                                "commodity_token": "USD",
-                                "amount": _number(entry.units),
-                                "posting_role": "principal",
-                                "symbol_as_stated": None,
-                                "broker_lot_id": None,
-                                "price_per_unit": None,
-                                "price_commodity_token": None,
-                                "original_amount": None,
-                                "original_commodity_token": None,
-                                "fx_rate_as_stated": None,
-                                "fx_base_commodity_token": None,
-                                "fx_quote_commodity_token": None,
-                                **dates,
-                                **{
-                                    f"{name}_mode": "unknown"
-                                    if day is None
-                                    else "value"
-                                    for name, day in dates.items()
-                                },
-                                "components": [],
-                            }
-                        ],
+                        "legs": [_leg("cash", "USD", entry.units, "cash", dates)],
                     },
                 )
             )
-            status = record(
-                "observation",
-                f"entry:{entry.key}:status",
-                entry.key,
-                {
-                    "subject_source_record_id": records[-1]["source_record_id"],
-                    "field_name": "source.status",
-                    "observation_kind": "source_status",
-                    "value_type": "text",
-                    "text_value": "posted",
-                    "decimal_value": None,
-                    "date_value": None,
-                    "commodity_token": None,
-                },
-            )
-            status["event_key"] = "transaction"
-            records.append(status)
+            records.append(_posted_status(context, records[-1]))
         records.append(
-            record(
+            _record(
+                context,
                 "assertion",
                 "synthetic:balance",
                 None,

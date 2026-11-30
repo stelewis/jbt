@@ -383,7 +383,7 @@ def test_year_zero_is_retained_in_time_and_source_date_projections() -> None:
     )
     transaction = next(r for r in document["records"] if r["kind"] == "transaction")
     assert transaction["payload"]["date_posted"] == "0000-02-29"
-    assert transaction["payload"]["legs"][0]["date_posted"] == "0000-02-29"
+    assert transaction["payload"]["legs"][0]["date_posted_mode"] == "inherit"
     assert transaction["payload"]["times"] == [
         {
             "date_role": "posted",

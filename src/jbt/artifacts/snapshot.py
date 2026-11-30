@@ -1,10 +1,12 @@
 """Assemble complete static snapshots without claiming runtime durability."""
 
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypedDict
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from jbt.artifacts.attempt import ModelPayload
 from jbt.artifacts.canonical import table_digest
 from jbt.artifacts.execution import ExecutionFacts, InputEdge, execution_fingerprint
 from jbt.artifacts.integrity import (
@@ -15,12 +17,13 @@ from jbt.artifacts.integrity import (
 )
 from jbt.artifacts.parquet import WriterSettings, write_table
 from jbt.contracts.catalog import catalog, tabular_schema
-from jbt.contracts.primitives import ContractError
+from jbt.contracts.primitives import ContractError, require
 from jbt.contracts.publication import (
     validate_configuration,
     validate_descriptor,
     validate_extraction,
-    validate_manifest,
+    validate_manifest_inventory,
+    validate_manifest_references,
     validate_registries,
 )
 from jbt.contracts.schemas import (
@@ -69,20 +72,6 @@ class SnapshotResult:
 
 
 @dataclass(frozen=True)
-class SnapshotInput:
-    """Complete financial records and retained interpretation inputs."""
-
-    tables: Mapping[str, list[dict[str, object]]]
-    builds: Sequence[BuildInput]
-    metadata: Mapping[str, object]
-    resources: Mapping[str, bytes]
-    execution: ExecutionFacts
-    writer_version: str
-    output_payloads: Sequence[OutputPayload] = ()
-    extra_schemas: Mapping[str, dict] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class OutputPayload:
     """Opaque sink bytes with explicitly verified byte identity."""
 
@@ -93,14 +82,22 @@ class OutputPayload:
     schema_id: str | None = None
 
 
-class TableArtifact(TypedDict):
-    """Manifest identity and physical location of one logical relation."""
+type SnapshotOutput = OutputPayload | ModelPayload
+
+
+class TableIdentity(TypedDict):
+    """Logical identity of one relation before physical encoding."""
 
     name: str
     path: str
-    byte_digest: str
     logical_digest: str
     row_count: int
+
+
+class TableArtifact(TableIdentity):
+    """Manifest entry for a serialized table."""
+
+    byte_digest: str
 
 
 def _writer_document(settings: WriterSettings, version: str) -> dict[str, object]:
@@ -315,6 +312,7 @@ def _check_interpretation(
         "extract": "extraction_schema",
         "execution": "execution_record_schema",
         "envelope": "envelope_schema",
+        ModelPayload.kind: ModelPayload.schema_id,
     }.get(artifact["kind"])
     if required_schema is not None and schema_id != required_schema:
         code = f"{artifact['kind']}_schema"
@@ -439,7 +437,7 @@ def _configuration_path(metadata: Mapping[str, object]) -> str:
 
 
 def _output_entries(
-    outputs: Sequence[OutputPayload],
+    outputs: Sequence[SnapshotOutput],
     reserved: Mapping[str, bytes],
     schemas: Mapping[str, dict],
 ) -> tuple[dict[str, bytes], list[dict[str, object]]]:
@@ -486,29 +484,25 @@ def _output_entries(
             "logical_digest": output.logical_digest,
             "schema_id": output.schema_id,
         }
-        _check_interpretation(entry, output.content, schemas)
+        if not isinstance(output, ModelPayload):
+            _check_interpretation(entry, output.content, schemas)
         payloads[output.path] = output.content
         entries.append(entry)
     return payloads, entries
 
 
-def _write_tables(
-    root: Path,
+def _table_identities(
     tables: Mapping[str, list[dict[str, object]]],
-    settings: WriterSettings,
-) -> list[TableArtifact]:
-    entries: list[TableArtifact] = []
+) -> list[TableIdentity]:
+    entries: list[TableIdentity] = []
     definitions = {table["name"]: table for table in tabular_schema()["tables"]}
     for table in catalog():
         if table.name == "build":
             continue
-        path = root / f"{table.name}.parquet"
-        write_table(path, table, tables[table.name], settings)
         entries.append(
             {
                 "name": table.name,
-                "path": path.name,
-                "byte_digest": byte_digest(path.read_bytes()),
+                "path": f"{table.name}.parquet",
                 "logical_digest": table_digest(
                     definitions[table.name]["columns"],
                     tables[table.name],
@@ -520,138 +514,204 @@ def _write_tables(
     return entries
 
 
-def assemble_snapshot(
-    root: Path,
-    inputs: SnapshotInput,
-    settings: WriterSettings,
-) -> SnapshotResult:
-    """Write one new static artifact; failure never creates a descriptor.
+class SnapshotAssembly:
+    """Validate the actual publication rows before they can authorize outputs."""
 
-    The caller supplies a private, empty directory. Writer exclusion and
-    atomic publication of that directory belong to the later runtime.
-    """
-    tables, builds = inputs.tables, inputs.builds
-    metadata, resources = inputs.metadata, inputs.resources
-    if root.is_symlink() or not root.is_dir() or any(root.iterdir()):
-        msg = "snapshot assembly requires an empty ordinary directory"
-        raise ValueError(msg)
-    if not builds or len({build.entity_id for build in builds}) != len(builds):
-        msg = "snapshot builds require distinct nonempty entities"
-        raise ValueError(msg)
-    schemas = _schema_resources(inputs.extra_schemas)
-    payloads, schema_entries = _resource_payloads(resources, schemas)
-    schema = schemas["tabular_schema"]
-    schema_digest = byte_digest(payloads["tabular_schema.json"])
-    expected_names = {table.name for table in catalog()} - {"build"}
-    if set(tables) != expected_names:
-        msg = "snapshot requires exactly every non-build table"
-        raise ValueError(msg)
-    _validate_metadata(metadata)
-    if not any(
-        item
-        == {
-            "component": inputs.execution.producer.name,
-            "version": inputs.execution.producer.version,
-            "content_digest": inputs.execution.producer.content_digest,
-        }
-        for item in _metadata_references(metadata, "toolchain")
-    ):
-        msg = "execution producer is not in retained toolchain"
-        raise ValueError(msg)
-    writer = _writer_document(settings, inputs.writer_version)
-    writer_digest = byte_digest(encode_json(writer, integer_strings=True))
-    schema_fingerprint = byte_digest(encode_json(schemas, integer_strings=False))
-    build_rows = _build_rows(
-        builds,
-        schema_digest,
-        schema_fingerprint,
-        writer_digest,
-        inputs.execution,
-    )
-    complete = {**tables, "build": build_rows}
-    validate_tables(complete)
-    _check_resources(metadata, resources, complete, schemas)
-    output_bytes, output_entries = _output_entries(
-        inputs.output_payloads, payloads, schemas
-    )
-    manifest_metadata = {
-        **metadata,
-        "artifacts": [*_metadata_references(metadata, "artifacts"), *output_entries],
-    }
-    _validate_artifact_envelopes(manifest_metadata, {**resources, **output_bytes})
-    for filename, payload in payloads.items():
-        (root / filename).write_bytes(payload)
-    for filename, payload in output_bytes.items():
-        (root / filename).write_bytes(payload)
-    table_entries = _write_tables(root, tables, settings)
-    table_checksums = [
-        {"path": entry["path"], "byte_digest": entry["byte_digest"]}
-        for entry in table_entries
-    ]
-    financial_digest = _financial_digest(
-        schemas,
-        table_entries,
-        [(build.entity_id, build.as_of) for build in builds],
-        manifest_metadata,
-        {**resources, **output_bytes},
-    )
-    manifest: dict[str, object] = {
-        **manifest_metadata,
-        "schema_version": 1,
-        "entities": [
-            {key: value for key, value in row.items() if key != "manifest_digest"}
-            for row in build_rows
-        ],
-        "tables": table_entries,
-        "schemas": schema_entries,
-        "writer_settings": writer,
-        "numeric_limits": schema["numeric_limits"],
-        "logical_content_digest": financial_digest,
-    }
-    validate_manifest(manifest, complete)
-    manifest_bytes = encode_json(manifest, integer_strings=True)
-    manifest_digest = byte_digest(manifest_bytes)
-    (root / "manifest.json").write_bytes(manifest_bytes)
-    for row in build_rows:
-        row["manifest_digest"] = manifest_digest
-    build_table = next(table for table in catalog() if table.name == "build")
-    write_table(root / "build.parquet", build_table, build_rows, settings)
-    descriptor = {
-        "schema_version": 1,
-        "manifest_path": "manifest.json",
-        "manifest_digest": manifest_digest,
-        "payloads": sorted(
-            [
-                {"path": filename, "byte_digest": byte_digest(payload)}
-                for filename, payload in payloads.items()
-            ]
-            + table_checksums
-            + [
-                {"path": filename, "byte_digest": byte_digest(payload)}
-                for filename, payload in output_bytes.items()
-            ]
-            + [
-                {
-                    "path": "build.parquet",
-                    "byte_digest": byte_digest((root / "build.parquet").read_bytes()),
-                }
+    def __init__(  # noqa: PLR0913 - explicit table and writer inputs
+        self,
+        tables: Mapping[str, list[dict[str, object]]],
+        builds: Sequence[BuildInput],
+        execution: ExecutionFacts,
+        settings: WriterSettings,
+        *,
+        writer_version: str,
+        extra_schemas: Mapping[str, dict] | None = None,
+    ) -> None:
+        """Take ownership of the supplied tables; callers must not mutate them."""
+        if not builds or len({build.entity_id for build in builds}) != len(builds):
+            msg = "snapshot builds require distinct nonempty entities"
+            raise ValueError(msg)
+        require("build" not in tables, "complete_table_set", "snapshot")
+        schemas = _schema_resources(deepcopy(dict(extra_schemas or {})))
+        writer = _writer_document(settings, writer_version)
+        build_rows = _build_rows(
+            builds,
+            byte_digest(encode_json(schemas["tabular_schema"], integer_strings=False)),
+            byte_digest(encode_json(schemas, integer_strings=False)),
+            byte_digest(encode_json(writer, integer_strings=True)),
+            execution,
+        )
+        validate_tables({**tables, "build": build_rows})
+        self._tables = tables
+        self._build_rows = build_rows
+        self._entity_horizons = tuple(
+            (build.entity_id, build.as_of) for build in builds
+        )
+        self._schemas = schemas
+        self._writer = writer
+        self._settings = settings
+        self._execution = execution
+
+    @property
+    def tables(self) -> Mapping[str, Sequence[Mapping[str, object]]]:
+        """Borrow validated financial rows for reconciliation and rendering."""
+        return self._tables
+
+    def prepare(
+        self,
+        *,
+        metadata: Mapping[str, object],
+        resources: Mapping[str, bytes],
+        output_payloads: Sequence[SnapshotOutput] = (),
+    ) -> PreparedSnapshot:
+        """Validate publication content without encoding physical tables."""
+        payloads, schema_entries = _resource_payloads(resources, self._schemas)
+        _validate_metadata(metadata)
+        producer = self._execution.producer
+        if not any(
+            item
+            == {
+                "component": producer.name,
+                "version": producer.version,
+                "content_digest": producer.content_digest,
+            }
+            for item in _metadata_references(metadata, "toolchain")
+        ):
+            msg = "execution producer is not in retained toolchain"
+            raise ValueError(msg)
+        complete = {**self._tables, "build": self._build_rows}
+        _check_resources(metadata, resources, complete, self._schemas)
+        output_bytes, output_entries = _output_entries(
+            output_payloads, payloads, self._schemas
+        )
+        manifest_metadata = {
+            **metadata,
+            "artifacts": [
+                *_metadata_references(metadata, "artifacts"),
+                *output_entries,
             ],
-            key=lambda payload: payload["path"],
-        ),
-    }
-    validate_descriptor(descriptor, manifest)
-    descriptor_bytes = encode_json(descriptor, integer_strings=True)
-    (root / "descriptor.json").write_bytes(descriptor_bytes)
-    return SnapshotResult(
-        descriptor_digest=byte_digest(descriptor_bytes),
-        manifest_digest=manifest_digest,
-        financial_digest=financial_digest,
-    )
+        }
+        retained = {**resources, **output_bytes}
+        _validate_artifact_envelopes(manifest_metadata, retained)
+        manifest: dict[str, object] = {
+            **manifest_metadata,
+            "schema_version": 1,
+            "entities": [
+                {key: value for key, value in row.items() if key != "manifest_digest"}
+                for row in self._build_rows
+            ],
+            "schemas": schema_entries,
+            "writer_settings": self._writer,
+            "numeric_limits": self._schemas["tabular_schema"]["numeric_limits"],
+        }
+        validate_manifest_references(manifest, complete)
+        table_entries = _table_identities(self._tables)
+        financial_digest = _financial_digest(
+            self._schemas,
+            table_entries,
+            self._entity_horizons,
+            manifest_metadata,
+            retained,
+        )
+        return PreparedSnapshot(
+            SnapshotContent(
+                complete, manifest, {**payloads, **output_bytes}, financial_digest
+            ),
+            {entry["name"]: entry for entry in table_entries},
+            self._settings,
+        )
+
+
+@dataclass(frozen=True)
+class SnapshotContent:
+    """Validated rows, metadata, and output bytes shared by build and replay."""
+
+    tables: Mapping[str, list[dict[str, object]]]
+    metadata: dict[str, object]
+    payloads: dict[str, bytes]
+    financial_digest: str
+
+
+@dataclass(frozen=True)
+class PreparedSnapshot:
+    """Publication content ready for comparison or physical encoding."""
+
+    content: SnapshotContent
+    table_entries: Mapping[str, TableIdentity]
+    settings: WriterSettings
+
+    def write(self, root: Path) -> SnapshotResult:
+        """Seal in a private, empty directory; write the descriptor last."""
+        if root.is_symlink() or not root.is_dir() or any(root.iterdir()):
+            msg = "snapshot assembly requires an empty ordinary directory"
+            raise ValueError(msg)
+        tables = self.content.tables
+        files = self.content.payloads
+        for filename, payload in files.items():
+            (root / filename).write_bytes(payload)
+        table_entries: list[TableArtifact] = []
+        build_table = next(table for table in catalog() if table.name == "build")
+        for table in catalog():
+            if table.name != "build":
+                entry = self.table_entries[table.name]
+                path = root / entry["path"]
+                write_table(path, table, tables[table.name], self.settings)
+                table_entries.append(
+                    {**entry, "byte_digest": byte_digest(path.read_bytes())}
+                )
+        financial_digest = self.content.financial_digest
+        manifest = {
+            **self.content.metadata,
+            "tables": table_entries,
+            "logical_content_digest": financial_digest,
+        }
+        validate_manifest_inventory(manifest, tables)
+        manifest_bytes = encode_json(manifest, integer_strings=True)
+        manifest_digest = byte_digest(manifest_bytes)
+        (root / "manifest.json").write_bytes(manifest_bytes)
+        write_table(
+            root / "build.parquet",
+            build_table,
+            [{**row, "manifest_digest": manifest_digest} for row in tables["build"]],
+            self.settings,
+        )
+        descriptor = {
+            "schema_version": 1,
+            "manifest_path": "manifest.json",
+            "manifest_digest": manifest_digest,
+            "payloads": sorted(
+                [
+                    {"path": filename, "byte_digest": byte_digest(payload)}
+                    for filename, payload in files.items()
+                ]
+                + [
+                    {"path": entry["path"], "byte_digest": entry["byte_digest"]}
+                    for entry in table_entries
+                ]
+                + [
+                    {
+                        "path": "build.parquet",
+                        "byte_digest": byte_digest(
+                            (root / "build.parquet").read_bytes()
+                        ),
+                    }
+                ],
+                key=lambda payload: payload["path"],
+            ),
+        }
+        validate_descriptor(descriptor, manifest)
+        descriptor_bytes = encode_json(descriptor, integer_strings=True)
+        (root / "descriptor.json").write_bytes(descriptor_bytes)
+        return SnapshotResult(
+            descriptor_digest=byte_digest(descriptor_bytes),
+            manifest_digest=manifest_digest,
+            financial_digest=financial_digest,
+        )
 
 
 def _financial_digest(
     schemas: Mapping[str, dict],
-    entries: Sequence[TableArtifact],
+    entries: Sequence[TableIdentity],
     entities: Sequence[tuple[str, str]],
     metadata: Mapping[str, object],
     resources: Mapping[str, bytes],

@@ -4,16 +4,19 @@
 # ruff: noqa: EM101
 from __future__ import annotations
 
-from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import date
-from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from jsonschema import ValidationError
 
-from jbt.artifacts.integrity import decode_document
+from jbt.artifacts.integrity import byte_digest, decode_document
 from jbt.contracts.primitives import ContractError, require
-from jbt.contracts.schemas import review_report_schema, validate_document
+from jbt.contracts.schemas import (
+    model_artifact_schema,
+    review_report_schema,
+    validate_document,
+)
 from jbt.domain.canonical import encode_json
 from jbt.domain.guards import (
     FieldKind,
@@ -26,6 +29,32 @@ from jbt.domain.review import compound_candidates
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+
+@dataclass(frozen=True, slots=True)
+class ModelPayload:
+    """Canonical model bytes checked before review or snapshot assembly."""
+
+    kind: ClassVar[str] = "model"
+    path: ClassVar[str] = "model.json"
+    schema_id: ClassVar[str] = "model_artifact_schema"
+    content: bytes
+    logical_digest: str = field(init=False)
+    document: dict[str, object] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:  # noqa: D105 - class contract
+        value = decode_document(self.content, self.path)
+        try:
+            validate_document(value, model_artifact_schema())
+        except ValidationError as error:
+            raise ContractError("artifact_schema", self.path) from error
+        require(
+            encode_json(value, integer_strings=False) == self.content,
+            "artifact_document_encoding",
+            self.path,
+        )
+        object.__setattr__(self, "document", value)
+        object.__setattr__(self, "logical_digest", byte_digest(self.content))
 
 
 def _document(value: object) -> dict[str, object]:
@@ -212,11 +241,6 @@ def encode_review_report(value: Mapping[str, object]) -> bytes:
 
 def decode_review_report(payload: bytes) -> dict[str, object]:
     """Refuse alternate encodings and schema-invalid retained reports."""
-    return deepcopy(_validated_report(payload))
-
-
-@lru_cache(maxsize=16)
-def _validated_report(payload: bytes) -> dict[str, object]:
     value = decode_document(payload, "review.report")
     require(
         encode_review_report(value) == payload,

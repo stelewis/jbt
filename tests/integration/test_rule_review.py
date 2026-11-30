@@ -186,9 +186,9 @@ def test_typed_bank_rules_project_one_fold_into_report_provenance_and_show(
         "report",
         lambda *_args: {
             "model": model,
-            "selection": {"journal_headers": []},
         },
     )
+    monkeypatch.setattr(decisions, "_review_journal", lambda *_args: [])
     shown = decisions.show(tmp_path, attempt="a" * 64, identifier=txn_id)
     assert document(shown["review"])["rules"] == matched
     assert {"source.status", "source.synthetic.amount", "source.synthetic.date"} <= {

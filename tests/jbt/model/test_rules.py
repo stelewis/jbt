@@ -14,6 +14,7 @@ from jbt.domain.decisions import (
 )
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.journal import DecisionKind, JournalEntry, JournalOperation
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
@@ -59,6 +60,7 @@ def _event() -> Event:
                 None,
                 None,
                 None,
+                role=PostingRole.CASH,
             ),
             Leg(
                 SemanticKey("boundary"),
@@ -70,6 +72,7 @@ def _event() -> Event:
                 None,
                 None,
                 None,
+                role=PostingRole.PRINCIPAL,
             ),
         ),
         (),

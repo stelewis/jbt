@@ -47,6 +47,7 @@ class CheckKind(StrEnum):
     COVERAGE = "coverage"
     TRANSFER = "transfer_conservation"
     LIFECYCLE = "account_lifecycle"
+    COMMUTATIVITY = "commutativity"
 
 
 class CheckStatus(StrEnum):
@@ -96,7 +97,7 @@ class SourceMovement:
 
     when: date
     symbol: str
-    amount: ExactDecimal
+    amount: ExactDecimal | None
     evidence: SemanticKey
     recognized: bool
     source_position_key: SemanticKey | None = field(kw_only=True)
@@ -194,13 +195,19 @@ def source_checks(
                 and (
                     closing.scope_kind == ScopeKind.ACCOUNT_NET
                     or m.source_position_key == closing.source_position_key
+                    or (m.amount is None and m.source_position_key is None)
                 )
                 and opening
                 and opening[0].when <= m.when < closing.when
             )
             observed = (
-                total((opening[0].amount, *(m.amount for m in movements)))
-                if len(amounts) == 1
+                total(
+                    (
+                        opening[0].amount,
+                        *(m.amount for m in movements if m.amount is not None),
+                    )
+                )
+                if len(amounts) == 1 and all(m.amount is not None for m in movements)
                 else None
             )
             results.append(

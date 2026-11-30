@@ -90,6 +90,21 @@ def parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - explicit CLI grammar
             lifecycle = decisions.add_parser("lifecycle")
             lifecycle.add_argument("--failed-attempt", required=True)
             lifecycle.add_argument("--fee", required=True)
+            settlement = decisions.add_parser("action-settlement")
+            settlement.add_argument("--action", required=True)
+            settlement.add_argument("--cash", required=True)
+            order = decisions.add_parser("order")
+            order.add_argument("--before", required=True)
+            order.add_argument("--after", required=True)
+            selection = decisions.add_parser("lot-selection")
+            selection.add_argument("--target", required=True)
+            selection.add_argument(
+                "--slice",
+                nargs=3,
+                metavar=("POSITION", "LOT", "UNITS"),
+                action="append",
+                required=True,
+            )
     return root
 
 
@@ -136,9 +151,12 @@ def _run(arguments: argparse.Namespace) -> object:  # noqa: C901, PLR0912 - clos
 
             from jbt.domain.decisions import IdentityMode  # noqa: PLC0415
             from jbt.runtime.decisions import (  # noqa: PLC0415
+                ActionSettlementRequest,
                 DocumentLinkRequest,
                 IdentityRequest,
                 LifecycleLinkRequest,
+                LotSelectionRequest,
+                OrderRequest,
                 RevisionRequest,
                 TransferRequest,
                 decide,
@@ -162,6 +180,18 @@ def _run(arguments: argparse.Namespace) -> object:  # noqa: C901, PLR0912 - clos
                 )
             elif arguments.decision == "lifecycle":
                 request = LifecycleLinkRequest(arguments.failed_attempt, arguments.fee)
+            elif arguments.decision == "action-settlement":
+                request = ActionSettlementRequest(arguments.action, arguments.cash)
+            elif arguments.decision == "order":
+                request = OrderRequest(arguments.before, arguments.after)
+            elif arguments.decision == "lot-selection":
+                request = LotSelectionRequest(
+                    arguments.target,
+                    tuple(
+                        (position, lot, units)
+                        for position, lot, units in arguments.slice
+                    ),
+                )
             else:
                 try:
                     start, end = (

@@ -405,9 +405,10 @@ def _check_same_day_split_order(tables: Tables, *, entity: str) -> None:
 
 
 def _check_step_state(
-    inventory: dict[SliceKey, Inventory], positions: dict[str, Row]
+    inventory: dict[SliceKey, Inventory], keys: set[SliceKey], positions: dict[str, Row]
 ) -> None:
-    for key, state in inventory.items():
+    for key in keys:
+        state = inventory[key]
         if positions[key[1]]["inventory_method"] == "pooled" and key[2] == "lot":
             _require(state.units == 0, "individual remainder in pooled position")
         if state.units == 0:
@@ -486,11 +487,16 @@ def replay_rows(
             transactions[step["txn_id"]]["event_state"] == "recognized",
             "nonparticipating replay step",
         )
+        touched = set()
         for change in changes[step["step_id"]]:
             key = _slice(change)
-            state = result.inventory.setdefault(key, Inventory())
-            _apply_change(state, change, fees[change["change_id"]])
-        _check_step_state(result.inventory, positions)
+            if key not in touched:
+                previous = result.inventory.get(key)
+                if previous is None or previous.units == 0:
+                    result.inventory[key] = Inventory()
+                touched.add(key)
+            _apply_change(result.inventory[key], change, fees[change["change_id"]])
+        _check_step_state(result.inventory, touched, positions)
         for reference in references_by_step[step["step_id"]]:
             _apply_reference(result.references, reference, result.inventory)
     result.quantity_positions = _quantity_replay(
@@ -503,6 +509,30 @@ def replay_rows(
         row for row in allocations.values() if row["step_id"] in selected_ids
     )
     return result
+
+
+def allocation_ancestors(tables: Tables, *, entity: str, target: str) -> set[str]:
+    sources: dict[str, set[str]] = defaultdict(set)
+    targets: dict[str, set[str]] = defaultdict(set)
+    for row in _rows_for(tables, "inventory_changes", entity):
+        if row["change_role"] == "source":
+            sources[row["allocation_id"]].add(row["lot_id"] or row["pool_id"])
+        elif row["change_role"] == "target":
+            targets[row["allocation_id"]].add(row["lot_id"] or row["pool_id"])
+    parents: dict[str, set[str]] = defaultdict(set)
+    for allocation, members in targets.items():
+        for member in members:
+            parents[member].update(sources[allocation])
+    for row in _rows_for(tables, "lots", entity):
+        if row["parent_lot_id"] is not None:
+            parents[row["lot_id"]].add(row["parent_lot_id"])
+    found = {target}
+    pending = [target]
+    while pending:
+        unseen = parents[pending.pop()] - found
+        found.update(unseen)
+        pending.extend(unseen)
+    return found - {target}
 
 
 @dataclass(frozen=True)
@@ -1053,20 +1083,40 @@ def _validate_position_identities(tables: Tables) -> None:
     declarations = {
         (row["entity_id"], row["declaration_id"]): row for row in tables["declarations"]
     }
-    for table, kind, identity_field in (
-        ("positions", "position", "position_id"),
-        ("inventory_pools", "pool", "pool_id"),
-    ):
-        for row in tables[table]:
-            declaration = declarations.get((row["entity_id"], row["declaration_id"]))
+    positions = {
+        (row["entity_id"], row["position_id"]): row for row in tables["positions"]
+    }
+    for row in positions.values():
+        declaration = declarations[row["entity_id"], row["declaration_id"]]
+        _require(
+            declaration["declaration_kind"] == "position"
+            and row["position_id"]
+            == _json(declaration["payload_json"].encode("utf-8"))["position_id"],
+            "position identity must match declared position_id",
+        )
+    for row in tables["inventory_pools"]:
+        entity = row["entity_id"]
+        declaration = declarations[entity, row["declaration_id"]]
+        payload = _json(declaration["payload_json"].encode("utf-8"))
+        position = positions[entity, row["position_id"]]
+        transfer = row["transfer_declaration_id"]
+        _require(
+            declaration["declaration_kind"] == "pool"
+            and row["position_id"] == payload["position_id"]
+            and row["book_commodity_id"] == payload["book_commodity_id"],
+            "pool policy mismatch",
+        )
+        if transfer is None:
             _require(
-                declaration is not None
-                and declaration["declaration_kind"] == kind
-                and row[identity_field]
-                == _json(declaration["payload_json"].encode("utf-8")).get(
-                    identity_field
-                ),
-                f"{kind} identity must match declared {identity_field}",
+                position["purpose"] != "in_transit"
+                and row["pool_id"] == payload["pool_id"],
+                "pool identity must match declared pool_id",
+            )
+        else:
+            _require(
+                position["purpose"] == "in_transit"
+                and declarations[entity, transfer]["declaration_kind"] == "transfer",
+                "transit pool requires a reviewed transfer",
             )
 
 
@@ -1078,6 +1128,7 @@ def _validate_action_applications(tables: Tables, *, entity: str) -> None:
     postings = _index(tables, "postings", "posting_id", entity)
     lots = _index(tables, "lots", "lot_id", entity)
     pools = _index(tables, "inventory_pools", "pool_id", entity)
+    assigned: dict[str, Fraction] = defaultdict(Fraction)
     for row in _rows_for(tables, "action_applications", entity):
         effect = effects[row["effect_id"]]
         kind = row["target_kind"]
@@ -1106,14 +1157,13 @@ def _validate_action_applications(tables: Tables, *, entity: str) -> None:
                 if lot is not None
                 else pools[pool]["book_commodity_id"]
             )
-            if (
-                effect["basis_total_coefficient"] is not None
-                and effect["basis_commodity_id"] == book_commodity
-            ):
-                _require(
-                    _required_number(effect, "basis_total")
-                    == _required_number(target, "principal_delta"),
-                    "basis effect targets the wrong change amount",
+            _require(
+                effect["basis_commodity_id"] == book_commodity,
+                "basis effect has the wrong book commodity",
+            )
+            if effect["basis_total_coefficient"] is not None:
+                assigned[row["effect_id"]] += _required_number(
+                    target, "principal_delta"
                 )
             target = allocations[target["allocation_id"]]
         elif kind == "disposal":
@@ -1124,6 +1174,11 @@ def _validate_action_applications(tables: Tables, *, entity: str) -> None:
                 target["action_id"] == effect["action_id"],
                 "action application identity",
             )
+    for effect, amount in assigned.items():
+        _require(
+            amount == _required_number(effects[effect], "basis_total"),
+            "basis effect targets the wrong change amount",
+        )
 
 
 def _require_field_evidence(tables: Tables, specifications: dict[str, Row]) -> None:

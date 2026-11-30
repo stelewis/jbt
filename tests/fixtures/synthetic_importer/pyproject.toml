@@ -6,6 +6,7 @@ dependencies = ["jbt"]
 
 [project.entry-points."jbt.importers"]
 synthetic-statements = "synthetic_statements.adapter:importer"
+synthetic-brokerage = "synthetic_statements.brokerage:importer"
 synthetic-unselected = "synthetic_statements.unselected:importer"
 
 [build-system]

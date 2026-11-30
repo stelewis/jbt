@@ -39,6 +39,7 @@
     }
   },
   "replacements": [
+    {"path": ["processor_input", "transfer", "arrival"], "value": "20260108"},
     {
       "path": ["policies", 1, "payload", "position_ids"],
       "value": ["@AQ", "@AR", "@BQ", "@transit-Q"]

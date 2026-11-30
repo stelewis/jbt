@@ -8,12 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-### Changed
-
-### Deprecated
-
-### Removed
-
-### Fixed
-
-### Security
+- Reconcile overlapping bank and card records, review source revisions, and record corrections and transfers without editing generated output.
+- Book individual lots, pooled cost, cost transfers, and corporate actions. Ambiguous order or missing basis blocks publication.
+- Publish reconciled Parquet tables, a summary, and a Beancount projection for supported records. Verify a pinned build from retained inputs with the recorded `jbt` and importer versions.

@@ -124,30 +124,33 @@ def _document(payload: bytes) -> dict[str, Any]:
     return value
 
 
-def _review_report(root: Path, attempt: str, digest: str) -> dict:
-    report = _document(_retained(root, digest))
+def _review_report(root: Path, payload: bytes) -> dict:
+    report = _document(payload)
     _require(
         set(report)
         == {
             "schema_version",
             "attempt_digest",
             "selection",
-            "model",
+            "model_digest",
             "checks",
             "failure",
         }
         and type(report["schema_version"]) is int
-        and report["schema_version"] == 1,
+        and report["schema_version"] == 3,
         "closed review report",
     )
-    witness = _document(_retained(root, attempt))
-    _require(
-        report["attempt_digest"] == attempt
-        and report["selection"]["input_digest"] == witness["input_digest"],
-        "reviewed report attempt binding",
-    )
-    if report["model"] is not None:
-        model = report["model"]
+    digest = report.pop("model_digest")
+    report["model"] = None
+    if digest is not None:
+        _require(
+            isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+            "model digest",
+        )
+        payload = (root / "review-models" / digest).read_bytes()
+        _require(hashlib.sha256(payload).hexdigest() == digest, "model seal")
+        model = _document(payload)
         _require(
             set(model)
             == {
@@ -156,20 +159,20 @@ def _review_report(root: Path, attempt: str, digest: str) -> dict:
                 "findings",
                 "determinations",
                 "derivations",
+                "booking_checks",
+                "inventory_issues",
                 "review",
-            },
+            }
+            and type(model["schema_version"]) is int
+            and model["schema_version"] == 2,
             "closed native report model",
         )
         review = model["review"]
         _require(
-            set(review) == {"tail", "receipts", "rules", "counts", "proposals"},
+            set(review) == {"tail", "receipts", "rules", "proposals"},
             "closed review evidence",
         )
-        for target in review["tail"]:
-            _fields(target)
-        for receipt in review["receipts"]:
-            for target in receipt["candidates"]:
-                _fields(target)
+        report["model"] = model
     return report
 
 
@@ -203,6 +206,7 @@ def _leg(value: str | dict, *, native: bool = False) -> dict:
     names = {
         "key",
         "kind",
+        "role",
         "account",
         "position",
         "commodity",
@@ -220,6 +224,24 @@ def _leg(value: str | dict, *, native: bool = False) -> dict:
         "economic leg closure, without rule output",
     )
     _require(leg["kind"] in {"position", "boundary"}, "leg kind")
+    _require(
+        leg["role"]
+        in {
+            "principal",
+            "commission",
+            "fee",
+            "tax_withheld",
+            "accrued_interest",
+            "variation_margin",
+            "funding",
+            "borrow_fee",
+            "cash",
+            "collateral",
+            "book_result",
+            "rounding",
+        },
+        "leg economic role",
+    )
     for name in (
         "source_leg",
         "transfer",
@@ -291,6 +313,8 @@ def _compound_fields(target: dict) -> dict:
                 "review_events",
                 "review_legs",
                 "review_documents",
+                "review_steps",
+                "review_lot_selections",
             },
             "compound operand kind",
         )
@@ -336,12 +360,109 @@ def _document_fields(target: dict) -> dict:
     return {field["name"]: field["value"] for field in fields}
 
 
+def _booking_leg(leg: dict, *, cost: bool = False) -> None:
+    fields = {"leg", "broker_lot", "matches", "components"}
+    _require(
+        set(leg) == (fields | {"position", "policy", "fee_policy"} if cost else fields),
+        "booking leg profile",
+    )
+    _leg(leg["leg"])
+    _require(
+        leg["broker_lot"] is None
+        or (isinstance(leg["broker_lot"], str) and bool(leg["broker_lot"])),
+        "broker lot",
+    )
+    for match in leg["matches"]:
+        _require(
+            len(match) == 2
+            and isinstance(match[0], str)
+            and bool(match[0])
+            and len(match[1]) == 2,
+            "broker match shape",
+        )
+        units = read_number(match[1][0], match[1][1], None)
+        _require(units is not None and units.coefficient > 0, "broker match units")
+    for component in leg["components"]:
+        _require(
+            len(component) == 5
+            and all(
+                isinstance(component[index], str) and bool(component[index])
+                for index in (0, 3)
+            )
+            and component[1]
+            in {"principal", "commission", "fee", "tax_withheld", "accrued_interest"}
+            and component[2] in {"total", "per_unit"}
+            and len(component[4]) == 2
+            and read_number(component[4][0], component[4][1], None) is not None,
+            "stated booking component",
+        )
+
+
+def _booking_fields(target: dict) -> dict:
+    fields = target["fields"]
+    _require(
+        [field["name"] for field in fields] == ["facts", "parent"]
+        and all(
+            set(field) == {"kind", "name", "nullable", "value"}
+            and field["kind"] == "string"
+            and field["nullable"] is False
+            and isinstance(field["value"], str)
+            for field in fields
+        )
+        and len(target["key"]) == 1
+        and re.fullmatch(r"[0-9a-f]{64}", target["key"][0]) is not None
+        and re.fullmatch(r"[0-9a-f]{64}", fields[1]["value"]) is not None,
+        "booking review address",
+    )
+    values = {field["name"]: field["value"] for field in fields}
+    facts = json.loads(values["facts"])
+    if target["table"] == "review_steps":
+        expected = {
+            "operation",
+            "state",
+            "role",
+            "date",
+            "dates",
+            "time",
+            "sequence",
+            "footprint",
+            "positions",
+            "legs",
+        }
+        if facts.get("operation") == "action":
+            expected.add("action_terms")
+        _require(
+            set(facts) == expected and facts["state"] == "recognized",
+            "step profile",
+        )
+        for leg in facts["legs"]:
+            _booking_leg(leg)
+    else:
+        _require(
+            set(facts)
+            == {"step_id", "date", "cost", "custody", "automatic", "candidates"},
+            "lot selection profile",
+        )
+        _booking_leg(facts["cost"], cost=True)
+        _require(len(facts["custody"]) in {0, 2}, "custody operands")
+        for leg in facts["custody"]:
+            _booking_leg(leg, cost=True)
+        lots = [item["lot_id"] for item in facts["candidates"]]
+        _require(lots == sorted(set(lots)), "canonical candidate lot order")
+    return values
+
+
 def _fields(target: dict) -> dict:
     _require(
         set(target) == {"entity_id", "table", "key", "active", "fields"},
         "native target shape",
     )
-    profiles = {"review_merge": _compound_fields, "review_documents": _document_fields}
+    profiles = {
+        "review_merge": _compound_fields,
+        "review_documents": _document_fields,
+        "review_steps": _booking_fields,
+        "review_lot_selections": _booking_fields,
+    }
     if target["table"] in profiles:
         return profiles[target["table"]](target)
     if target["table"] in {"review_sources", "review_statements"}:
@@ -473,9 +594,19 @@ def _fields(target: dict) -> dict:
                     "scoped statement disposition",
                 )
         return values
+    return _event_or_leg_fields(target)
+
+
+def _event_or_leg_fields(target: dict) -> dict:
     _require(target["table"] in {"review_events", "review_legs"}, "native table")
-    expected = EVENT_FIELDS if target["table"] == "review_events" else LEG_FIELDS
     fields = target["fields"]
+    result = {field["name"]: field["value"] for field in fields}
+    expected = EVENT_FIELDS if target["table"] == "review_events" else LEG_FIELDS
+    if (
+        target["table"] == "review_events"
+        and result.get("event_kind") == "corporate_action"
+    ):
+        expected = expected | {"action_terms"}
     _require(
         [field["name"] for field in fields] == sorted(expected),
         "contract-owned profile",
@@ -491,7 +622,6 @@ def _fields(target: dict) -> dict:
             field["nullable"] == (field["name"] in {"payee", "narration"}),
             "profile nullability",
         )
-    result = {field["name"]: field["value"] for field in fields}
     _require(
         result["effective_role"]
         in {
@@ -584,15 +714,18 @@ def _candidates(expected: dict, inventory: dict[tuple, list[dict]]) -> list[dict
     ]
 
 
-def _reviewed_targets(boundary: list[dict], target: dict) -> list[dict]:
-    inventory: dict[tuple, list[dict]] = {}
-    for item in boundary:
-        inventory.setdefault(_address(item), []).append(item)
-    return _candidates(target, inventory)
-
-
 def _body_operands(body: dict, target: dict) -> None:
-    if body["kind"] not in {"identity", "statement_revision", "transfer", "link"}:
+    if body["kind"] in {"assign", "split"}:
+        reference = body["target" if body["kind"] == "assign" else "parent"]
+        table, name = (
+            ("review_events", "event_id")
+            if "event_id" in reference
+            else ("review_legs", "leg_id")
+        )
+        _require(
+            target["table"] == table and target["key"] == [reference[name]],
+            "sealed body target binding",
+        )
         return
     _require(target["table"] == "review_merge", "structural target")
     if body["kind"] == "identity":
@@ -606,6 +739,10 @@ def _body_operands(body: dict, target: dict) -> None:
         expected = [
             ["review_legs", [value]] for value in (*body["outgoing"], *body["incoming"])
         ]
+    elif body["kind"] == "order":
+        expected = [["review_steps", [body[field]]] for field in ("before", "after")]
+    elif body["kind"] == "lot_selection":
+        expected = [["review_lot_selections", [body["target"]]]]
     elif body["link_kind"] == "document":
         reference = body["target"]
         table, name = (
@@ -631,41 +768,8 @@ def _body_operands(body: dict, target: dict) -> None:
     )
 
 
-def _boundary(
-    report: dict,
-    key: str | None,
-    *,
-    kind: str | None = None,
-) -> list[dict]:
+def _boundary(report: dict, key: str | None) -> list[dict]:
     review = report["model"]["review"]
-    stages = {
-        "identity": 0,
-        "statement_revision": 0,
-        "assign": 1,
-        "split": 1,
-        "transfer": 2,
-        "link": 2,
-    }
-    if key is None and kind is not None:
-        declarations = {
-            row["declaration_key"]: row["declaration_kind"]
-            for row in report["model"]["tables"]["declarations"]
-        }
-        _require(
-            all(
-                declarations.get(receipt["decision_key"]) in stages
-                for receipt in review["receipts"]
-            ),
-            "decision stage declaration binding",
-        )
-        key = next(
-            (
-                receipt["decision_key"]
-                for receipt in review["receipts"]
-                if stages[declarations[receipt["decision_key"]]] > stages[kind]
-            ),
-            None,
-        )
     inventory: dict[tuple, list[dict]] = {}
     for target in review["tail"]:
         _fields(target)
@@ -751,11 +855,13 @@ def _body_chain(entries: list[bytes], bodies: dict[str, bytes]) -> None:
             continue
         wire = bodies[entry.payload_digest]
         body = read_decision_body(wire)
+        document = _document(wire)
         _require(
-            body.entity_id == entry.entity_id and body.kind == entry.kind,
+            body.entity_id == entry.entity_id
+            and body.kind == entry.kind
+            and document["review"]["attempt_digest"] == entry.reviewed_attempt_digest,
             "decision header body binding",
         )
-        document = _document(wire)
         variant = (body.kind, document.get("link_kind"))
         key = (entry.entity_id, entry.declaration_key)
         _require(
@@ -765,6 +871,34 @@ def _body_chain(entries: list[bytes], bodies: dict[str, bytes]) -> None:
         variants[key] = variant
 
 
+def _order_edges(model: dict, orders: list[tuple[dict, dict, dict]]) -> None:
+    declarations = {
+        row["document_locator"]: row
+        for row in model["tables"]["declarations"]
+        if row["declaration_kind"] == "order"
+    }
+    expected = {}
+    for header, body, receipt in orders:
+        row = declarations[f"journal:{header['sequence']}"]
+        _require(json.loads(row["payload_json"]) == header, "order header binding")
+        if receipt["outcome"] == "applied":
+            expected[row["declaration_id"]] = (body["before"], body["after"])
+    seen = set()
+    for edge in model["tables"]["book_step_dependencies"]:
+        if edge["constraint_kind"] != "decision":
+            continue
+        revision = edge["declaration_id"]
+        _require(
+            revision not in seen
+            and expected.get(revision)
+            == (edge["before_step_id"], edge["after_step_id"]),
+            "order edge differs from reviewed endpoints",
+        )
+        seen.add(revision)
+    if not any(item["blocking"] for item in model["findings"]):
+        _require(seen == expected.keys(), "missing applied order edge")
+
+
 def read_attempt(root: Path, attempt: str) -> dict:
     """Read only selected immutable evidence, never later live journal state."""
     witness = (root / "attempts" / f"{attempt}.selection").read_bytes()
@@ -772,7 +906,7 @@ def read_attempt(root: Path, attempt: str) -> dict:
     invocation = _document(_retained(root, attempt))
     selected = _document(_retained(root, invocation["input_digest"]))
     reference = _document((root / "attempts" / f"{attempt}.report").read_bytes())
-    report = _review_report(root, attempt, reference["report_digest"])
+    report = _review_report(root, _retained(root, reference["report_digest"]))
     _require(report["attempt_digest"] == attempt, "attempt lineage")
     _require(
         report["selection"]["input_digest"] == invocation["input_digest"],
@@ -782,6 +916,12 @@ def read_attempt(root: Path, attempt: str) -> dict:
         _require(report["failure"] is not None, "located failed attempt")
         return report
     journal = selected["journal"]
+    _require(
+        type(selected["schema_version"]) is int
+        and selected["schema_version"] == 2
+        and set(journal) == {"head", "headers", "bases", "uncommitted"},
+        "captured input selection schema",
+    )
     head = canonical_bytes(journal["head"], integer_strings=False)
     entries = [_retained(root, digest) for digest in journal["headers"]]
     bodies = {
@@ -791,89 +931,60 @@ def read_attempt(root: Path, attempt: str) -> dict:
     }
     history = read_journal(entries, head, bodies=bodies)
     _body_chain(entries, bodies)
-    references = journal["reports"]
-    report_refs = {item["attempt_digest"]: item["report_digest"] for item in references}
-    _require(
-        references
-        == [
-            {"attempt_digest": key, "report_digest": value}
-            for key, value in sorted(report_refs.items())
-        ]
-        and set(report_refs)
-        == {read_entry(payload).reviewed_attempt_digest for payload in entries},
-        "captured report role inventory",
-    )
-    reviewed_reports = {
-        key: _review_report(root, key, value) for key, value in report_refs.items()
-    }
-    for payload in entries:
-        entry = read_entry(payload)
-        if entry.payload_digest is None:
-            continue
-        body = _document(bodies[entry.payload_digest])
-        basis = _document(_retained(root, body["review"]["basis_digest"]))
-        _body_operands(body, basis["target"])
+    decoded_bodies = {digest: _document(payload) for digest, payload in bodies.items()}
+    targets = {}
+    for body in decoded_bodies.values():
+        digest = body["review"]["basis_digest"]
+        if digest not in targets:
+            basis = _document(_retained(root, digest))
+            _require(
+                set(basis) == {"schema_version", "target"}
+                and type(basis["schema_version"]) is int
+                and basis["schema_version"] == 2,
+                "sealed basis schema",
+            )
+            _fields(basis["target"])
+            targets[digest] = basis["target"]
+        target = targets[digest]
         _require(
-            basis["attempt_digest"] == entry.reviewed_attempt_digest
-            and basis["report_digest"] == report_refs[entry.reviewed_attempt_digest],
-            "reviewed report role binding",
+            target["active"] and target["entity_id"] == body["entity_id"],
+            "sealed basis target",
         )
-        expected = _reviewed_targets(
-            _boundary(
-                reviewed_reports[entry.reviewed_attempt_digest],
-                basis["before_key"],
-                kind=body["kind"],
-            ),
-            basis["target"],
-        )
-        _require(expected == [basis["target"]], "authenticated reviewed boundary")
+        _body_operands(body, target)
+    _require(journal["bases"] == sorted(targets), "captured basis inventory")
     receipts = report["model"]["review"]["receipts"]
     _boundary(report, None)
-    _require(
-        [item["entry_digest"] for item in receipts]
-        == [
-            active.entry.digest
-            for stage in (
-                {"identity", "statement_revision"},
-                {"assign", "split"},
-                {"transfer", "link"},
-            )
-            for active in history.active
-            if active.entry.kind in stage
-        ],
-        "first-record logical order",
-    )
     ordered = [
         active
         for stage in (
             {"identity", "statement_revision"},
             {"assign", "split"},
             {"transfer", "link"},
+            {"order", "lot_selection"},
         )
         for active in history.active
         if active.entry.kind in stage
     ]
+    _require(
+        [item["entry_digest"] for item in receipts]
+        == [active.entry.digest for active in ordered],
+        "first-record logical order",
+    )
+    orders = []
     for receipt, active in zip(receipts, ordered, strict=True):
         entry = active.entry
         assert entry.payload_digest is not None
-        body = _document(bodies[entry.payload_digest])
-        basis = _document(_retained(root, body["review"]["basis_digest"]))
+        body = decoded_bodies[entry.payload_digest]
         _require(
-            basis["attempt_digest"] == entry.reviewed_attempt_digest,
-            "basis attempt lineage",
-        )
-        expected_report = reviewed_reports[entry.reviewed_attempt_digest]
-        expected = _reviewed_targets(
-            _boundary(expected_report, basis["before_key"], kind=body["kind"]),
-            basis["target"],
-        )
-        _require(
-            expected == [basis["target"]] and basis["target"] == receipt["expected"],
-            "authenticated expected pre-entry evidence",
+            targets[body["review"]["basis_digest"]] == receipt["expected"],
+            "receipt matches sealed basis",
         )
         _require(
             receipt["decision_key"] == entry.declaration_key,
             "receipt decision key binding",
         )
         validate_receipt(receipt)
+        if body["kind"] == "order":
+            orders.append((_document(entries[entry.sequence - 1]), body, receipt))
+    _order_edges(report["model"], orders)
     return report

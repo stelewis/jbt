@@ -10,6 +10,7 @@ from jbt.artifacts.beancount import (
     DirectiveLifetime,
     render_beancount,
 )
+from jbt.artifacts.projection import capitalized_postings
 from jbt.checks.quantity import CheckKind
 from jbt.contracts.primitives import ContractError, require
 from jbt.domain.canonical import encode_json
@@ -71,7 +72,7 @@ def _lifetime(project: Project, kind: str, identifier: str) -> DirectiveLifetime
 
 
 def ledger(
-    project: Project, tables: Mapping[str, Sequence[dict[str, object]]]
+    project: Project, tables: Mapping[str, Sequence[Mapping[str, object]]]
 ) -> bytes:
     """Require the real ledger loader to accept the complete projection."""
     from beancount import loader  # noqa: PLC0415
@@ -108,15 +109,18 @@ def ledger(
         )
         require(identifier not in names, "duplicate_render_target", identifier)
         names[identifier] = text(mapping["positive_name"], "render_name")
+    global_aliases: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for symbol in tables["commodity_symbols"]:
+        if symbol["source_scope_id"] is None:
+            global_aliases[text(symbol["commodity_id"], "commodity")].append(
+                (str(symbol["valid_from"] or ""), text(symbol["symbol"], "symbol"))
+            )
     commodity_symbols = {}
     for commodity in tables["commodities"]:
         identifier = text(commodity["commodity_id"], "commodity")
-        symbols = {
-            text(symbol["symbol"], "symbol")
-            for symbol in tables["commodity_symbols"]
-            if symbol["commodity_id"] == identifier
-            and symbol["source_scope_id"] is None
-        }
+        aliases = global_aliases[identifier]
+        first = min((start for start, _ in aliases), default=None)
+        symbols = {symbol for start, symbol in aliases if start == first}
         require(len(symbols) == 1, "render_symbol_ambiguous", identifier)
         commodity_symbols[identifier] = next(iter(symbols))
     policy = BeancountPolicy(
@@ -183,7 +187,7 @@ def check_document(
 
 
 def _quantities(
-    tables: Mapping[str, Sequence[dict[str, object]]],
+    tables: Mapping[str, Sequence[Mapping[str, object]]],
 ) -> dict[str, ExactDecimal]:
     recognized = {
         r["txn_id"] for r in tables["transactions"] if r["event_state"] == "recognized"
@@ -215,7 +219,7 @@ def _amount(row: Mapping[str, object]) -> ExactDecimal:
 
 
 def _summary_flows(
-    tables: Mapping[str, Sequence[dict[str, object]]],
+    tables: Mapping[str, Sequence[Mapping[str, object]]],
 ) -> tuple[
     dict[tuple[str, str], list[ExactDecimal]],
     dict[tuple[str, str], list[ExactDecimal]],
@@ -231,6 +235,7 @@ def _summary_flows(
     uncategorized: dict[tuple[str, str | None], list[ExactDecimal]] = defaultdict(list)
     uncategorized_events: set[str] = set()
     transactions = {row["txn_id"]: row for row in tables["transactions"]}
+    capitalized = capitalized_postings(tables["fee_allocations"])
     accounts_by_event: dict[str, set[str]] = defaultdict(set)
     for row in tables["postings"]:
         if row["leg_kind"] == "position":
@@ -239,7 +244,11 @@ def _summary_flows(
             )
     for posting in tables["postings"]:
         event = transactions[posting["txn_id"]]
-        if event["event_state"] != "recognized":
+        if (
+            event["event_state"] != "recognized"
+            or posting["posting_id"] in capitalized
+            or posting["posting_role"] == "book_result"
+        ):
             continue
         effective_date = (
             posting["date_posted"]
@@ -304,7 +313,7 @@ def _changes(
 
 def _monthly_periods(
     project: Project,
-    tables: Mapping[str, Sequence[dict[str, object]]],
+    tables: Mapping[str, Sequence[Mapping[str, object]]],
     *,
     monthly: dict[tuple[str, str], list[ExactDecimal]],
     initialization: dict[tuple[str, str], list[ExactDecimal]],
@@ -358,7 +367,7 @@ def _monthly_periods(
 
 def summary(  # noqa: PLR0913 - complete sink context, including captured journal
     project: Project,
-    tables: Mapping[str, Sequence[dict[str, object]]],
+    tables: Mapping[str, Sequence[Mapping[str, object]]],
     *,
     checks: Sequence[dict[str, object]],
     baseline: Mapping[str, Sequence[dict[str, object]]] | None,

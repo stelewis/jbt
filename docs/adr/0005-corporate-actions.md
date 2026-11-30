@@ -18,7 +18,7 @@ Splits, mergers, spinoffs, returns of capital, and similar actions change existi
 
 A corporate action is a distinct provenance-bearing fact and model entity, not an ordinary purchase, sale, or standing declaration. It records action identity, affected instruments and accounts, effective date and ordering, kind, input/output roles, and kind-specific terms such as ratio, replacement instrument, cash component, or basis allocation. Booking applies it from that date without changing earlier source facts or earlier holdings.
 
-Source-stated terms remain attributed evidence. Missing events or terms requiring judgement, including allocations among successor holdings, are explicit reviewed authored inputs carrying their rationale and supporting references. The model does not infer them from a ticker or an attractive balancing number. A symbol change that leaves the underlying instrument unchanged belongs to its dated symbol history, not to a disposal and repurchase.
+Source-stated terms remain attributed evidence. If the source omits the action or terms that require judgement, such as a successor allocation, the authored declaration supplies the assertion, its rationale, and any available supporting references. The model does not infer terms from a ticker or a balancing number. A symbol change that leaves the underlying instrument unchanged belongs to its dated symbol history, not to a disposal and repurchase.
 
 ### Transformations preserve lineage
 

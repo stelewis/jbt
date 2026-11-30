@@ -12,8 +12,7 @@ The CI workflow enforces:
 - formatting and lint through Ruff
 - type checking through `uv check` and Ty
 - test quality checks through `tq`
-- one ordinary suite and one installed end-to-end replay suite through `pytest`, on macOS and Linux
-- distribution builds, packaged resource checks, and the installed CLI
+- the ordinary pytest suite, including contract conformance, on macOS and Linux
 - security checks through Betterleaks, Bandit, and `uv audit`
 
 ## Workflow shape
@@ -26,9 +25,7 @@ The `.github/workflows/copilot-setup-steps.yml` workflow prebuilds the GitHub Co
 
 CI, publication builds, and the Copilot environment share [Python/uv setup](../../../.github/actions/setup-python-uv/action.yml). The action selects the newest uv release satisfying `tool.uv.required-version`, then selects Python and installs locked dependencies with `uv sync --locked --python "$PYTHON_VERSION"`. uv can use an existing interpreter or provision one. Dependabot maintains the action pin, not the uv feature floor; `uv run --locked` checks lockfile consistency before executing.
 
-Each test-matrix job runs the ordinary pytest suite, including contract conformance, then builds one wheel/source pair. The [archive checker](../../../.github/scripts/check_release.py) checks metadata and complete package payloads without installation. The job passes that same wheel to `uv run --locked pytest -q -m e2e --release-wheel "$wheel"` for one isolated installed acceptance: packaged resources and entry points, release provenance, cache reuse, and relocated uncached replay under changed ambient settings. Financial scenarios and custody failures stay in the ordinary suite; editable tests cannot establish that the installed package works.
-
-CI and publication use `uv build --no-sources` so distributions do not rely on local `tool.uv.sources` overrides. [Release standards](../standards/releases.md) owns the additional publication gate and the tested-artifact handoff.
+CI tests platform behavior in the locked checkout and checks test layout once on Linux. The [publication workflow](../standards/releases.md#build-and-smoke-test-the-release) owns packaging and installation checks against the artifacts it will publish.
 
 ## Dependency automation
 

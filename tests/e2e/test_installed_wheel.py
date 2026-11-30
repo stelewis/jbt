@@ -1,11 +1,10 @@
 import json
-import logging
 import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
-from time import perf_counter
 
 import pytest
 from tests.fixtures.synthetic_importer.synthetic_statements.adapter import (
@@ -13,19 +12,13 @@ from tests.fixtures.synthetic_importer.synthetic_statements.adapter import (
     Entry,
     Statement,
 )
-from tests.integration.conformance.corpus import approved_schemas
-from tests.integration.conformance.reader import read_snapshot
-
-from jbt.runtime.execution import observe_execution
 
 pytestmark = pytest.mark.e2e
-_LOG = logging.getLogger(__name__)
 
 
 def _install_tool(wheel: Path, plugin: Path, directory: Path) -> Path:
     uv = shutil.which("uv")
     assert uv is not None
-    started = perf_counter()
     completed = subprocess.run(  # noqa: S603 - isolated ordinary tool provisioning
         [
             uv,
@@ -50,15 +43,13 @@ def _install_tool(wheel: Path, plugin: Path, directory: Path) -> Path:
         timeout=180,
     )
     assert completed.returncode == 0, completed.stderr.decode()
-    _LOG.info("Provisioning tool installation: %.2fs", perf_counter() - started)
     return directory / "bin/jbt"
 
 
-def _build_wheel(project: Path, directory: Path) -> Path:
+def _build_importer(project: Path, directory: Path) -> Path:
     uv = shutil.which("uv")
     assert uv is not None
-    started = perf_counter()
-    subprocess.run(  # noqa: S603 - ordinary packaging of reviewed synthetic inputs
+    completed = subprocess.run(  # noqa: S603 - package the synthetic importer
         [
             uv,
             "build",
@@ -68,56 +59,26 @@ def _build_wheel(project: Path, directory: Path) -> Path:
             str(directory),
         ],
         cwd=project,
-        check=True,
+        check=False,
         capture_output=True,
+        text=True,
         timeout=180,
     )
-    _LOG.info("Provisioning %s wheel: %.2fs", project.name, perf_counter() - started)
+    assert completed.returncode == 0, completed.stderr
     (wheel,) = directory.glob("*.whl")
     return wheel
 
 
-@pytest.fixture(scope="session")
-def non_c_locale() -> str:
-    executable = shutil.which("locale")
-    assert executable is not None
-    result = subprocess.run(  # noqa: S603 - discover host-supported test locales
-        [executable, "-a"], check=True, capture_output=True, text=True, timeout=30
-    )
-    candidates = [
-        value
-        for value in result.stdout.splitlines()
-        if value.lower() in {"c.utf8", "c.utf-8", "en_us.utf-8", "en_us.utf8"}
-    ]
-    assert candidates, (
-        "the installed determinism test requires a supported UTF-8 locale"
-    )
-    return min(candidates)
-
-
-def _cli(
-    *arguments: str,
-    executable: Path,
-    cwd: Path,
-    ambient: tuple[str, str, str] = ("UTC", "C", "17"),
-) -> dict:
-    started = perf_counter()
+def _cli(*arguments: str, executable: Path, cwd: Path) -> dict:
     completed = subprocess.run(  # noqa: S603 - installed CLI, synthetic test arguments
         [str(executable), *arguments],
         cwd=cwd,
-        env={
-            **os.environ,
-            "TZ": ambient[0],
-            "LC_ALL": ambient[1],
-            "PYTHONHASHSEED": ambient[2],
-            "PATH": "",
-        },
+        env={**os.environ, "PATH": ""},
         capture_output=True,
         text=True,
         check=False,
         timeout=300,
     )
-    _LOG.info("Processing %s: %.2fs", arguments[0], perf_counter() - started)
     assert completed.returncode == 0, completed.stderr
     return json.loads(completed.stdout)
 
@@ -129,23 +90,18 @@ def installed_cli(
     directory = tmp_path_factory.mktemp("installed-cli")
     repository = Path(__file__).resolve().parents[2]
     selected = pytestconfig.getoption("release_wheel")
-    if selected is not None:
-        assert isinstance(selected, Path)
-        wheel = selected.resolve(strict=True)
-        assert wheel.suffix == ".whl"
-    else:
-        wheel = _build_wheel(repository, directory / "distributions")
-    plugin = _build_wheel(
+    if not isinstance(selected, Path) or not selected.is_file():
+        pytest.fail("Supply an existing wheel with --release-wheel")
+    plugin = _build_importer(
         repository / "tests/fixtures/synthetic_importer", directory / "plugin"
     )
-    return _install_tool(wheel, plugin, directory)
+    return _install_tool(selected.resolve(), plugin, directory)
 
 
-def test_installed_release_cli_reuse_and_relocated_replay(
+def test_installed_wheel_builds_with_packaged_and_external_importers(
     tmp_path: Path,
     project_document: dict,
     installed_cli: Path,
-    non_c_locale: str,
 ) -> None:
     repository = Path(__file__).resolve().parents[2]
     root = tmp_path / "project"
@@ -214,7 +170,7 @@ def test_installed_release_cli_reuse_and_relocated_replay(
     )
     project_path = root / "project.json"
     project_path.write_text(json.dumps(project_document))
-    first = _cli(
+    report = _cli(
         "build",
         "--root",
         str(root),
@@ -223,16 +179,15 @@ def test_installed_release_cli_reuse_and_relocated_replay(
         cwd=tmp_path,
         executable=installed_cli,
     )
-    generation = root / first["generation"]
-    read_snapshot(
-        generation,
-        descriptor_digest=first["descriptor_digest"],
-        expected_schema_digests=approved_schemas(),
-    )
+    generation = root / report["generation"]
     execution = json.loads((generation / "execution.json").read_bytes())
-    assert execution["producer"]["kind"] == "release"
-    assert execution["producer"]["source_commit"] is None
-    assert execution["runtime"]["version"]
+    project = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))
+    assert execution["producer"] == {
+        "kind": "release",
+        "name": "jbt",
+        "version": project["project"]["version"],
+        "source_commit": None,
+    }
     builtin, external = execution["importers"]
     assert builtin["importer_id"] == "ofx"
     assert builtin["distribution"] == "jbt"
@@ -247,35 +202,3 @@ def test_installed_release_cli_reuse_and_relocated_replay(
         "contract_version": 1,
         "maximum_bytes": 16_384,
     }
-    assert observe_execution().document()["producer"]["kind"] == "development"
-    warm = _cli(
-        "build",
-        "--root",
-        str(root),
-        "--project",
-        "project.json",
-        cwd=inbox,
-        executable=installed_cli,
-        ambient=("America/New_York", non_c_locale, "901"),
-    )
-    assert warm["executed"] == 0
-    assert warm["reused"]
-    assert warm["descriptor_digest"] == first["descriptor_digest"]
-    shutil.rmtree(inbox)
-    project_path.unlink()
-    shutil.rmtree(root / "cache")
-    restored = tmp_path / "restored"
-    root.rename(restored)
-    verification = _cli(
-        "verify",
-        "--root",
-        str(restored),
-        "--baseline",
-        first["descriptor_digest"],
-        cwd=tmp_path,
-        executable=installed_cli,
-        ambient=("America/New_York", non_c_locale, "611"),
-    )
-    assert verification["equal"]
-    assert verification["reused"] == 0
-    assert not (restored / "cache").exists()

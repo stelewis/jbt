@@ -30,6 +30,7 @@ class DecisionStage(IntEnum):
     MERGE = 0
     ENRICH = 1
     LINK = 2
+    BOOK = 3
 
 
 class DecisionKind(StrEnum):
@@ -41,6 +42,8 @@ class DecisionKind(StrEnum):
     STATEMENT_REVISION = "statement_revision"
     TRANSFER = "transfer"
     LINK = "link"
+    ORDER = "order"
+    LOT_SELECTION = "lot_selection"
 
     @property
     def stage(self) -> DecisionStage:
@@ -49,6 +52,8 @@ class DecisionKind(StrEnum):
             return DecisionStage.MERGE
         if self in {DecisionKind.ASSIGN, DecisionKind.SPLIT}:
             return DecisionStage.ENRICH
+        if self in {DecisionKind.ORDER, DecisionKind.LOT_SELECTION}:
+            return DecisionStage.BOOK
         return DecisionStage.LINK
 
 
@@ -220,30 +225,6 @@ class ActiveDecision:
     entry: JournalEntry
     logical_position: int
 
-    def __post_init__(self) -> None:
-        """Require a non-retraction revision and an earlier record position."""
-        if not isinstance(self.entry, JournalEntry):
-            raise JournalError(
-                constraint="typed_entry_required", location="active_decision.entry"
-            )
-        _sequence(
-            self.logical_position,
-            minimum=1,
-            location="active_decision.logical_position",
-        )
-        if (
-            self.entry.operation is JournalOperation.RETRACT
-            or self.logical_position > self.entry.sequence
-            or (
-                self.entry.operation is JournalOperation.RECORD
-                and self.logical_position != self.entry.sequence
-            )
-        ):
-            raise JournalError(
-                constraint="active_revision_position_required",
-                location="active_decision",
-            )
-
 
 @dataclass(frozen=True, slots=True)
 class JournalSelection:
@@ -253,25 +234,6 @@ class JournalSelection:
     committed_entries: tuple[JournalEntry, ...]
     active_decisions: tuple[ActiveDecision, ...]
     unselected_entries: tuple[JournalEntry, ...]
-
-    def __post_init__(self) -> None:
-        """Keep the returned selection and every nested value immutable."""
-        if not isinstance(self.head, JournalHead):
-            raise JournalError(
-                constraint="typed_head_required", location="journal_selection.head"
-            )
-        for name, values, item_type in (
-            ("committed_entries", self.committed_entries, JournalEntry),
-            ("active_decisions", self.active_decisions, ActiveDecision),
-            ("unselected_entries", self.unselected_entries, JournalEntry),
-        ):
-            if type(values) is not tuple or any(
-                not isinstance(value, item_type) for value in values
-            ):
-                raise JournalError(
-                    constraint="immutable_typed_selection_required",
-                    location=f"journal_selection.{name}",
-                )
 
 
 def _chain_digests(entries: tuple[JournalEntry, ...]) -> tuple[str, ...]:

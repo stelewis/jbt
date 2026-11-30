@@ -23,6 +23,7 @@ from datetime import date, timedelta
 from hashlib import sha256
 from typing import Literal
 
+from jbt.artifacts.projection import capitalized_postings
 from jbt.domain.errors import ArithmeticDomainError, NumericLimitError
 from jbt.domain.numbers import BoundedRational, ExactDecimal
 from jbt.domain.time import is_midnight
@@ -174,6 +175,7 @@ class _Projection:
         self.positions = self.index("positions", "position_id")
         self.lots = self.index("lots", "lot_id")
         self.allocations = self.index("inventory_allocations", "allocation_id")
+        self.capitalized_postings = capitalized_postings(self.rows("fee_allocations"))
         self.lot_units: dict[tuple[str, str], BoundedRational] = {}
         self.lot_costs: dict[tuple[str, str], BoundedRational] = {}
         self.accounts = dict(policy.position_accounts)
@@ -300,6 +302,17 @@ class _Projection:
 
     def note(self, transaction: Row) -> tuple[date, str, list[str]]:
         identity = _string(transaction, "txn_id")
+        if transaction["event_kind"] == "corporate_action":
+            when = _date(transaction, f"date_{self.policy.date_role}")
+            return (
+                when,
+                identity,
+                [
+                    f'{when} custom "jbt-corporate-action" {_quoted(identity)}',
+                    *_metadata(transaction, ("entity_id", "txn_id", "event_kind")),
+                    *self.action_metadata(identity, when),
+                ],
+            )
         account = self.policy.note_accounts.get(identity)
         if account not in {*self.accounts.values(), *self.categories.values()}:
             raise BeancountProjectionError("note_account_required", identity)
@@ -472,10 +485,9 @@ class _Projection:
             return
         position = self.positions[position_id]
         posting_id = _string(posting, "posting_id")
-        if (
-            position["measurement_kind"] == "reference"
-            or position["inventory_method"] == "pooled"
-        ):
+        if position["inventory_method"] == "pooled":
+            raise BeancountProjectionError("pooled_inventory", posting_id)
+        if position["measurement_kind"] == "reference":
             raise BeancountProjectionError("unsupported_inventory", posting_id)
         if position["measurement_kind"] == "cost" and not changes:
             raise BeancountProjectionError("missing_inventory_changes", posting_id)
@@ -488,7 +500,7 @@ class _Projection:
         }
         bounds: dict[tuple[str, str], BoundedRational] = {}
         for posting in self.rows("postings"):
-            if posting["txn_id"] not in recognized:
+            if posting["txn_id"] not in recognized or not self.renders(posting):
                 continue
             key = (self.account(posting), _string(posting, "commodity_id"))
             bounds[key] = bounds.get(key, BoundedRational(0, 1, 0)).add(
@@ -496,6 +508,9 @@ class _Projection:
             )
         for (account, _), value in bounds.items():
             _decimal(value, account)
+
+    def renders(self, posting: Row) -> bool:
+        return posting["posting_id"] not in self.capitalized_postings
 
     def record_lot_change(
         self,
@@ -571,22 +586,24 @@ class _Projection:
         return metadata
 
     def validate_actions(self) -> None:
-        for action in self.rows("corporate_actions"):
+        actions = self.rows("corporate_actions")
+        if not actions:
+            return
+        transactions = {row["txn_id"] for row in self.rows("transactions")}
+        for action in actions:
             identity = _string(action, "action_id")
             if action["action_kind"] not in {
                 "split",
                 "reverse_split",
                 "spinoff",
+                "stock_dividend",
                 "return_of_capital",
                 "merger",
                 "redenomination",
                 "symbol_change",
             }:
                 raise BeancountProjectionError("unsupported_action_kind", identity)
-            if not any(
-                row["txn_id"] == action["txn_id"] and row["event_state"] == "recognized"
-                for row in self.rows("transactions")
-            ):
+            if action["txn_id"] not in transactions:
                 raise BeancountProjectionError("unmatched_action", identity)
 
     def cost_postings(
@@ -670,9 +687,13 @@ class _Projection:
 
     def transaction(self, transaction: Row) -> tuple[date, str, list[str]]:
         txn_id = _string(transaction, "txn_id")
+        economic_legs = self.related("postings", "txn_id", txn_id)
         postings = sorted(
-            self.related("postings", "txn_id", txn_id),
+            (row for row in economic_legs if self.renders(row)),
             key=lambda row: _string(row, "posting_id"),
+        )
+        capitalized = sorted(
+            _string(row, "posting_id") for row in economic_legs if not self.renders(row)
         )
         if not postings:
             raise BeancountProjectionError("no_financial_postings", txn_id)
@@ -714,6 +735,13 @@ class _Projection:
             *self.link_metadata(txn_id),
             *self.action_metadata(txn_id, event_date),
         ]
+        if capitalized:
+            lines.extend(
+                _metadata(
+                    {"capitalized_fee_posting_ids": capitalized},
+                    ("capitalized_fee_posting_ids",),
+                )
+            )
         for posting in postings:
             lines.extend(self.posting(posting))
         self.check_weights(postings, txn_id)
@@ -765,6 +793,16 @@ class _Projection:
                     currency, BoundedRational(0, 1, 0)
                 ).add(_absolute(amount))
         if any(value.numerator for value in totals.values()):
+            if any(
+                action["action_kind"] in {"split", "reverse_split"}
+                for action in self.related("corporate_actions", "txn_id", txn_id)
+            ) and any(
+                posting["position_id"] is not None
+                and self.positions[_string(posting, "position_id")]["measurement_kind"]
+                == "quantity"
+                for posting in postings
+            ):
+                raise BeancountProjectionError("quantity_split_requires_cost", txn_id)
             raise BeancountProjectionError("unbalanced_weights", txn_id)
         for value in absolute.values():
             _decimal(value, txn_id)

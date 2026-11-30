@@ -606,7 +606,9 @@ def _event(  # noqa: PLR0913 - selected identity, source facts, and participatio
         identity,
         occurrence,
         movement.when,
-        EventKind.TRANSACTION,
+        EventKind.CORPORATE_ACTION
+        if movement.action is not None
+        else EventKind.TRANSACTION,
         EventState.RETRACTED if retracted else movement.state,
         ReviewState.UNREVIEWED,
         movement.payee,
@@ -622,6 +624,7 @@ def _event(  # noqa: PLR0913 - selected identity, source facts, and participatio
             if role.value in DATE_ROLES or role == TimeRole.INITIATED
         ),
         description=movement.description,
+        action=movement.action,
     ), findings
 
 
@@ -645,6 +648,21 @@ def _bound_facts(inputs: Inputs, movement: Movement) -> tuple:
             for leg in legs
         ),
     )
+
+
+def _action_companion(
+    inputs: Inputs, action: Movement, companions: list[Movement]
+) -> Movement | None:
+    if not companions:
+        return action
+    if (
+        action.source_key is None
+        or any(m.when != action.when or m.state != action.state for m in companions)
+        or len({_bound_facts(inputs, m) for m in companions}) != 1
+        or (action.legs and action.legs != companions[0].legs)
+    ):
+        return None
+    return replace(action, legs=companions[0].legs)
 
 
 def _authority_findings(inputs: Inputs) -> list[Finding]:
@@ -726,7 +744,9 @@ def resolve_sources(
         recognized = [m for m in preferred if m.state == EventState.RECOGNIZED]
         preferred = recognized or preferred
         blocked = identity in inputs.blocked
-        if len({_bound_facts(inputs, m) for m in preferred}) > 1:
+        actions = [m for m in preferred if m.action is not None]
+        primary = actions or preferred
+        if len({_bound_facts(inputs, m) for m in primary}) > 1:
             findings.append(
                 Finding(
                     FindingCode.AUTHORITY
@@ -741,7 +761,12 @@ def resolve_sources(
         if identity in overlaps:
             findings.append(Finding(FindingCode.OVERLAP, identity, blocking=True))
             blocked = True
-        selected = min(preferred or movements, key=lambda m: m.source_record.value)
+        selected = min(primary or movements, key=lambda m: m.source_record.value)
+        companions = [m for m in preferred if m.action is None] if actions else []
+        combined = _action_companion(inputs, selected, companions)
+        if combined is None:
+            findings.append(Finding(FindingCode.ACTION_UNITS, identity, blocking=True))
+            blocked = True
         support = tuple(
             Support(
                 m.source_record,
@@ -750,7 +775,8 @@ def resolve_sources(
                     SupportKind.SELECTED
                     if m == selected
                     else SupportKind.CONFIRMING
-                    if _bound_facts(inputs, m) == _bound_facts(inputs, selected)
+                    if m in companions
+                    or _bound_facts(inputs, m) == _bound_facts(inputs, selected)
                     else SupportKind.ECLIPSED,
                 ),
             )
@@ -760,10 +786,12 @@ def resolve_sources(
             inputs,
             identity,
             members[selected.source_record],
-            selected,
+            combined or selected,
             support,
             retracted=not live,
         )
+        if companions and not selected.legs and combined is not None:
+            event = replace(event, action_movement_source=companions[0].source_record)
         findings.extend(binding_findings)
         scopes = {
             identity,
