@@ -34,14 +34,14 @@ from jbt.storage.local import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
 
 
 @contextmanager
-def _attempts(root: Path, lock: WriterLock | None = None) -> Iterator[int]:
+def _attempts(root: Path, lock: WriterLock | None = None) -> Generator[int]:
     owned = lock is None
     parent = _open_directory(root) if owned else _require_lock(root, lock)
     directory = None

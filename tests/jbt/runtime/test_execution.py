@@ -40,12 +40,10 @@ class Distribution(metadata.Distribution):
         self.direct_url = direct_url
         self.metadata_reads = 0
 
-    @property
-    def metadata(self) -> Message:
-        self.metadata_reads += 1
-        return self.fields
-
     def read_text(self, filename: str) -> str | None:
+        if filename == "METADATA":
+            self.metadata_reads += 1
+            return "".join(f"{key}: {value}\n" for key, value in self.fields.items())
         assert filename == "direct_url.json"
         return self.direct_url
 
