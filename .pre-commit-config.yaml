@@ -19,7 +19,7 @@ repos:
         files: ".*\\.md$"
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 81f5f4cd875cc74ecfdfae601ae47d3fd200ad8d  # frozen: 0.13.10
+    rev: 0948b7db0bf782a0cf57e1f3ddf12a9a05ef6d40  # frozen: 0.13.12
     hooks:
       - id: uv-lock
 
@@ -49,7 +49,7 @@ repos:
         stages: [commit-msg]
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: d417594e79e318c91a554e907f6dafdbea7e3268  # frozen: v0.0.112
+    rev: 4f95673fcf4d78d223a13c134eb6b1a4415ff877  # frozen: v1.1.0
     hooks:
       - id: ty
         args: [--locked]
