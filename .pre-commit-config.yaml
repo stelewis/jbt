@@ -12,19 +12,19 @@ repos:
       - id: check-added-large-files
 
   - repo: https://github.com/streetsidesoftware/cspell-cli
-    rev: 30de585c7ffa37640fa93b739f9cb442bbaad235  # frozen: v10.5.0
+    rev: 511d45e2dfb5339e0f29567751f0e5aca69336ae  # frozen: v10.7.0
     hooks:
       - id: cspell
         language_version: 22.18.0
         files: ".*\\.md$"
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 81f5f4cd875cc74ecfdfae601ae47d3fd200ad8d  # frozen: 0.13.10
+    rev: e32018497cb0b7ec9adbd7af761607d0d29ed4c0  # frozen: 0.13.14
     hooks:
       - id: uv-lock
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
+    rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4  # frozen: v0.17.7
     hooks:
       - id: ruff-format
       - id: ruff-check
@@ -49,7 +49,7 @@ repos:
         stages: [commit-msg]
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: d417594e79e318c91a554e907f6dafdbea7e3268  # frozen: v0.0.112
+    rev: ea59141dc67af79cd17c920e5f145b706af5442e  # frozen: v1.4.0
     hooks:
       - id: ty
         args: [--locked]
