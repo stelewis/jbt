@@ -16,7 +16,7 @@ The checked-out commit is the release source. Neither uncommitted files nor a la
 
 The release build job runs the ordinary quality gates against the exact tagged checkout, then runs `uv build --no-sources`. This builds the source distribution and builds the wheel from it. The packaging backend owns archive construction; no separate archive comparison is needed.
 
-The installed smoke test provisions that wheel and a synthetic external importer in an isolated `uv tool` environment. A single build outside the checkout proves the console entry point, packaged resources, built-in and external importer discovery, and the wheel's release identity. Ordinary tests own financial expectations, cache behavior, and recovery. The importer interface remains [experimental pending interpreter qualification](../../plans/delivery.md#interpreter-qualification-separate-release-readiness-gate).
+The installed smoke test provisions that wheel and a synthetic external importer in an isolated `uv tool` environment. Authoring, building and replaying one record outside the checkout prove the console entry point, packaged resources, built-in and external importer discovery, and the wheel's release identity. Ordinary tests own detailed financial expectations, deterministic publication, and recovery failures. The importer interface remains [experimental pending interpreter qualification](../../plans/delivery.md#interpreter-qualification-separate-release-readiness-gate).
 
 To check packaging locally, build from the intended checkout into an empty output directory and test its wheel:
 

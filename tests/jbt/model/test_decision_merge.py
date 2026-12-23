@@ -3,12 +3,11 @@ from datetime import date
 
 import pytest
 
-from jbt.artifacts.attempt import review_boundary, write_target
+from jbt.artifacts.review_targets import review_boundary, write_target
+from jbt.domain.assignments import EventTextAssignment, EventTextField
 from jbt.domain.decisions import (
     AssignBody,
     EventReviewRef,
-    EventTextAssignment,
-    EventTextField,
     IdentityBody,
     IdentityMode,
     ReviewBasisRef,
@@ -29,24 +28,16 @@ from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, FactKind
 from jbt.domain.review import compound_target
 from jbt.domain.time import TimeRole
-from jbt.model.corrections import Decision, targets
 from jbt.model.corrections import fold as enrich_fold
 from jbt.model.decision_merge import fold, native_targets
-from jbt.model.quantity import (
-    Binding,
-    FindingCode,
-    Inputs,
-    Movement,
-    Position,
-    SourceLeg,
-    Statement,
-    StatementPart,
-    Symbol,
-    Validity,
-    enrich,
-    event_dates,
-    merge,
-)
+from jbt.model.enrichment import enrich
+from jbt.model.events import event_dates
+from jbt.model.evidence import Movement, SourceLeg, Statement, StatementPart
+from jbt.model.findings import FindingCode
+from jbt.model.merge import merge
+from jbt.model.policy import Binding, Position, Symbol, Validity
+from jbt.model.resolution import Inputs
+from jbt.model.review import Decision, targets
 
 ENTITY = EntityId("synthetic")
 FEED = SemanticKey("feed")

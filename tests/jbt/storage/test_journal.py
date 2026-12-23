@@ -18,17 +18,14 @@ from jbt.domain.journal import (
     encode_head,
     entry_digest,
 )
+from jbt.storage.errors import StorageCode, StorageError
 from jbt.storage.journal import (
     append_journal,
     initialize_journal,
     read_journal,
 )
-from jbt.storage.local import (
-    StorageCode,
-    StorageError,
-    put_retained,
-    writer_lock,
-)
+from jbt.storage.lock import writer_lock
+from jbt.storage.retained import put_retained
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,7 +37,7 @@ EMPTY = JournalHead(0, None)
 
 def _start(root: Path) -> None:
     with writer_lock(root) as lock:
-        assert initialize_journal(root, lock=lock) == EMPTY
+        initialize_journal(root, lock=lock)
         assert put_retained(root, BODY, lock=lock) == BODY_DIGEST
 
 
@@ -61,16 +58,14 @@ def _record(head: JournalHead, key: str = "decision") -> JournalEntry:
 
 def _append(root: Path, entry: JournalEntry, head: JournalHead) -> JournalHead:
     with writer_lock(root) as lock:
-        return append_journal(
-            root, entry, expected_head=head, retained_heads=(head,), lock=lock
-        )
+        return append_journal(root, entry, expected_head=head, lock=lock)
 
 
 def _entry_path(root: Path, sequence: int) -> Path:
     return root / "journal" / "entries" / f"{sequence:019d}.json"
 
 
-def test_history_preserves_positions_seals_and_historical_selection(
+def test_history_preserves_positions_and_seals(
     tmp_path: Path,
 ) -> None:
     _start(tmp_path)
@@ -90,7 +85,7 @@ def test_history_preserves_positions_seals_and_historical_selection(
         payload_digest=digest,
     )
     third = _append(tmp_path, supersede, second)
-    selection = read_journal(tmp_path, head=None, retained_heads=(first, second, third))
+    selection = read_journal(tmp_path)
     assert selection.committed_entries == (a, b, supersede)
     assert [
         (item.entry.sequence, item.logical_position)
@@ -105,62 +100,82 @@ def test_history_preserves_positions_seals_and_historical_selection(
         payload_digest=None,
     )
     fourth = _append(tmp_path, retract, third)
-    live = read_journal(tmp_path, head=None, retained_heads=(first, third))
+    live = read_journal(tmp_path)
     assert live.head == fourth
     assert tuple(item.entry for item in live.active_decisions) == (b,)
-    pinned = read_journal(tmp_path, head=first, retained_heads=(first,))
-    assert pinned.committed_entries == (a,)
-    assert pinned.unselected_entries == (b, supersede, retract)
     assert _entry_path(tmp_path, 1).read_bytes() == encode_entry(a)
     assert (tmp_path / "inputs" / BODY_DIGEST).read_bytes() == BODY
     assert (tmp_path / "inputs" / digest).read_bytes() == replacement_body
-    # Pinned replay does not even open a damaged ambient live head.
-    (tmp_path / "journal" / "head.json").write_bytes(b"damaged live head")
-    assert read_journal(tmp_path, head=first, retained_heads=()).head == first
-    with pytest.raises(StorageError, match=r"corrupt: journal\.head"):
-        read_journal(tmp_path, head=None, retained_heads=())
 
 
 def test_initialization_is_durable_idempotent_and_never_resets(
     tmp_path: Path,
 ) -> None:
     _start(tmp_path)
+    journal = tmp_path / "journal"
+    head = journal / "head.json"
+    abandoned = journal / (".tmp-" + "0" * 32)
+    abandoned.hardlink_to(head)
+    head_inode = head.stat().st_ino
     with writer_lock(tmp_path) as lock:
-        assert initialize_journal(tmp_path, lock=lock) == EMPTY
-    assert read_journal(tmp_path, head=None, retained_heads=()).head == EMPTY
-    first = _append(tmp_path, _record(EMPTY), EMPTY)
-    with writer_lock(tmp_path) as lock, pytest.raises(StorageError, match="corrupt"):
         initialize_journal(tmp_path, lock=lock)
-    assert read_journal(tmp_path, head=None, retained_heads=()).head == first
+    assert not abandoned.exists()
+    assert head.stat().st_ino == head_inode
+    assert read_journal(tmp_path).head == EMPTY
+    first = _append(tmp_path, _record(EMPTY), EMPTY)
+    with writer_lock(tmp_path) as lock, pytest.raises(StorageError, match="inventory"):
+        initialize_journal(tmp_path, lock=lock)
+    assert read_journal(tmp_path).head == first
+
+
+def test_initialization_recovers_unlinked_staging_but_refuses_unknown_files(
+    tmp_path: Path,
+) -> None:
+    journal = tmp_path / "journal"
+    journal.mkdir()
+    abandoned = journal / (".tmp-" + "0" * 32)
+    prefix = encode_head(EMPTY)[:16]
+    abandoned.write_bytes(prefix)
+    unrelated = journal / (".tmp-" + "1" * 32)
+    unrelated.write_bytes(b"unrelated")
+    with writer_lock(tmp_path) as lock:
+        with pytest.raises(StorageError, match="inventory"):
+            initialize_journal(tmp_path, lock=lock)
+        assert abandoned.read_bytes() == prefix
+        assert unrelated.read_bytes() == b"unrelated"
+        assert not (journal / "head.json").exists()
+        unrelated.unlink()
+        initialize_journal(tmp_path, lock=lock)
+    assert not abandoned.exists()
+    assert read_journal(tmp_path).head == EMPTY
 
 
 def test_uninitialized_store_is_not_an_empty_success(tmp_path: Path) -> None:
     with pytest.raises(StorageError, match="missing: journal"):
-        read_journal(tmp_path, head=None, retained_heads=())
+        read_journal(tmp_path)
 
 
 def test_initialization_cannot_turn_a_lost_commit_head_into_empty_history(
     tmp_path: Path,
 ) -> None:
     _start(tmp_path)
-    first = _append(tmp_path, _record(EMPTY), EMPTY)
+    _append(tmp_path, _record(EMPTY), EMPTY)
     head_path = tmp_path / "journal" / "head.json"
     head_path.unlink()
-    with writer_lock(tmp_path) as lock, pytest.raises(StorageError, match="missing"):
+    with writer_lock(tmp_path) as lock, pytest.raises(StorageError, match="inventory"):
         initialize_journal(tmp_path, lock=lock)
     assert not head_path.exists()
-    assert read_journal(tmp_path, head=first, retained_heads=(first,)).head == first
 
 
-def test_initialization_preserves_an_orphan_under_its_known_empty_head(
+def test_initialization_refuses_an_orphan_under_its_known_empty_head(
     tmp_path: Path,
 ) -> None:
     _start(tmp_path)
     orphan = _record(EMPTY)
     _entry_path(tmp_path, 1).write_bytes(encode_entry(orphan))
-    with writer_lock(tmp_path) as lock:
-        assert initialize_journal(tmp_path, lock=lock) == EMPTY
-    selection = read_journal(tmp_path, head=None, retained_heads=())
+    with writer_lock(tmp_path) as lock, pytest.raises(StorageError, match="inventory"):
+        initialize_journal(tmp_path, lock=lock)
+    selection = read_journal(tmp_path)
     assert selection.committed_entries == ()
     assert selection.unselected_entries == (orphan,)
 
@@ -186,47 +201,9 @@ def test_uncertain_initial_head_installation_is_safely_retryable(
             ):
                 initialize_journal(tmp_path, lock=lock)
         installed_inode = (journal / "head.json").stat().st_ino
-        assert initialize_journal(tmp_path, lock=lock) == EMPTY
+        initialize_journal(tmp_path, lock=lock)
         assert (journal / "head.json").stat().st_ino == installed_inode
-    assert read_journal(tmp_path, head=None, retained_heads=()).head == EMPTY
-
-
-def test_two_retained_heads_detect_valid_rollback_and_truncation(
-    tmp_path: Path,
-) -> None:
-    _start(tmp_path)
-    first = _append(tmp_path, _record(EMPTY, "a"), EMPTY)
-    second = _append(tmp_path, _record(first, "b"), first)
-    third = _append(tmp_path, _record(second, "c"), second)
-    _entry_path(tmp_path, 3).unlink()
-    (tmp_path / "journal" / "head.json").write_bytes(encode_head(second))
-    with pytest.raises(JournalError, match="retained_head_extension_required"):
-        read_journal(tmp_path, head=None, retained_heads=(first, third))
-    assert read_journal(tmp_path, head=first, retained_heads=(first,)).head == first
-
-
-def test_retained_seal_rejects_a_consistently_rewritten_chain(tmp_path: Path) -> None:
-    _start(tmp_path)
-    original = _record(EMPTY)
-    retained = _append(tmp_path, original, EMPTY)
-    edited = replace(original, reason="rewritten")
-    edited_head = JournalHead(1, entry_digest(edited))
-    _entry_path(tmp_path, 1).write_bytes(encode_entry(edited))
-    (tmp_path / "journal" / "head.json").write_bytes(encode_head(edited_head))
-    with pytest.raises(JournalError, match="head_digest_mismatch"):
-        read_journal(tmp_path, head=None, retained_heads=(EMPTY, retained))
-    with (
-        writer_lock(tmp_path) as lock,
-        pytest.raises(JournalError, match="head_digest_mismatch"),
-    ):
-        append_journal(
-            tmp_path,
-            _record(edited_head, "later"),
-            expected_head=edited_head,
-            retained_heads=(retained,),
-            lock=lock,
-        )
-    assert not _entry_path(tmp_path, 2).exists()
+    assert read_journal(tmp_path).head == EMPTY
 
 
 def test_orphan_is_explicit_and_only_its_exact_retry_can_commit(
@@ -235,7 +212,9 @@ def test_orphan_is_explicit_and_only_its_exact_retry_can_commit(
     _start(tmp_path)
     orphan = _record(EMPTY)
     _entry_path(tmp_path, 1).write_bytes(encode_entry(orphan))
-    selection = read_journal(tmp_path, head=None, retained_heads=())
+    # A crash before linking an entry leaves only its staging file.
+    _entry_path(tmp_path, 1).with_name(".tmp-" + "0" * 32).write_bytes(b"{")
+    selection = read_journal(tmp_path)
     assert selection.committed_entries == selection.active_decisions == ()
     assert selection.unselected_entries == (orphan,)
     with pytest.raises(StorageError, match=r"conflict: journal\.suffix"):
@@ -244,7 +223,7 @@ def test_orphan_is_explicit_and_only_its_exact_retry_can_commit(
     first = _append(tmp_path, orphan, EMPTY)
     assert first == JournalHead(1, entry_digest(orphan))
     assert _append(tmp_path, orphan, EMPTY) == first
-    assert read_journal(tmp_path, head=None, retained_heads=()).unselected_entries == ()
+    assert read_journal(tmp_path).unselected_entries == ()
 
 
 def test_retry_does_not_promote_or_delete_additional_suffix(tmp_path: Path) -> None:
@@ -256,7 +235,7 @@ def test_retry_does_not_promote_or_delete_additional_suffix(tmp_path: Path) -> N
     _entry_path(tmp_path, 2).write_bytes(encode_entry(later))
     with pytest.raises(StorageError, match=r"conflict: journal\.suffix"):
         _append(tmp_path, entry, EMPTY)
-    assert read_journal(tmp_path, head=None, retained_heads=()).unselected_entries == (
+    assert read_journal(tmp_path).unselected_entries == (
         entry,
         later,
     )
@@ -313,7 +292,7 @@ def test_opened_canonical_headers_and_chain_are_verified(
         case _:
             pytest.fail("unknown damage")
     with pytest.raises((StorageError, JournalError)):
-        read_journal(tmp_path, head=None, retained_heads=())
+        read_journal(tmp_path)
 
 
 @pytest.mark.parametrize("damage", ["missing", "edited"])
@@ -339,7 +318,7 @@ def test_every_selected_body_is_retained_and_sealed(
     else:
         body.write_bytes(b"modified")
     with pytest.raises(StorageError, match=r"missing|corrupt"):
-        read_journal(tmp_path, head=None, retained_heads=())
+        read_journal(tmp_path)
 
 
 @pytest.mark.parametrize("damage", ["missing", "edited"])
@@ -356,7 +335,7 @@ def test_append_requires_body_before_installing_entry(
     with pytest.raises(StorageError, match=r"missing|corrupt"):
         _append(tmp_path, _record(EMPTY), EMPTY)
     assert not _entry_path(tmp_path, 1).exists()
-    assert read_journal(tmp_path, head=None, retained_heads=()).head == EMPTY
+    assert read_journal(tmp_path).head == EMPTY
 
 
 def test_stale_expected_head_and_structurally_invalid_append_fail(
@@ -391,15 +370,22 @@ def test_writer_exclusion_and_expired_token_gate_append(tmp_path: Path) -> None:
             tmp_path,
             _record(EMPTY),
             expected_head=EMPTY,
-            retained_heads=(),
             lock=lock,
         )
     with pytest.raises(StorageError, match="lock_required"):
         initialize_journal(tmp_path, lock=lock)
 
 
-@pytest.mark.parametrize("target", ["journal", "entries", "head", "entry", "body"])
-@pytest.mark.parametrize("replacement", ["symlink", "nonregular"])
+@pytest.mark.parametrize(
+    ("target", "replacement"),
+    [
+        ("journal", "symlink"),
+        ("entries", "nonregular"),
+        ("head", "symlink"),
+        ("entry", "nonregular"),
+        ("body", "symlink"),
+    ],
+)
 def test_paths_refuse_symlinks_and_nonregular_files(
     tmp_path: Path,
     target: str,
@@ -424,7 +410,7 @@ def test_paths_refuse_symlinks_and_nonregular_files(
     else:
         os.mkfifo(path)
     with pytest.raises(StorageError, match="path"):
-        read_journal(tmp_path, head=None, retained_heads=(first,))
+        read_journal(tmp_path)
     with pytest.raises(StorageError, match="path"):
         _append(tmp_path, _record(first, "other"), first)
 
@@ -438,13 +424,17 @@ def test_entry_sync_failure_never_advances_head(
     _start(tmp_path)
     entry = _record(EMPTY)
     directory_inode = (tmp_path / "journal" / "entries").stat().st_ino
+    retained = tmp_path / "inputs" / entry_digest(entry)
     body_inode = (tmp_path / "inputs" / BODY_DIGEST).stat().st_ino
     real_sync = os.fsync
 
     def fail_sync(fd: int) -> None:
         info = os.fstat(fd)
         if (phase == "directory" and info.st_ino == directory_inode) or (
-            phase == "file" and stat.S_ISREG(info.st_mode) and info.st_ino != body_inode
+            phase == "file"
+            and stat.S_ISREG(info.st_mode)
+            and retained.exists()
+            and info.st_ino not in {body_inode, retained.stat().st_ino}
         ):
             raise OSError(errno.EIO, "synthetic sync failure")
         real_sync(fd)
@@ -453,7 +443,7 @@ def test_entry_sync_failure_never_advances_head(
         patch.setattr(os, "fsync", fail_sync)
         with pytest.raises(StorageError):
             _append(tmp_path, entry, EMPTY)
-    selection = read_journal(tmp_path, head=None, retained_heads=())
+    selection = read_journal(tmp_path)
     assert selection.head == EMPTY
     assert selection.committed_entries == ()
     assert selection.unselected_entries == (() if phase == "file" else (entry,))
@@ -487,7 +477,7 @@ def test_prerequisite_sync_failure_never_advances_head(
         patch.setattr(os, "fsync", fail_sync)
         with pytest.raises(StorageError):
             _append(tmp_path, entry, EMPTY)
-    selection = read_journal(tmp_path, head=None, retained_heads=())
+    selection = read_journal(tmp_path)
     assert selection.head == EMPTY
     assert selection.unselected_entries == (() if phase == "payload" else (entry,))
     assert _append(tmp_path, entry, EMPTY) == JournalHead(1, entry_digest(entry))
@@ -515,6 +505,10 @@ def test_head_failure_is_explicitly_uncertain_and_exact_retry_is_safe(
         dst_dir_fd: int,
     ) -> None:
         nonlocal replaced
+        assert first.entry_digest is not None
+        assert (tmp_path / "inputs" / first.entry_digest).read_bytes() == encode_entry(
+            entry
+        )
         if phase == "replace_before":
             raise OSError(errno.EIO, "synthetic replace failure")
         real_replace(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
@@ -534,7 +528,7 @@ def test_head_failure_is_explicitly_uncertain_and_exact_retry_is_safe(
             _append(tmp_path, entry, EMPTY)
         assert failure.value.code is StorageCode.UNCERTAIN
         assert failure.value.location == "journal.head"
-    selection = read_journal(tmp_path, head=None, retained_heads=())
+    selection = read_journal(tmp_path)
     assert selection.head == (EMPTY if phase == "replace_before" else first)
     assert selection.unselected_entries == (
         (entry,) if phase == "replace_before" else ()
@@ -542,7 +536,7 @@ def test_head_failure_is_explicitly_uncertain_and_exact_retry_is_safe(
     installed_inode = _entry_path(tmp_path, 1).stat().st_ino
     assert _append(tmp_path, entry, EMPTY) == first
     assert _entry_path(tmp_path, 1).stat().st_ino == installed_inode
-    assert read_journal(tmp_path, head=None, retained_heads=()).head == first
+    assert read_journal(tmp_path).head == first
 
 
 def test_already_committed_retry_requires_fresh_durability_acknowledgement(
@@ -563,7 +557,7 @@ def test_already_committed_retry_requires_fresh_durability_acknowledgement(
         patch.setattr(os, "fsync", fail_sync)
         with pytest.raises(StorageError, match=r"uncertain: journal\.head"):
             _append(tmp_path, entry, EMPTY)
-    assert read_journal(tmp_path, head=None, retained_heads=()).head == first
+    assert read_journal(tmp_path).head == first
     assert _append(tmp_path, entry, EMPTY) == first
 
 
@@ -587,7 +581,7 @@ def test_live_reader_samples_head_before_a_concurrent_append(
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "listdir", append_during_list)
-        selection = read_journal(tmp_path, head=None, retained_heads=(first,))
+        selection = read_journal(tmp_path)
     assert selection.head == first
     assert selection.committed_entries == (a,)
     assert selection.unselected_entries == (b,)

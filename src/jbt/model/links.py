@@ -1,6 +1,4 @@
-"""Guarded transfer structure and evidence relations after enrichment."""
-
-from __future__ import annotations
+"""Link-stage decisions: transfer structure and evidence relations."""
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -13,42 +11,33 @@ from jbt.domain.decisions import (
     TransferBody,
     structural_references,
 )
-from jbt.domain.guards import (
-    Guard,
-    GuardField,
-    GuardOutcome,
-    GuardReference,
-    GuardTarget,
-    evaluate_guard,
-    projection_digest,
-)
-from jbt.domain.identity import child_id
-from jbt.domain.ids import RecordKind, SemanticKey
+from jbt.domain.guards import GuardField, GuardOutcome, GuardReference, GuardTarget
+from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import PostingRole
-from jbt.domain.quantity import EventState, LegKind, equal, total
-from jbt.domain.review import compound_candidates, compound_references
-from jbt.domain.rules import RuleField
-from jbt.model.corrections import Decision, Fold, Receipt, targets, update_inventory
-from jbt.model.quantity import (
-    Event,
-    EventKind,
-    Finding,
-    FindingCode,
-    Inputs,
-    Leg,
-    Link,
-    LinkKind,
-    LinkMember,
-    MemberKind,
-    MemberRole,
-    PositionPurpose,
-    Resolution,
-    ResolutionStatus,
+from jbt.domain.quantity import (
+    EventState,
+    LegKind,
+    equal,
+    is_negative,
+    is_positive,
+    total,
 )
+from jbt.domain.review import compound_references
+from jbt.domain.rules import RuleField
+from jbt.model.events import EventKind
+from jbt.model.findings import Finding, FindingCode
+from jbt.model.policy import PositionPurpose
+from jbt.model.resolution import Link, LinkKind, LinkMember, MemberKind, MemberRole
+from jbt.model.review import Fold, Receipt, ReviewInventory, evaluate_members, targets
 from jbt.model.rules import AssignmentOutcome
 
 if TYPE_CHECKING:
     from jbt.domain.ids import EntityId, RecordId
+    from jbt.model.events import Event, Leg
+    from jbt.model.resolution import Inputs, Resolution
+    from jbt.model.review import Decision, Restore
+
+_LINK_BODIES = (TransferBody, DocumentLinkBody, LifecycleLinkBody, ActionSettlementBody)
 
 
 class _InvalidLinkError(ValueError):
@@ -65,8 +54,8 @@ def document_targets(
         GuardTarget(
             GuardReference(entity, SemanticKey("review_documents"), (digest,)),
             (
-                GuardField("archive_only", "boolean", False, True),  # noqa: FBT003
-                GuardField("blob_digest", "string", False, digest),  # noqa: FBT003
+                GuardField("archive_only", "boolean", nullable=False, value=True),
+                GuardField("blob_digest", "string", nullable=False, value=digest),
             ),
             active=True,
         )
@@ -74,15 +63,11 @@ def document_targets(
     )
 
 
-def _leg_id(event: Event, leg: Leg) -> RecordId:
-    return child_id(event.identity, RecordKind.LEG, leg.key)
-
-
 def _transfer_members(
     resolution: Resolution, body: TransferBody
 ) -> tuple[tuple[Event, Leg], ...]:
     locations = {
-        _leg_id(event, leg): (event, leg)
+        event.leg_id(leg): (event, leg)
         for event in resolution.events
         for leg in event.legs
     }
@@ -91,6 +76,7 @@ def _transfer_members(
     if any(leg.transfer is not None for _, leg in selected):
         raise _InvalidLinkError(FindingCode.TRANSFER_OWNERSHIP)
     for member, (event, leg) in zip(members, selected, strict=True):
+        outward = member in body.outgoing
         if (
             event.state != EventState.RECOGNIZED
             or event.kind != EventKind.TRANSACTION
@@ -98,19 +84,17 @@ def _transfer_members(
             or leg.source_leg is not None
             or leg.commodity != body.commodity
             or leg.account is None
-            or (
-                int(leg.amount.coefficient) >= 0
-                if member in body.outgoing
-                else int(leg.amount.coefficient) <= 0
-            )
+            or not (is_negative if outward else is_positive)(leg.amount)
         ):
             raise _InvalidLinkError(FindingCode.TRANSFER_INVALID)
     if body.outgoing and body.incoming:
         if not equal(total(leg.amount for _, leg in selected), total(())):
             raise _InvalidLinkError(FindingCode.TRANSFER_INVALID)
-        outgoing_accounts = {locations[member][1].account for member in body.outgoing}
-        incoming_accounts = {locations[member][1].account for member in body.incoming}
-        if outgoing_accounts & incoming_accounts:
+        accounts = tuple(
+            {locations[member][1].account for member in side}
+            for side in (body.outgoing, body.incoming)
+        )
+        if accounts[0] & accounts[1]:
             raise _InvalidLinkError(FindingCode.TRANSFER_INVALID)
     return selected
 
@@ -118,6 +102,7 @@ def _transfer_members(
 def _transit(
     inputs: Inputs, event: Event, leg: Leg, decision: Decision
 ) -> tuple[Leg, Leg]:
+    """Turn the leg's balancing boundary into its transit position posting."""
     balancing = tuple(
         candidate for candidate in event.legs if candidate.source_leg == leg.key
     )
@@ -157,38 +142,27 @@ def _transit(
     )
 
 
-def _transfer(inputs: Inputs, resolution: Resolution, decision: Decision) -> Resolution:
-    body, entry = decision.body, decision.entry
-    if not isinstance(body, TransferBody):
-        message = "transfer_body_required"
-        raise TypeError(message)
-    selected = _transfer_members(resolution, body)
-    replacements: dict[RecordId, Event] = {}
-    findings = list(resolution.findings)
+def _transfer(
+    inputs: Inputs, resolution: Resolution, decision: Decision, body: TransferBody
+) -> Resolution:
+    entry = decision.entry
+    events: dict[RecordId, Event] = {}
     shadowed: set[RecordId] = set()
-    for original, leg in selected:
-        event = replacements.get(original.identity, original)
+    for original, leg in _transfer_members(resolution, body):
+        event = events.get(original.identity, original)
         boundary, transit = _transit(inputs, event, leg, decision)
         shadowed.update(boundary.rules)
         marked = replace(leg, transfer=entry.revision_id, transfer_key=entry.key)
-        replacements[event.identity] = replace(
+        replacements = {leg.key: marked, boundary.key: transit}
+        events[event.identity] = replace(
             event,
             legs=tuple(
-                marked
-                if candidate.key == leg.key
-                else transit
-                if candidate.key == boundary.key
-                else candidate
-                for candidate in event.legs
+                replacements.get(candidate.key, candidate) for candidate in event.legs
             ),
         )
-    findings.extend(
-        Finding(FindingCode.RULE_SHADOWED, rule, blocking=False)
-        for rule in sorted(shadowed, key=lambda rule: rule.value)
-    )
     transferred = {
-        _leg_id(event, leg)
-        for event in replacements.values()
+        event.leg_id(leg)
+        for event in events.values()
         for leg in event.legs
         if leg.source_leg is not None and leg.transfer_key == entry.key
     }
@@ -208,118 +182,105 @@ def _transfer(inputs: Inputs, resolution: Resolution, decision: Decision) -> Res
     )
     links = resolution.links
     if body.outgoing and body.incoming:
-        links = (
-            *links,
-            Link(
-                entry.key,
-                LinkKind.TRANSFER,
-                tuple(
-                    LinkMember(role, MemberKind.POSTING, member)
-                    for role, side in (
-                        (MemberRole.OUTGOING, body.outgoing),
-                        (MemberRole.INCOMING, body.incoming),
-                    )
-                    for member in side
-                ),
-                entry.revision_id,
-            ),
+        members = tuple(
+            LinkMember(role, MemberKind.POSTING, member)
+            for role, side in (
+                (MemberRole.OUTGOING, body.outgoing),
+                (MemberRole.INCOMING, body.incoming),
+            )
+            for member in side
         )
+        link = Link(entry.key, LinkKind.TRANSFER, members, entry.revision_id)
+        links = (*links, link)
     return replace(
-        resolution,
-        determinations=tuple(
-            replace(determination, event=replacements[determination.identity])
-            if determination.identity in replacements
-            else determination
-            for determination in resolution.determinations
+        resolution.with_events(events).with_findings(
+            *(
+                Finding(FindingCode.RULE_SHADOWED, rule, blocking=False)
+                for rule in sorted(shadowed, key=lambda rule: rule.value)
+            )
         ),
-        findings=tuple(findings),
         rules=rules,
         links=links,
     )
 
 
-def _link(resolution: Resolution, decision: Decision) -> Resolution:
-    body, entry = decision.body, decision.entry
+def _document_members(body: DocumentLinkBody) -> tuple[LinkKind, list[LinkMember]]:
+    subject = body.target
+    member = (
+        LinkMember(MemberRole.SUBJECT, MemberKind.TRANSACTION, subject.event)
+        if isinstance(subject, EventReviewRef)
+        else LinkMember(MemberRole.SUBJECT, MemberKind.POSTING, subject.leg)
+    )
+    return LinkKind.DOCUMENT, [
+        member,
+        *(
+            LinkMember(MemberRole.EVIDENCE, MemberKind.BLOB, digest)
+            for digest in body.documents
+        ),
+    ]
+
+
+def _settlement_members(
+    events: dict[RecordId, Event], body: ActionSettlementBody
+) -> tuple[LinkKind, list[LinkMember]]:
+    action = events[body.action.event]
+    if (
+        action.kind != EventKind.CORPORATE_ACTION
+        or action.state != EventState.RECOGNIZED
+    ):
+        raise _InvalidLinkError(FindingCode.ACTION_SETTLEMENT)
+    return LinkKind.ACTION_SETTLEMENT, [
+        LinkMember(MemberRole.ACTION, MemberKind.TRANSACTION, action.identity),
+        LinkMember(MemberRole.CASH, MemberKind.POSTING, body.cash.leg),
+    ]
+
+
+def _lifecycle_members(
+    events: dict[RecordId, Event], body: LifecycleLinkBody
+) -> tuple[LinkKind, list[LinkMember]]:
+    attempt, fee = events[body.attempt.event], events[body.fee.event]
+    if (
+        attempt.kind != EventKind.TRANSACTION
+        or fee.kind != EventKind.TRANSACTION
+        or fee.state != EventState.RECOGNIZED
+    ):
+        raise _InvalidLinkError(FindingCode.LINK)
+    fee_legs = tuple(
+        leg
+        for leg in fee.legs
+        if leg.kind == LegKind.POSITION and leg.source_leg is None
+    )
+    if not fee_legs or not all(is_negative(leg.amount) for leg in fee_legs):
+        raise _InvalidLinkError(FindingCode.LINK)
+    return LinkKind.LIFECYCLE, [
+        LinkMember(MemberRole.PREDECESSOR, MemberKind.TRANSACTION, attempt.identity),
+        *(
+            LinkMember(MemberRole.FEE, MemberKind.POSTING, fee.leg_id(leg))
+            for leg in fee_legs
+        ),
+    ]
+
+
+def _link(
+    resolution: Resolution,
+    decision: Decision,
+    body: DocumentLinkBody | LifecycleLinkBody | ActionSettlementBody,
+) -> Resolution:
     if isinstance(body, DocumentLinkBody):
-        subject = body.target
-        link = Link(
-            entry.key,
-            LinkKind.DOCUMENT,
-            (
-                LinkMember(
-                    MemberRole.SUBJECT,
-                    MemberKind.TRANSACTION
-                    if isinstance(subject, EventReviewRef)
-                    else MemberKind.POSTING,
-                    subject.event
-                    if isinstance(subject, EventReviewRef)
-                    else subject.leg,
-                ),
-                *(
-                    LinkMember(MemberRole.EVIDENCE, MemberKind.BLOB, digest)
-                    for digest in body.documents
-                ),
-            ),
-            entry.revision_id,
-        )
-    elif isinstance(body, ActionSettlementBody):
-        events = {event.identity: event for event in resolution.events}
-        action = events[body.action.event]
-        if (
-            action.kind != EventKind.CORPORATE_ACTION
-            or action.state != EventState.RECOGNIZED
-        ):
-            raise _InvalidLinkError(FindingCode.ACTION_SETTLEMENT)
-        link = Link(
-            entry.key,
-            LinkKind.ACTION_SETTLEMENT,
-            (
-                LinkMember(MemberRole.ACTION, MemberKind.TRANSACTION, action.identity),
-                LinkMember(MemberRole.CASH, MemberKind.POSTING, body.cash.leg),
-            ),
-            entry.revision_id,
-        )
-    elif isinstance(body, LifecycleLinkBody):
-        events = {event.identity: event for event in resolution.events}
-        attempt, fee = events[body.attempt.event], events[body.fee.event]
-        if (
-            attempt.kind != EventKind.TRANSACTION
-            or fee.kind != EventKind.TRANSACTION
-            or fee.state != EventState.RECOGNIZED
-        ):
-            raise _InvalidLinkError(FindingCode.LINK)
-        fee_legs = tuple(
-            leg
-            for leg in fee.legs
-            if leg.kind == LegKind.POSITION and leg.source_leg is None
-        )
-        if not fee_legs or any(int(leg.amount.coefficient) >= 0 for leg in fee_legs):
-            raise _InvalidLinkError(FindingCode.LINK)
-        link = Link(
-            entry.key,
-            LinkKind.LIFECYCLE,
-            (
-                LinkMember(
-                    MemberRole.PREDECESSOR,
-                    MemberKind.TRANSACTION,
-                    attempt.identity,
-                ),
-                *(
-                    LinkMember(MemberRole.FEE, MemberKind.POSTING, _leg_id(fee, leg))
-                    for leg in fee_legs
-                ),
-            ),
-            entry.revision_id,
-        )
+        kind, members = _document_members(body)
     else:
-        message = "link_body_required"
-        raise TypeError(message)
+        events = {event.identity: event for event in resolution.events}
+        if isinstance(body, ActionSettlementBody):
+            kind, members = _settlement_members(events, body)
+        else:
+            kind, members = _lifecycle_members(events, body)
+    entry = decision.entry
+    link = Link(entry.key, kind, tuple(members), entry.revision_id)
     return replace(resolution, links=(*resolution.links, link))
 
 
 def _blocked_records(
-    references: tuple[GuardReference, ...],
-    inventory: dict[GuardReference, tuple[GuardTarget, ...]],
+    references: tuple[GuardReference, ...], inventory: ReviewInventory
 ) -> set[str]:
     return {
         str(reference.key[0])
@@ -328,10 +289,30 @@ def _blocked_records(
     } | {
         str(field.value)
         for reference in references
-        for target in inventory.get(reference, ())
+        for target in inventory.get(reference)
         for field in target.fields
         if field.name == "parent"
     }
+
+
+def _changed_targets(
+    inventory: ReviewInventory, before: Resolution, after: Resolution
+) -> Restore:
+    changed = tuple(
+        (original, updated)
+        for original, updated in zip(
+            before.determinations, after.determinations, strict=True
+        )
+        if original != updated
+    )
+    old, new = (
+        targets(replace(resolution, determinations=side))
+        for resolution, side in (
+            (before, tuple(original for original, _ in changed)),
+            (after, tuple(updated for _, updated in changed)),
+        )
+    )
+    return inventory.update((target.reference for target in old), new)
 
 
 def fold(
@@ -341,132 +322,56 @@ def fold(
     documents: tuple[str, ...],
 ) -> Fold:
     """Derive structural legs only after exact compound applicability succeeds."""
-    inventory: dict[GuardReference, tuple[GuardTarget, ...]] = {}
-    for target in (*targets(resolution), *document_targets(inputs.entity, documents)):
-        inventory[target.reference] = (*inventory.get(target.reference, ()), target)
+    inventory = ReviewInventory(
+        (*targets(resolution), *document_targets(inputs.entity, documents))
+    )
     receipts: list[Receipt] = []
     blocked: set[str] = set()
     for decision in decisions:
         body, expected, entry = decision.body, decision.expected, decision.entry
-        if not isinstance(
-            body,
-            TransferBody | DocumentLinkBody | LifecycleLinkBody | ActionSettlementBody,
-        ):
+        if not isinstance(body, _LINK_BODIES):
             message = "link_stage_decision_required"
             raise TypeError(message)
-        if compound_references(expected) != structural_references(body):
+        references = structural_references(body)
+        if compound_references(expected) != references:
             message = "decision_basis_operands"
             raise ValueError(message)
-        candidates = compound_candidates(
+        candidates, evaluation = evaluate_members(
             expected,
-            tuple(
-                target
-                for reference in structural_references(body)
-                for target in inventory.get(reference, ())
-            ),
+            tuple(t for reference in references for t in inventory.get(reference)),
         )
-        fields = ("members",)
-        evaluation = evaluate_guard(
-            Guard(expected.reference, fields, projection_digest(expected, fields)),
-            candidates,
-        )
-        receipt = Receipt(entry, expected, candidates, evaluation, ())
+        restore: Restore = ()
         if evaluation.outcome != GuardOutcome.APPLIED:
-            resolution = replace(
-                resolution,
-                findings=(
-                    *resolution.findings,
-                    Finding(FindingCode.GUARD, entry.revision_id, blocking=True),
-                ),
+            resolution = resolution.with_findings(
+                Finding(FindingCode.GUARD, entry.revision_id, blocking=True)
             )
-            blocked.update(_blocked_records(structural_references(body), inventory))
+            blocked.update(_blocked_records(references, inventory))
         else:
             before = resolution
             try:
                 resolution = (
-                    _transfer(inputs, resolution, decision)
+                    _transfer(inputs, resolution, decision, body)
                     if isinstance(body, TransferBody)
-                    else _link(resolution, decision)
+                    else _link(resolution, decision, body)
                 )
             except _InvalidLinkError as error:
-                resolution = replace(
-                    resolution,
-                    findings=(
-                        *resolution.findings,
-                        Finding(error.code, entry.revision_id, blocking=True),
-                    ),
+                resolution = resolution.with_findings(
+                    Finding(error.code, entry.revision_id, blocking=True)
                 )
-                blocked.update(_blocked_records(structural_references(body), inventory))
-            receipt = replace(
-                receipt,
-                restore=_changed_targets(inventory, before, resolution),
-            )
-        receipts.append(receipt)
-    resolution = replace(
-        resolution,
-        determinations=tuple(
-            replace(determination, status=ResolutionStatus.BLOCKED)
-            if determination.identity.value in blocked
-            else determination
-            for determination in resolution.determinations
-        ),
-    )
+                blocked.update(_blocked_records(references, inventory))
+            restore = _changed_targets(inventory, before, resolution)
+        receipts.append(Receipt(entry, expected, candidates, evaluation, restore))
+    resolution = resolution.blocking(blocked)
     if blocked:
-        restore = dict(receipts[-1].restore)
-        for reference, before in update_inventory(
-            inventory,
+        restored = dict(receipts[-1].restore)
+        for reference, before_targets in inventory.update(
             tuple(
                 reference
-                for reference in inventory
+                for reference in inventory.references()
                 if reference.table.value in {"review_events", "review_legs"}
             ),
             targets(resolution),
         ):
-            restore.setdefault(reference, before)
-        receipts[-1] = replace(receipts[-1], restore=tuple(restore.items()))
-    findings = tuple(
-        finding
-        for finding in resolution.findings
-        if finding.code != FindingCode.UNCLASSIFIED
-    )
-    findings += tuple(
-        Finding(FindingCode.UNCLASSIFIED, event.identity, blocking=False)
-        for event in resolution.events
-        if event.state == EventState.RECOGNIZED
-        and any(
-            leg.kind == LegKind.BOUNDARY and leg.category is None for leg in event.legs
-        )
-    )
-    return Fold(
-        replace(resolution, findings=findings),
-        tuple(receipts),
-        tuple(target for group in inventory.values() for target in group),
-    )
-
-
-def _changed_targets(
-    inventory: dict[GuardReference, tuple[GuardTarget, ...]],
-    before: Resolution,
-    after: Resolution,
-) -> tuple[tuple[GuardReference, tuple[GuardTarget, ...]], ...]:
-    changed = tuple(
-        (original, updated)
-        for original, updated in zip(
-            before.determinations, after.determinations, strict=True
-        )
-        if original != updated
-    )
-    return update_inventory(
-        inventory,
-        tuple(
-            target.reference
-            for target in targets(
-                replace(
-                    before, determinations=tuple(original for original, _ in changed)
-                )
-            )
-        ),
-        targets(
-            replace(after, determinations=tuple(updated for _, updated in changed))
-        ),
-    )
+            restored.setdefault(reference, before_targets)
+        receipts[-1] = replace(receipts[-1], restore=tuple(restored.items()))
+    return Fold(resolution.reclassified(), tuple(receipts), inventory.targets())

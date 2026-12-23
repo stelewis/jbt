@@ -204,26 +204,6 @@
       "rate": "2"
     }
   },
-  "negative_cases": [
-    {
-      "id": "pool-contributor-remains",
-      "mutation": "pool_entry_remainder",
-      "owner": "pool-state",
-      "expected": "individual-remainder"
-    },
-    {
-      "id": "dual-slice-id",
-      "mutation": "both_lot_and_pool",
-      "owner": "inventory-shape",
-      "expected": "slice-exclusive"
-    },
-    {
-      "id": "missing-conversion",
-      "mutation": "remove_conversion",
-      "owner": "component-conservation",
-      "expected": "denomination-mismatch"
-    }
-  ],
   "rows": {
     "inventory_pools": [
       {

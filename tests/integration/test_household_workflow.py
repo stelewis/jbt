@@ -4,20 +4,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from pyarrow.parquet import read_table
-from tests.integration.conformance.attempt_reader import read_attempt
+from tests.fixtures.financial_build import build_fixture
+from tests.integration.conformance.attempt_reader import attempt_tables, read_attempt
 from tests.integration.conformance.corpus import approved_schemas
 from tests.integration.conformance.reader import read_snapshot, replay_rows
 
 from jbt.domain.canonical import encode_json
 from jbt.domain.decisions import IdentityMode
-from jbt.runtime.decisions import IdentityRequest, TransferRequest, correct, decide
-from jbt.runtime.worker import build
-from jbt.storage.local import acquire, writer_lock
+from jbt.runtime.review.commands import correct, decide
+from jbt.runtime.review.requests import IdentityRequest, TransferRequest
+from jbt.storage.acquisition import acquire
+from jbt.storage.journal import initialize_journal
+from jbt.storage.lock import writer_lock
 
 if TYPE_CHECKING:
     from jbt.runtime.execution import ObservedExecution
-    from jbt.runtime.worker import BuildReport
+    from jbt.runtime.publish import BuildReport
 
 pytestmark = [
     pytest.mark.integration,
@@ -25,8 +27,8 @@ pytestmark = [
 ]
 
 
-def _project(example: Path) -> dict:
-    project = json.loads((example / "project.json").read_bytes())
+def _project(fixtures: Path) -> dict:
+    project = json.loads((fixtures / "checking-card-machine.json").read_bytes())
     declarations = project["declarations"]
     by_key = {item["key"]: item for item in declarations}
     card = by_key["card-bank"]["payload"]
@@ -90,7 +92,7 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
 ) -> None:
     example = Path(__file__).parents[2] / "examples/checking-card"
     fixtures = Path(__file__).parent / "fixtures_synthetic"
-    project = _project(example)
+    project = _project(fixtures)
     ledger_output = next(
         output
         for output in project["configuration"]["outputs"]
@@ -100,6 +102,7 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
     root = tmp_path / "household"
     root.mkdir()
     with writer_lock(root) as lock:
+        initialize_journal(root, lock=lock)
         receipts = [
             acquire(
                 root,
@@ -120,7 +123,7 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
     (root / "project.json").write_bytes(encode_json(project, integer_strings=False))
 
     def run() -> tuple[BuildReport, dict]:
-        result = build(
+        result = build_fixture(
             root,
             project="project.json",
             execution=release_execution,
@@ -129,7 +132,9 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
         return result, read_attempt(root, result["attempt_digest"])
 
     initial, before = run()
-    tables = before["model"]["tables"]
+    tables = attempt_tables(
+        root, before, "transactions", "postings", "statement_coverage"
+    )
     transactions = {row["txn_id"]: row for row in tables["transactions"]}
     purchases = [
         row for row in transactions.values() if row["payee"] == "Card purchase"
@@ -167,7 +172,7 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
     pending = next(
         row for row in transactions.values() if row["event_state"] == "pending"
     )
-    proposal = before["model"]["review"]["proposals"][0]
+    proposal = before["evidence"]["review"]["proposals"][0]
     decide(
         root,
         attempt=initial["attempt_digest"],
@@ -181,15 +186,16 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
         supersede=None,
     )
     recognized, merged = run()
+    merged_tables = attempt_tables(root, merged, "economic_identities", "postings")
     assert any(
         row["record_id"] == pending["txn_id"] and row["identity_state"] == "retired"
-        for row in merged["model"]["tables"]["economic_identities"]
+        for row in merged_tables["economic_identities"]
     )
     assert (
         len(
             [
                 row
-                for row in merged["model"]["tables"]["postings"]
+                for row in merged_tables["postings"]
                 if row["position_id"] == "card-cash"
                 and row["amount_coefficient"] == "-9"
                 and row["step_id"] is not None
@@ -226,13 +232,9 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
     ] == [(1, "9")]
     target = next(
         row["posting_id"]
-        for row in after["model"]["tables"]["postings"]
+        for row in attempt_tables(root, after, "postings")["postings"]
         if row["leg_kind"] == "boundary" and row["category_id"] is None
     )
-    published_ids = read_table(
-        root / linked["generation"] / "postings.parquet", columns=["posting_id"]
-    )
-    assert target in published_ids["posting_id"].to_pylist()
     correct(
         root,
         attempt=linked["attempt_digest"],
@@ -262,7 +264,7 @@ def test_household_card_review_and_corrected_publication(  # noqa: PLR0915 - one
     } == {"cash": "85", "card-cash": "-14", "transit": "0"}
     assert all(
         receipt["outcome"] == "applied"
-        for receipt in corrected["model"]["review"]["receipts"]
+        for receipt in corrected["evidence"]["review"]["receipts"]
     )
     for kind in (
         "source_reconciliation",

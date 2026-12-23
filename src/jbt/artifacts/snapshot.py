@@ -1,50 +1,45 @@
 """Assemble complete static snapshots without claiming runtime durability."""
 
 from copy import deepcopy
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypedDict
+from dataclasses import asdict, dataclass
+from functools import partial
+from typing import TYPE_CHECKING
 
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import ValidationError
 
-from jbt.artifacts.attempt import ModelPayload
 from jbt.artifacts.canonical import table_digest
-from jbt.artifacts.execution import ExecutionFacts, InputEdge, execution_fingerprint
+from jbt.artifacts.documents import (
+    OUTCOMES_PATH,
+    JsonDocument,
+    decode_canonical_document,
+)
 from jbt.artifacts.integrity import (
+    MAXIMUM_PAYLOAD_BYTES,
     byte_digest,
-    decode_document,
     require_digest,
     require_filename,
 )
 from jbt.artifacts.parquet import WriterSettings, write_table
+from jbt.artifacts.publication import (
+    TableIdentity,
+    check_artifact_schema,
+    decode_output,
+    financial_digest,
+    manifest_references,
+    publication_schemas,
+    validate_bound_resources,
+)
 from jbt.contracts.catalog import catalog, tabular_schema
-from jbt.contracts.primitives import ContractError, require
-from jbt.contracts.publication import (
-    validate_configuration,
+from jbt.contracts.manifest import (
     validate_descriptor,
-    validate_extraction,
     validate_manifest_inventory,
     validate_manifest_references,
-    validate_registries,
+    validate_manifest_shape,
 )
-from jbt.contracts.schemas import (
-    checks_artifact_schema,
-    configuration_schema,
-    declaration_schema,
-    derivation_definitions_schema,
-    descriptor_schema,
-    envelope_schema,
-    execution_record_schema,
-    extraction_schema,
-    manifest_schema,
-    model_artifact_schema,
-    registry_schema,
-    summary_artifact_schema,
-    validate_document,
-)
-from jbt.contracts.validation import (
-    validate_source_sequence_directions,
-    validate_tables,
-)
+from jbt.contracts.primitives import ContractError, require
+from jbt.contracts.schemas.engine import validate_builtin
+from jbt.contracts.schemas.publication import manifest_schema
+from jbt.contracts.validation import validate_tables
 from jbt.domain.canonical import encode_json
 
 if TYPE_CHECKING:
@@ -63,6 +58,23 @@ class BuildInput:
 
 
 @dataclass(frozen=True)
+class Producer:
+    """Identity of the producer actually used for execution."""
+
+    name: str
+    version: str
+    content_digest: str
+
+
+@dataclass(frozen=True)
+class ExecutionFacts:
+    """Producer identity and observed execution record digest."""
+
+    producer: Producer
+    execution_digest: str
+
+
+@dataclass(frozen=True)
 class SnapshotResult:
     """Externally pin the descriptor digest to select this artifact."""
 
@@ -73,25 +85,38 @@ class SnapshotResult:
 
 @dataclass(frozen=True)
 class OutputPayload:
-    """Opaque sink bytes with explicitly verified byte identity."""
+    """Encoded output whose byte identity is established during assembly."""
 
     kind: str
     path: str
     content: bytes
-    logical_digest: str
     schema_id: str | None = None
 
 
-type SnapshotOutput = OutputPayload | ModelPayload
+@dataclass(frozen=True)
+class DocumentOutput:
+    """Structured output established by an in-process producer."""
 
-
-class TableIdentity(TypedDict):
-    """Logical identity of one relation before physical encoding."""
-
-    name: str
+    kind: str
     path: str
-    logical_digest: str
-    row_count: int
+    document: JsonDocument[Mapping[str, object]]
+    schema_id: str
+
+    def __post_init__(self) -> None:
+        """Validate the document against its claimed contract."""
+        self.document.require_schema(self.schema_id, self.path)
+
+    @classmethod
+    def encode(
+        cls, kind: str, path: str, value: Mapping[str, object], *, schema_id: str
+    ) -> DocumentOutput:
+        """Validate and encode a fresh structured output."""
+        return cls(
+            kind,
+            path,
+            JsonDocument.encode(value, schema_id=schema_id, path=path),
+            schema_id,
+        )
 
 
 class TableArtifact(TableIdentity):
@@ -112,32 +137,6 @@ def _writer_document(settings: WriterSettings, version: str) -> dict[str, object
     }
 
 
-def _schema_resources(extra: Mapping[str, dict]) -> dict[str, dict]:
-    schemas = {
-        "tabular_schema": tabular_schema(),
-        "declaration_schema": declaration_schema(),
-        "manifest_schema": manifest_schema(),
-        "descriptor_schema": descriptor_schema(),
-        "configuration_schema": configuration_schema(),
-        "derivation_definitions_schema": derivation_definitions_schema(),
-        "registry_schema": registry_schema(),
-        "extraction_schema": extraction_schema(),
-        "envelope_schema": envelope_schema(),
-        "execution_record_schema": execution_record_schema(),
-        "checks_artifact_schema": checks_artifact_schema(),
-        "model_artifact_schema": model_artifact_schema(),
-        "summary_artifact_schema": summary_artifact_schema(),
-    }
-    for name, schema in extra.items():
-        require_filename(f"{name}.json")
-        if name in schemas or name in {"manifest", "descriptor"}:
-            msg = "additional schemas cannot replace publication contracts"
-            raise ValueError(msg)
-        Draft202012Validator.check_schema(schema)
-        schemas[name] = schema
-    return schemas
-
-
 def _build_rows(
     builds: Sequence[BuildInput],
     schema_digest: str,
@@ -145,6 +144,10 @@ def _build_rows(
     writer_digest: str,
     execution: ExecutionFacts,
 ) -> list[dict[str, object]]:
+    require_digest(execution.execution_digest)
+    require_digest(execution.producer.content_digest)
+    for build in builds:
+        require_digest(build.input_fingerprint)
     return [
         {
             "entity_id": build.entity_id,
@@ -153,17 +156,17 @@ def _build_rows(
             "schema_version": 1,
             "schema_digest": schema_digest,
             "as_of": build.as_of,
-            "execution_fingerprint": execution_fingerprint(
-                stage="tabular",
-                schema_id="tabular_schema",
-                configuration_digest=writer_digest,
-                inputs=(
-                    InputEdge(
-                        "retained_inputs", 0, "snapshot", build.input_fingerprint
-                    ),
-                    InputEdge("schemas", 0, "schema", schema_fingerprint),
-                ),
-                facts=execution,
+            "execution_fingerprint": byte_digest(
+                encode_json(
+                    {
+                        "schema_version": 1,
+                        "execution": asdict(execution),
+                        "retained_inputs": build.input_fingerprint,
+                        "schemas": schema_fingerprint,
+                        "writer_settings": writer_digest,
+                    },
+                    integer_strings=False,
+                )
             ),
         }
         for build in builds
@@ -171,10 +174,13 @@ def _build_rows(
 
 
 def _resource_payloads(
-    resources: Mapping[str, bytes],
+    resources: Mapping[str, bytes | JsonDocument[dict[str, object]]],
     schemas: Mapping[str, dict],
 ) -> tuple[dict[str, bytes], list[dict[str, object]]]:
-    payloads = dict(resources)
+    payloads = {
+        path: resource.content if isinstance(resource, JsonDocument) else resource
+        for path, resource in resources.items()
+    }
     schema_entries: list[dict[str, object]] = []
     for name, document in schemas.items():
         filename = f"{name}.json"
@@ -202,201 +208,58 @@ def _resource_payloads(
     return payloads, schema_entries
 
 
-def _check_resources(  # noqa: C901 - distinct resource boundaries
+def _load_retained_resources(
     metadata: Mapping[str, object],
-    payloads: Mapping[str, bytes],
+    payloads: Mapping[str, bytes | JsonDocument[dict[str, object]]],
     tables: Mapping[str, list[dict[str, object]]],
     schemas: Mapping[str, dict],
-) -> None:
-    configuration = metadata["configuration"]
-    registries = metadata["registries"]
-    if not isinstance(configuration, dict) or not isinstance(registries, list):
-        msg = "configuration and registry resource references are required"
-        raise TypeError(msg)
-    document = _resource_document(configuration, payloads)
-    validate_configuration(document, tables)
-    if document["outputs"] != metadata["outputs"]:
-        msg = "configuration outputs must match manifest outputs"
-        raise ValueError(msg)
-    if any(row["as_of"] != document["as_of"] for row in tables["build"]):
-        msg = "configuration horizon must match every entity build"
-        raise ValueError(msg)
-    registry_documents = []
-    for registry in registries:
-        document = _resource_document(registry, payloads)
-        validate_registries(document)
-        if registry["content_digest"] != byte_digest(
-            encode_json(document, integer_strings=True),
-        ):
-            msg = "registry content digest must match canonical semantics"
-            raise ValueError(msg)
-        registry_documents.append(document)
-    validate_source_sequence_directions(tables, registry_documents)
-    _validate_derivation_definitions(metadata, payloads, schemas)
-    definitions_ref = metadata["derivation_definitions"]
-    if not isinstance(definitions_ref, dict):
-        msg = "derivation definitions require a resource reference"
-        raise TypeError(msg)
-    artifacts = metadata["artifacts"]
-    if not isinstance(artifacts, list):
-        msg = "artifacts must be an explicit list"
-        raise TypeError(msg)
+) -> dict[str, Mapping[str, object]]:
+    documents = validate_bound_resources(
+        metadata, tables, partial(_resource_document, payloads=payloads)
+    )
+    artifacts = manifest_references(metadata, "artifacts")
+    referenced = {*documents, *(artifact["path"] for artifact in artifacts)}
     for artifact in artifacts:
         path = artifact["path"]
-        if (
-            path not in payloads
-            or byte_digest(payloads[path]) != artifact["byte_digest"]
-        ):
+        resource = payloads.get(path)
+        content = resource.content if isinstance(resource, JsonDocument) else resource
+        if content is None or byte_digest(content) != artifact["byte_digest"]:
             msg = "missing or corrupt retained artifact"
             raise ValueError(msg)
-        _check_interpretation(artifact, payloads[path], schemas)
-    referenced = {
-        configuration["path"],
-        definitions_ref["path"],
-        *(registry["path"] for registry in registries),
-        *(artifact["path"] for artifact in artifacts),
-    }
+        parsed = decode_output(artifact, content, schemas)
+        if parsed is not None:
+            documents[path] = parsed
     if referenced != payloads.keys():
         code = "snapshot_resource_inventory"
         raise ContractError(code, "resources")
-
-
-def _validate_derivation_definitions(
-    metadata: Mapping[str, object],
-    payloads: Mapping[str, bytes],
-    schemas: Mapping[str, dict],
-) -> dict:
-    reference = metadata["derivation_definitions"]
-    if not isinstance(reference, dict):
-        msg = "derivation definitions require a resource reference"
-        raise TypeError(msg)
-    path = reference["path"]
-    document = _resource_document(reference, payloads)
-    validate_document(document, schemas["derivation_definitions_schema"])
-    definitions = document["definitions"]
-    entries = metadata["derivations"]
-    if not isinstance(definitions, dict):
-        msg = "derivation definitions must be an object"
-        raise TypeError(msg)
-    if (
-        not isinstance(entries, list)
-        or not all(isinstance(entry, dict) for entry in entries)
-        or set(definitions) != {entry["derivation_id"] for entry in entries}
-        or len(definitions) != len(entries)
-    ):
-        code = "derivation_definitions_inventory"
-        raise ContractError(code, path)
-    for entry in entries:
-        definition = definitions[entry["derivation_id"]]
-        if not isinstance(definition, dict):
-            msg = "derivation definition must be an object"
-            raise TypeError(msg)
-        if (
-            str(definition["version"]) != entry["version"]
-            or byte_digest(encode_json(definition, integer_strings=False))
-            != entry["content_digest"]
-        ):
-            code = "derivation_definition_digest"
-            raise ContractError(code, path)
-    return document
-
-
-def _check_interpretation(
-    artifact: dict, payload: bytes, schemas: Mapping[str, dict]
-) -> None:
-    if artifact["logical_digest"] != byte_digest(payload):
-        code = "artifact_logical_digest"
-        raise ContractError(code, artifact["path"])
-    schema_id = artifact["schema_id"]
-    required_schema = {
-        "extract": "extraction_schema",
-        "execution": "execution_record_schema",
-        "envelope": "envelope_schema",
-        ModelPayload.kind: ModelPayload.schema_id,
-    }.get(artifact["kind"])
-    if required_schema is not None and schema_id != required_schema:
-        code = f"{artifact['kind']}_schema"
-        raise ContractError(code, artifact["path"])
-    if schema_id is None:
-        return
-    if schema_id not in schemas:
-        code = "unknown_artifact_schema"
-        raise ContractError(code, artifact["path"])
-    document = _canonical_resource_document(payload, artifact["path"])
-    if artifact["kind"] == "extract":
-        validate_extraction(document)
-    else:
-        try:
-            validate_document(document, schemas[schema_id])
-        except ValidationError as error:
-            code = "artifact_schema"
-            raise ContractError(code, artifact["path"]) from error
-
-
-def _canonical_resource_document(payload: bytes, path: str) -> dict[str, object]:
-    document = decode_document(payload, path)
-    if payload != encode_json(document, integer_strings=False):
-        code = "artifact_document_encoding"
-        raise ContractError(code, path)
-    return document
-
-
-def _validate_artifact_envelopes(
-    metadata: Mapping[str, object], payloads: Mapping[str, bytes]
-) -> None:
-    artifacts = _metadata_references(metadata, "artifacts")
-    by_path = {entry["path"]: entry for entry in artifacts}
-    for entry in artifacts:
-        if entry["kind"] != "envelope":
-            continue
-        envelope = decode_document(payloads[entry["path"]], entry["path"])
-        reference = envelope["payload"]
-        if not isinstance(reference, dict):
-            msg = "stage envelope payload must be a reference"
-            raise TypeError(msg)
-        target = by_path.get(reference["path"])
-        if (
-            target is None
-            or target["kind"] != envelope["kind"]
-            or target["byte_digest"] != reference["byte_digest"]
-            or target["logical_digest"] != reference["logical_digest"]
-            or (
-                target["schema_id"] is not None
-                and target["schema_id"] != reference["schema_id"]
-            )
-            or (
-                target["kind"] == "ledger"
-                and target["schema_id"] is None
-                and reference["schema_id"] != "text/x-beancount"
-            )
-        ):
-            code = "stage_envelope_payload"
-            raise ContractError(code, entry["path"])
-        inputs = envelope["inputs"]
-        if not isinstance(inputs, list):
-            msg = "stage envelope inputs must be a list"
-            raise TypeError(msg)
-        keys = [(edge["role"], edge["ordinal"]) for edge in inputs]
-        if len(set(keys)) != len(keys):
-            code = "stage_envelope_input_ordinals"
-            raise ContractError(code, entry["path"])
+    return documents
 
 
 def _resource_document(
     reference: dict[str, object],
-    payloads: Mapping[str, bytes],
+    *,
+    payloads: Mapping[str, bytes | JsonDocument[dict[str, object]]],
 ) -> dict[str, object]:
     path = reference["path"]
     if not isinstance(path, str):
         msg = "resource path must be a string"
         raise TypeError(msg)
-    if path not in payloads or byte_digest(payloads[path]) != reference["byte_digest"]:
+    resource = payloads.get(path)
+    if resource is None:
+        msg = "missing referenced resource"
+        raise ValueError(msg)
+    digest = (
+        resource.digest if isinstance(resource, JsonDocument) else byte_digest(resource)
+    )
+    if digest != reference["byte_digest"]:
         msg = "missing or corrupt referenced resource"
         raise ValueError(msg)
-    return _canonical_resource_document(payloads[path], path)
+    if isinstance(resource, JsonDocument):
+        return resource.value
+    return decode_canonical_document(resource, path)
 
 
-def _validate_metadata(metadata: Mapping[str, object]) -> None:
+def _metadata_schema() -> dict:
     schema = manifest_schema()
     generated = {
         "schema_version",
@@ -413,45 +276,35 @@ def _validate_metadata(metadata: Mapping[str, object]) -> None:
         for name, definition in schema["properties"].items()
         if name not in generated
     }
+    return schema
+
+
+def _validate_metadata(metadata: Mapping[str, object]) -> None:
     try:
-        validate_document(dict(metadata), schema)
+        validate_builtin(dict(metadata), _metadata_schema)
     except ValidationError as error:
         code = "snapshot_metadata"
         raise ContractError(code, "metadata") from error
 
 
-def _metadata_references(metadata: Mapping[str, object], name: str) -> list[dict]:
-    value = metadata[name]
-    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
-        msg = f"{name} must be a list of references"
-        raise TypeError(msg)
-    return value
-
-
-def _configuration_path(metadata: Mapping[str, object]) -> str:
-    reference = metadata["configuration"]
-    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
-        msg = "configuration must have a path"
-        raise TypeError(msg)
-    return reference["path"]
-
-
 def _output_entries(
-    outputs: Sequence[SnapshotOutput],
+    outputs: Sequence[OutputPayload | DocumentOutput],
     reserved: Mapping[str, bytes],
     schemas: Mapping[str, dict],
-) -> tuple[dict[str, bytes], list[dict[str, object]]]:
+) -> tuple[dict[str, bytes], list[dict[str, object]], dict[str, Mapping[str, object]]]:
     entries: list[dict[str, object]] = []
     payloads: dict[str, bytes] = {}
+    documents: dict[str, Mapping[str, object]] = {}
     for output in outputs:
-        require_digest(output.logical_digest)
         require_filename(output.path)
-        if output.logical_digest != byte_digest(output.content):
-            msg = "opaque output logical digest must match its bytes"
-            raise ValueError(msg)
+        if isinstance(output, DocumentOutput):
+            content, digest = output.document.content, output.document.digest
+        else:
+            content = output.content
+            digest = byte_digest(content)
         if output.kind not in {
             "extract",
-            "model",
+            "outcomes",
             "checks",
             "source_checks",
             "model_checks",
@@ -459,7 +312,6 @@ def _output_entries(
             "summary",
             "evidence",
             "inputs",
-            "envelope",
             "project",
             "execution",
         }:
@@ -480,15 +332,20 @@ def _output_entries(
         entry: dict[str, object] = {
             "kind": output.kind,
             "path": output.path,
-            "byte_digest": byte_digest(output.content),
-            "logical_digest": output.logical_digest,
+            "byte_digest": digest,
+            "logical_digest": digest,
             "schema_id": output.schema_id,
         }
-        if not isinstance(output, ModelPayload):
-            _check_interpretation(entry, output.content, schemas)
-        payloads[output.path] = output.content
+        if isinstance(output, DocumentOutput):
+            check_artifact_schema(entry, schemas)
+            documents[output.path] = output.document.value
+        else:
+            parsed = decode_output(entry, content, schemas)
+            if parsed is not None:
+                documents[output.path] = parsed
+        payloads[output.path] = content
         entries.append(entry)
-    return payloads, entries
+    return payloads, entries, documents
 
 
 def _table_identities(
@@ -532,7 +389,7 @@ class SnapshotAssembly:
             msg = "snapshot builds require distinct nonempty entities"
             raise ValueError(msg)
         require("build" not in tables, "complete_table_set", "snapshot")
-        schemas = _schema_resources(deepcopy(dict(extra_schemas or {})))
+        schemas = publication_schemas(deepcopy(dict(extra_schemas or {})))
         writer = _writer_document(settings, writer_version)
         build_rows = _build_rows(
             builds,
@@ -561,8 +418,8 @@ class SnapshotAssembly:
         self,
         *,
         metadata: Mapping[str, object],
-        resources: Mapping[str, bytes],
-        output_payloads: Sequence[SnapshotOutput] = (),
+        resources: Mapping[str, bytes | JsonDocument[dict[str, object]]],
+        output_payloads: Sequence[OutputPayload | DocumentOutput] = (),
     ) -> PreparedSnapshot:
         """Validate publication content without encoding physical tables."""
         payloads, schema_entries = _resource_payloads(resources, self._schemas)
@@ -575,24 +432,25 @@ class SnapshotAssembly:
                 "version": producer.version,
                 "content_digest": producer.content_digest,
             }
-            for item in _metadata_references(metadata, "toolchain")
+            for item in manifest_references(metadata, "toolchain")
         ):
             msg = "execution producer is not in retained toolchain"
             raise ValueError(msg)
         complete = {**self._tables, "build": self._build_rows}
-        _check_resources(metadata, resources, complete, self._schemas)
-        output_bytes, output_entries = _output_entries(
+        documents = _load_retained_resources(
+            metadata, resources, complete, self._schemas
+        )
+        output_bytes, output_entries, output_documents = _output_entries(
             output_payloads, payloads, self._schemas
         )
         manifest_metadata = {
             **metadata,
             "artifacts": [
-                *_metadata_references(metadata, "artifacts"),
+                *manifest_references(metadata, "artifacts"),
                 *output_entries,
             ],
         }
-        retained = {**resources, **output_bytes}
-        _validate_artifact_envelopes(manifest_metadata, retained)
+        documents.update(output_documents)
         manifest: dict[str, object] = {
             **manifest_metadata,
             "schema_version": 1,
@@ -606,16 +464,20 @@ class SnapshotAssembly:
         }
         validate_manifest_references(manifest, complete)
         table_entries = _table_identities(self._tables)
-        financial_digest = _financial_digest(
+        digest = financial_digest(
             self._schemas,
             table_entries,
             self._entity_horizons,
             manifest_metadata,
-            retained,
+            documents,
         )
         return PreparedSnapshot(
             SnapshotContent(
-                complete, manifest, {**payloads, **output_bytes}, financial_digest
+                complete,
+                manifest,
+                {**payloads, **output_bytes},
+                digest,
+                output_documents.get(OUTCOMES_PATH),
             ),
             {entry["name"]: entry for entry in table_entries},
             self._settings,
@@ -630,6 +492,21 @@ class SnapshotContent:
     metadata: dict[str, object]
     payloads: dict[str, bytes]
     financial_digest: str
+    outcomes: Mapping[str, object] | None
+
+
+def _require_payload_size(path: Path, size: int) -> None:
+    require(size <= MAXIMUM_PAYLOAD_BYTES, "artifact_size_limit", path.name)
+
+
+def _write_payload(path: Path, content: bytes) -> None:
+    _require_payload_size(path, len(content))
+    path.write_bytes(content)
+
+
+def _table_byte_digest(path: Path) -> str:
+    _require_payload_size(path, path.stat().st_size)
+    return byte_digest(path.read_bytes())
 
 
 @dataclass(frozen=True)
@@ -648,7 +525,7 @@ class PreparedSnapshot:
         tables = self.content.tables
         files = self.content.payloads
         for filename, payload in files.items():
-            (root / filename).write_bytes(payload)
+            _write_payload(root / filename, payload)
         table_entries: list[TableArtifact] = []
         build_table = next(table for table in catalog() if table.name == "build")
         for table in catalog():
@@ -656,19 +533,18 @@ class PreparedSnapshot:
                 entry = self.table_entries[table.name]
                 path = root / entry["path"]
                 write_table(path, table, tables[table.name], self.settings)
-                table_entries.append(
-                    {**entry, "byte_digest": byte_digest(path.read_bytes())}
-                )
+                table_entries.append({**entry, "byte_digest": _table_byte_digest(path)})
         financial_digest = self.content.financial_digest
         manifest = {
             **self.content.metadata,
             "tables": table_entries,
             "logical_content_digest": financial_digest,
         }
+        validate_manifest_shape(manifest)
         validate_manifest_inventory(manifest, tables)
         manifest_bytes = encode_json(manifest, integer_strings=True)
         manifest_digest = byte_digest(manifest_bytes)
-        (root / "manifest.json").write_bytes(manifest_bytes)
+        _write_payload(root / "manifest.json", manifest_bytes)
         write_table(
             root / "build.parquet",
             build_table,
@@ -691,9 +567,7 @@ class PreparedSnapshot:
                 + [
                     {
                         "path": "build.parquet",
-                        "byte_digest": byte_digest(
-                            (root / "build.parquet").read_bytes()
-                        ),
+                        "byte_digest": _table_byte_digest(root / "build.parquet"),
                     }
                 ],
                 key=lambda payload: payload["path"],
@@ -701,115 +575,9 @@ class PreparedSnapshot:
         }
         validate_descriptor(descriptor, manifest)
         descriptor_bytes = encode_json(descriptor, integer_strings=True)
-        (root / "descriptor.json").write_bytes(descriptor_bytes)
+        _write_payload(root / "descriptor.json", descriptor_bytes)
         return SnapshotResult(
             descriptor_digest=byte_digest(descriptor_bytes),
             manifest_digest=manifest_digest,
             financial_digest=financial_digest,
         )
-
-
-def _financial_digest(
-    schemas: Mapping[str, dict],
-    entries: Sequence[TableIdentity],
-    entities: Sequence[tuple[str, str]],
-    metadata: Mapping[str, object],
-    resources: Mapping[str, bytes],
-) -> str:
-    source_bindings = metadata["bindings"]
-    if not isinstance(source_bindings, list):
-        msg = "validated source bindings must be a list"
-        raise TypeError(msg)
-    bindings = [
-        {
-            **binding,
-            "account_mappings": sorted(
-                binding["account_mappings"],
-                key=lambda mapping: encode_json(mapping, integer_strings=True),
-            ),
-        }
-        for binding in source_bindings
-    ]
-    configuration_path = _configuration_path(metadata)
-    configuration = decode_document(resources[configuration_path], configuration_path)
-    configuration_contract = schemas["configuration_schema"]
-    financial_configuration_fields = (
-        "as_of",
-        "source_authority",
-        "declaration_source_order",
-    )
-    semantic_schemas = {
-        name: schemas[name]
-        for name in (
-            "tabular_schema",
-            "declaration_schema",
-            "registry_schema",
-            "extraction_schema",
-            "derivation_definitions_schema",
-        )
-    }
-    semantic_schemas["configuration_schema"] = {
-        **configuration_contract,
-        "properties": {
-            name: configuration_contract["properties"][name]
-            for name in financial_configuration_fields
-        },
-        "required": list(financial_configuration_fields),
-    }
-    extracts = [
-        {
-            "kind": ref["kind"],
-            "document": decode_document(resources[ref["path"]], ref["path"]),
-        }
-        for ref in _metadata_references(metadata, "artifacts")
-        if ref["kind"] == "extract"
-    ]
-    distinct_extracts = {
-        encode_json(extract, integer_strings=True): extract for extract in extracts
-    }
-    return byte_digest(
-        encode_json(
-            {
-                "entities": [[entity_id, as_of] for entity_id, as_of in entities],
-                "schemas": semantic_schemas,
-                "bindings": sorted(
-                    bindings,
-                    key=lambda binding: encode_json(binding, integer_strings=True),
-                ),
-                "tables": [
-                    {"name": item["name"], "logical_digest": item["logical_digest"]}
-                    for item in entries
-                ],
-                "resources": {
-                    "configuration": {
-                        field: configuration[field]
-                        for field in financial_configuration_fields
-                    },
-                    "registries": sorted(
-                        (
-                            decode_document(resources[ref["path"]], ref["path"])
-                            for ref in _metadata_references(metadata, "registries")
-                        ),
-                        key=lambda document: encode_json(
-                            document, integer_strings=True
-                        ),
-                    ),
-                    "derivation_definitions": _validate_derivation_definitions(
-                        metadata, resources, schemas
-                    )["definitions"],
-                    "interpretation": [
-                        distinct_extracts[key] for key in sorted(distinct_extracts)
-                    ],
-                },
-                **{
-                    name: metadata[name]
-                    for name in (
-                        "effective_declarations",
-                        "derivations",
-                        "checks",
-                    )
-                },
-            },
-            integer_strings=True,
-        ),
-    )

@@ -1,14 +1,12 @@
 # Acceptance Cases
 
-These cases specify the full system's behavior. Use them to establish shared schemas and equations before implementing the pipeline, then turn them into executable tests as each processor is built.
+Use these cases to decide whether a financial workflow gives the right answer. For supported banking, brokerage, booking and corporate actions, compare the processor's results against independently calculated expectations from synthetic evidence. Keep three guarantees separate: a build reconciles source evidence against projected movements before publication; review seals decisions against one named attempt; replay rebuilds the pinned selection without changing the generation.
 
-Each implemented case supplies synthetic source bytes or authored evidence, independently calculated expected records, and the relevant model results, findings, and outputs. This inventory specifies required tests; it is not a claim that fixtures or processors already exist. A valid supported event must produce its expected result. Missing required facts, invalid input, and operations outside the pipeline's responsibility have explicit failure or downstream-policy outcomes.
+Contract lifecycles, on-chain processing, consolidation and jurisdictional analysis are design cases, not supported workflows. Evidence can be retained before its processor exists; trying to build from unsupported economic content must identify the limitation, not silently produce a partial record. The first consuming workflow selects the relevant cases and resolves missing policy before defining fields or checks.
 
 ## Cross-capability histories
 
-These histories exercise interfaces that isolated cash or instrument examples miss. Use their complete records when choosing identities, field types, relationships, and artifact grains.
-
-[Schema handoff exercises](./schema-exercises.md) supply concrete table rows and payloads for mixed brokerage relationships, pools, source status, precedence, contract terms, N-ary links, concurrent quotes, and numeric limits. Their negative cases are part of acceptance, not optional documentation examples.
+The [handoff exercises](./schema-exercises.md) distinguish current reader contracts (gross relationships, pool contributions, participation, ordering and exact arithmetic) from future financial outcomes that do not yet need a representation.
 
 ### Acquisition, split, transfer, disposal, and backfill
 
@@ -33,11 +31,7 @@ This history must survive extraction, linking, booking, table export, ledger ren
 
 ### Contract settlement and collateral
 
-A declared linear contract has multiplier 10. Open one long contract at 100, settle daily at 103, and close at 105. The source states variation settlement of +30 followed by closing settlement of +20.
-
-The published transitions are entry at 100, reset from 100 to 103 with settlement attribution 30, and close from 103 at a closing price of 105 with settlement attribution 20. The original 100 remains at entry. Total settlement is 50, not 80. The independent reader replays these transitions without calculating settlement or resetting a reference itself.
-
-Keep collateral 200 in a separate position and include a withdrawal of 40. That withdrawal changes collateral to 160 without changing contract profit. A second source describing variation as collateral rather than final settlement requires the corresponding contract policy; matching numbers cannot erase the distinction.
+The [final settlement and collateral histories](./schema-exercises.md#final-settlement-collateral-and-funding) distinguish a reference reset from a collateral movement. An identical payment does not establish which occurred. A contract processor needs evidence of the terms before it can determine a closing payment.
 
 ### Shared ownership and authority
 
@@ -91,9 +85,6 @@ For mixed consideration, exchange ten Q with principal 100 for five R assigned p
 | Ten Q, same-day two-for-one split and acquisition of five Q | Evidenced split-before-buy yields 25; buy-before-split yields 30; absent decisive order blocks booking |
 | Add an unrelated earlier event | Step sequence can change; existing step and event IDs do not |
 | Order constraints form a cycle | Explicit failure; no arbitrary topological fallback |
-| One source fill reverses long one contract to short one | Separate closing/opening economic legs and determinations; only one unit closes; common source evidence retained |
-| Reset only part of a contract lot | Named branches preserve origin and distinct current references; no scalar reference overwrites both portions |
-| Open two reference contracts with an attributed fee of 2 EUR, then close one | The close removes a 1 EUR acquisition-fee slice under declared pro-rata attribution; the remaining slice retains 1 EUR; neither changes the reference or creates a second expense |
 | Transfer has separate departure and arrival dates | Declared in-transit position preserves the held slice between steps; no temporary disappearance or invented acquisition |
 
 ### Gross assertions and identity survival
@@ -108,26 +99,26 @@ Also exercise explicit merge and split decisions: retired IDs remain addressable
 
 | Case | Required outcome |
 | --- | --- |
-| Build twice with identical financial selection under the same published version and observed environment | Identical ledger/summary bytes and typed financial tables, including precision, lineage, findings, and financial identity; no cache required |
-| Change ambient timezone, available locale, working directory, process hash seed, or file enumeration order | Cold builds and genuine warm release reuse preserve financial tables, identity, ledger, and summary; ambient settings are not cache keys |
-| Edit development source without changing its version label, including a clean editable checkout | Usable development producer; no persistent cache reads, writes, directory creation, or mutable-source hashing |
+| Build twice with identical financial selection under the same published version and observed environment | Identical generation descriptor, ledger/summary bytes, and typed financial tables, including precision, lineage, findings, and financial identity |
+| Change ambient timezone, available locale, working directory, process hash seed, or file enumeration order | Repeated builds preserve financial tables, identity, ledger, and summary |
+| Edit development source without changing its version label, including a clean editable checkout | Usable development producer without mutable-source hashing |
 | Attempt to publish different code under an already published version | Release process rejects the attempt; it is not a second valid production producer |
 | Omit optional source-commit provenance while using the same published version | Canonical production identity is unchanged; financial replay is not rejected for provenance availability |
-| Add, remove, or change any visible installed distribution | Canonical observed environment and release cache identity change, even for an unrelated package |
-| Reorder distribution discovery or vary equivalent name spelling | Same normalized sorted metadata; missing metadata and duplicate normalized names fail safely rather than silently choosing one |
-| Upgrade only the Parquet writer | Execution fingerprint and possibly byte digest change; equal typed content has equal logical digest |
-| Swap two differently named input roles or repeat an input edge | Execution identity distinguishes roles and multiplicity |
-| Missing/corrupt expected vault object, receipt, or retained authored selection with a warm cache | Build/verification fails with a safe, specific diagnostic; cache never substitutes for evidence |
+| Install an unrelated distribution with duplicate or incomplete metadata | The selected execution record and replay eligibility do not change |
+| Select an importer with an ambiguous entry point or an owner with missing or duplicate identity metadata | Fail rather than loading an arbitrary adapter |
+| Upgrade only the Parquet writer | Physical bytes can change; equal typed content has equal logical digest |
+| Missing or corrupt expected vault object, receipt, or retained authored selection | Build/verification fails with a safe, specific diagnostic |
 | Interrupt acquisition before or after writing the object | Original remains; retry verifies or completes one consistent accession |
 | Acquire identical bytes twice for distinct contexts | One object may have multiple accession/binding records; no invented economic duplicate |
 | Fail a check or interrupt before current-reference replacement | Prior complete generation remains selected; attempted inputs are not represented as certified |
 | Fail after reference replacement but before durability acknowledgement | Explicit uncertain acknowledgement, not rollback; selected generation is complete |
 | Two commands attempt to publish or append simultaneously | Exclusive local write or explicit refusal; no interleaving or lost decision |
-| Remove the installation and disposable caches, then restore retained financial inputs | Ordinary `uv` reinstallation of the recorded release enables uncached replay; no copied runtime, source, dependency tree, downstream lock, keyring, or original inbox is needed |
-| Verify the same published version with supported different Python, platform, or compatible dependencies | Report observed differences; matching financial tables/content/findings and ledger/summary pass, without whole-manifest equality |
+| Remove the installation, then restore retained financial inputs | Ordinary `uv` reinstallation of the recorded release enables replay; no copied runtime, source, dependency tree, downstream lock, keyring, or original inbox is needed |
+| Verify with the same published producer and importers in another supported runtime | Report the recorded and observed Python/platform facts; matching financial tables/content/findings and ledger/summary pass |
+| Compare position quantities against an explicit prior descriptor | Require its authenticated compatible summary, not its ledger, tables, or earlier comparison; no pin means no comparison |
 | Verify with a different published version or a development producer | Refuse substitution with a recorded-release installation instruction; no automatic environment repair |
-| Change only operational envelopes, runtime facts, or mechanically dependent manifest IDs | Financial replay projection remains equal; physical baseline integrity is still validated |
-| Change a financial amount, precision, lineage, finding, derivation, ledger, or summary | Located mismatch; baseline/current bytes and normal cache remain unchanged |
+| Change only runtime facts or mechanically dependent manifest IDs | Financial replay projection remains equal; physical baseline integrity is still validated |
+| Change a financial amount, precision, lineage, finding, derivation, ledger, or summary | Located mismatch; baseline and current-reference bytes remain unchanged |
 | Recorded release unavailable or unsupported | Explicit recovery limitation; no claim that every future resolution will reproduce results |
 | Build, inspect, or diagnose with network access monitored and denied | No attempted telemetry, crash upload, update check, or other automatic connection from `jbt` |
 | A component catches a denied Python socket or DNS attempt | Command fails before publication authorization or verification success; application guard does not claim a native sandbox |
@@ -204,7 +195,7 @@ Use a statement with opening 100.00, credit 20.00, debit 5.00, and closing 115.0
 | Fees allocated across several lots | Allocations plus explicit residual equal the original total |
 | Source total and units-times-price disagree | Preserve both; report discrepancy rather than choosing silently |
 | FX pair quoted in both directions with non-reciprocal rates | Two observations survive; no invented exact reciprocal |
-| Concurrent mark, index, and last-trade quotes for one instrument/market/instant | Three typed `mark`/`index`/`trade` prices survive; valuation chooses its declared basis without fallback |
+| Concurrent quotes for one instrument and market | Preserve distinct quotes; a ledger projection that cannot distinguish them rejects the ambiguity rather than choosing a price |
 | Negative price, zero-value meaningful leg, multiplier-bearing contract | No generic positivity assumption or pruning; unsupported renderer rejects explicitly |
 | Instrument ticker recycled, renamed, numeric, or punctuated | Stable identity separate from source aliases and valid rendered symbol |
 | ISIN at one broker and proprietary code at another | Source-scoped alias resolution with ambiguity and validity-date checks |
@@ -217,7 +208,7 @@ Use a statement with opening 100.00, credit 20.00, debit 5.00, and closing 115.0
 
 ## Investments and contracts
 
-The position, event, and lot schemas represent these cases. Booking and action processors implement their event-specific equations.
+Individual and pooled booking, transfers and corporate actions have producing workflows. For other families, the [worked examples](./schema-exercises.md#deferred-financial-histories) give outcomes and rejection cases to use when a source and consumer establish the required representation.
 
 | Case family | Cases and expected distinction |
 | --- | --- |
@@ -266,7 +257,7 @@ The position, event, and lot schemas represent these cases. Booking and action p
 
 ## Analysis and sharing
 
-The [analysis boundary](./analysis-boundary.md) owns consumer requirements. Its implementation must demonstrate:
+Snapshot integrity and authoritative booking protect today's table readers. The following report examples belong to the future consumer that needs them; missing report policy does not block the upstream build. The [analysis boundary](./analysis-boundary.md) separates those responsibilities:
 
 - Multi-table publication is one immutable snapshot; mixed build IDs, incompatible schemas, broken references, and duplicate keys fail.
 - A joint account arrives through different formats and periods: explicit authority counts it once, compares compatible overlaps, and rejects an ambiguous authority gap or overlap.

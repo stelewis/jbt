@@ -5,17 +5,17 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 import pytest
-from tests.integration.conformance.corpus import _read_spec, exact, load_case
+from tests.fixtures.model_checks import projected_model_checks
+from tests.integration.conformance.corpus import exact, load_case, read_spec
 from tests.integration.conformance.reader import replay_rows
 from tests.jbt.artifacts.snapshot_inputs import validate_projection
-from tests.jbt.model.test_quantity import history, source
+from tests.jbt.model.test_resolution import history, source
 
-from jbt.artifacts.attempt import read_target
 from jbt.artifacts.decisions import decode_decision_body, encode_decision_body
 from jbt.artifacts.integrity import byte_digest
-from jbt.checks.quantity import CheckKind, CheckStatus
-from jbt.contracts.schemas import model_artifact_schema, validate_document
-from jbt.contracts.validation import validate_source_sequence_directions
+from jbt.checks.results import CheckKind, CheckStatus
+from jbt.contracts.tables.sequences import validate_source_sequence_directions
+from jbt.contracts.values import objects, text
 from jbt.domain.canonical import JsonValue, encode_json
 from jbt.domain.decisions import ReviewBasisRef, decision_kind
 from jbt.domain.identity import (
@@ -34,23 +34,25 @@ from jbt.domain.journal import (
     entry_digest,
     select_journal,
 )
-from jbt.model.corrections import Decision
-from jbt.runtime.build import _derivations, _model_payload
-from jbt.runtime.checks import projected_model_checks, retained_source_checks
-from jbt.runtime.decisions import (
+from jbt.model.review import Decision
+from jbt.runtime.derivations import derivation_catalog
+from jbt.runtime.interpretation import Interpretation, interpret
+from jbt.runtime.inventory import inventory_issues
+from jbt.runtime.outputs import ledger, summary
+from jbt.runtime.project import ExtractInput, read_project
+from jbt.runtime.review.boundary import Boundary
+from jbt.runtime.review.requests import (
     DecisionRequest,
     LotSelectionRequest,
     TransferRequest,
-    _structural_body,
-    _structural_target,
 )
-from jbt.runtime.outputs import ledger, summary
-from jbt.runtime.project import read_project
-from jbt.runtime.resolution import ExtractInput
+from jbt.runtime.source_checks import retained_source_checks
+from jbt.runtime.table_checks import coverage_roles
 
 if TYPE_CHECKING:
     from tests.integration.conformance.reader import ReplayResult
 
+    from jbt.domain.guards import GuardTarget
     from jbt.runtime.project import Project
 
 pytestmark = pytest.mark.integration
@@ -282,8 +284,6 @@ def _opening(  # noqa: PLR0913 - opening evidence is separate from movement
         fees_complete=True,
         broker_lot_id=broker,
         book_commodity_id="USD",
-        reference=None,
-        reference_commodity_id=None,
         evidence=list(evidence),
     )
 
@@ -375,7 +375,7 @@ def _case(case: str) -> tuple[dict, tuple[bytes, ...]]:
         treatment, "FIFO", retain_source=case in {"brokerage", "three-lot-disposal"}
     )
     _seed(project, case, evidence)
-    spec = _read_spec(case + ".json")
+    spec = read_spec(case + ".json")
     for event in spec["events"]:
         key = event["id"]
         if key not in IDS[case]:
@@ -419,30 +419,26 @@ def _case(case: str) -> tuple[dict, tuple[bytes, ...]]:
 
 def _run(
     value: dict, extracts: tuple[bytes, ...], decisions: tuple[Decision, ...] = ()
-) -> tuple:
-    project = read_project(encode_json(value, integer_strings=False))
+) -> tuple[Project, Interpretation]:
+    project = read_project(value)
     inputs = tuple(
-        ExtractInput(selection, payload)
+        ExtractInput.from_bytes(selection, payload)
         for selection, payload in zip(project.sources, extracts, strict=True)
     )
     entries = tuple(decision.entry for decision in decisions)
     journal = select_journal(
         entries,
         head=JournalHead(len(entries), entry_digest(entries[-1]) if entries else None),
-        retained_heads=(),
     )
-    model = json.loads(_model_payload(project, inputs, decisions, journal, ()))
-    return project, model
+    return project, interpret(project, inputs, decisions, journal, ())
 
 
 def _reviewed_decision(
-    model: dict, request: DecisionRequest, *, prior: Decision | None = None
+    model: Interpretation, request: DecisionRequest, *, prior: Decision | None = None
 ) -> Decision:
-    boundary = tuple(read_target(item) for item in model["review"]["tail"])
-    expected = _structural_target(boundary, request)
-    body = _structural_body(
-        boundary, request, ReviewBasisRef("a" * 64, "b" * 64), expected
-    )
+    selection = request.resolve(Boundary(model.tail, frozenset()))
+    expected = selection.target
+    body = selection.body(ReviewBasisRef("a" * 64, "b" * 64))
     payload = encode_decision_body(body)
     return Decision(
         JournalEntry(
@@ -611,16 +607,18 @@ def _inventory_totals(replay: ReplayResult, position: str) -> tuple[Fraction, Fr
     return units, principal
 
 
-def _transfer_members(model: dict, units: int) -> tuple[str, str]:
+def _transfer_members(tail: tuple[GuardTarget, ...], units: int) -> tuple[str, str]:
     leg_ids = {}
-    for item in model["review"]["tail"]:
-        if item["table"] != "review_legs":
+    for item in tail:
+        if item.reference.table.value != "review_legs":
             continue
         leg = json.loads(
-            next(field["value"] for field in item["fields"] if field["name"] == "leg")
+            str(next(field.value for field in item.fields if field.name == "leg"))
         )
         if leg["account"] is not None and leg["commodity"] == "Q":
-            leg_ids[leg["account"], int(leg["amount"]["coefficient"])] = item["key"][0]
+            leg_ids[leg["account"], int(leg["amount"]["coefficient"])] = text(
+                item.reference.key[0], "leg"
+            )
     return leg_ids["bank", -units], leg_ids["card", units]
 
 
@@ -632,7 +630,7 @@ def _transfer_members(model: dict, units: int) -> tuple[str, str]:
 def test_transfer_processor_preserves_the_reviewed_origins(
     cases: tuple[str, ...], *, dated: bool
 ) -> None:
-    evidence = _read_spec(cases[0] + ".json")["processor_input"]
+    evidence = read_spec(cases[0] + ".json")["processor_input"]
     move = evidence["transfer"]
     source_project, extracts = history(
         (
@@ -681,14 +679,17 @@ def test_transfer_processor_preserves_the_reviewed_origins(
             ],
         )
     _, initial = _run(project, extracts)
-    outgoing, incoming = _transfer_members(initial, move["units"])
+    outgoing, incoming = _transfer_members(initial.tail, move["units"])
     link = _reviewed_decision(initial, TransferRequest((outgoing,), (incoming,), "Q"))
     _, ambiguous = _run(project, extracts, (link,))
-    (issue,) = ambiguous["inventory_issues"]
+    (issue,) = inventory_issues(ambiguous.book)
     assert issue["code"] == "ambiguous_lot"
-    lots = {item["broker_lot_id"]: item["lot_id"] for item in issue["candidates"]}
+    lots = {
+        item["broker_lot_id"]: text(item["lot_id"], "lot")
+        for item in objects(issue["candidates"], "candidates")
+    }
     for case in cases:
-        reviewed = _read_spec(case + ".json")["processor_input"]
+        reviewed = read_spec(case + ".json")["processor_input"]
         assert reviewed["fills"] == evidence["fills"]
         assert reviewed["transfer"] == move
         select = _reviewed_decision(
@@ -705,8 +706,8 @@ def test_transfer_processor_preserves_the_reviewed_origins(
             prior=link,
         )
         parsed, booked = _run(project, extracts, (link, select))
-        assert not [item for item in booked["findings"] if item["blocking"]]
-        tables = booked["tables"]
+        assert not [item for item in booked.book.resolution.findings if item.blocking]
+        tables = booked.tables
         validate_projection(parsed, tables)
         if case == "multi-origin":
             _assert_source_edge(project, tables, outgoing, incoming)
@@ -714,7 +715,7 @@ def test_transfer_processor_preserves_the_reviewed_origins(
 
 
 def _assert_transfer_result(case: str, parsed: Project, tables: dict) -> None:
-    expected = load_case(case).expected_answers["inventory"]
+    expected = read_spec(case + ".json")["expected_answers"]["inventory"]
     replay = replay_rows(tables, entity=parsed.entity.value)
     for alias in ("AQ", "BQ"):
         assert _inventory_totals(replay, POSITIONS[alias]) == (
@@ -767,12 +768,15 @@ def _reductions(tables: dict, event: str) -> tuple[list[dict], list[dict]]:
 @pytest.mark.parametrize("case", IDS)
 def test_individual_cost_processor(case: str) -> None:
     project, model = _run(*_case(case))
-    assert not [item for item in model["findings"] if item["blocking"]]
-    tables = model["tables"]
+    assert not [item for item in model.book.resolution.findings if item.blocking]
+    tables = model.tables
     validate_projection(project, tables)
     expected = load_case(case)
     replay = replay_rows(tables, entity=project.entity.value)
-    event_ids = {row["narration"]: row["txn_id"] for row in tables["transactions"]}
+    event_ids = {
+        row["narration"]: text(row["txn_id"], "transaction")
+        for row in tables["transactions"]
+    }
     if case == "brokerage":
         (lot,) = tables["lots"]
         assert (
@@ -813,7 +817,7 @@ def test_individual_cost_processor(case: str) -> None:
         )
     if case == "three-lot-disposal":
         matches = [
-            json.loads(row["text_value"])
+            json.loads(text(row["text_value"], "observation"))
             for row in tables["observations"]
             if row["field_name"] == "broker.lot_match"
         ]
@@ -825,15 +829,13 @@ def test_individual_cost_processor(case: str) -> None:
         ]
     if case == "compound-capitalized":
         assert b"capitalized_fee_posting_ids:" in ledger(project, tables)
-        reported = json.loads(
-            summary(project, tables, checks=[], baseline=None, baseline_digest=None)
-        )
+        reported = summary(project, tables, checks=[], baseline=None)
         assert "result" not in {
-            row["category_id"] for row in reported["category_flows"]
+            row["category_id"] for row in objects(reported["category_flows"], "flows")
         }
         assert [
             row["amount"]
-            for row in reported["category_flows"]
+            for row in objects(reported["category_flows"], "flows")
             if row["category_id"] == "expense"
         ] == [exact("1")]
 
@@ -871,15 +873,17 @@ def test_strict_candidate_diagnostics_are_retained_without_partial_disposal() ->
             ],
         )
     _, model = _run(value, extracts)
-    (issue,) = model["inventory_issues"]
-    validate_document(model, model_artifact_schema())
+    (issue,) = inventory_issues(model.book)
     assert issue["code"] == "ambiguous_lot"
     assert issue["blocking"]
-    assert sorted(item["broker_lot_id"] for item in issue["candidates"]) == [
+    assert sorted(
+        text(item["broker_lot_id"], "broker lot")
+        for item in objects(issue["candidates"], "candidates")
+    ) == [
         "FIRST",
         "SECOND",
     ]
-    assert model["tables"]["disposals"] == []
+    assert model.tables["disposals"] == []
 
 
 @pytest.mark.parametrize("cash_principal", [None, "99"])
@@ -947,27 +951,31 @@ def test_extracted_fill_reconciles_stated_principal_on_both_position_legs(
     extracts = (*extracts[:-1], encode_json(retained, integer_strings=False))
     project, model = _run(value, extracts)
     if cash_principal is not None:
-        (issue,) = model["inventory_issues"]
+        (issue,) = inventory_issues(model.book)
         assert issue["code"] == "unbalanced_booking_weights"
         assert issue["blocking"]
-        assert model["tables"]["lots"] == []
+        assert model.tables["lots"] == []
         return
     assert [
-        finding["code"] for finding in model["findings"] if finding["blocking"]
+        finding.code.value
+        for finding in model.book.resolution.findings
+        if finding.blocking
     ] == []
     assert any(
-        finding["code"] == "stated_total_disagrees_with_unit_price"
-        for finding in model["findings"]
+        finding.code.value == "stated_total_disagrees_with_unit_price"
+        for finding in model.book.resolution.findings
     )
-    tables = model["tables"]
+    tables = model.tables
     validate_projection(project, tables)
-    _derivations(project, model["derivations"])
+    derivation_catalog(project, model.derivations)
     inputs = tuple(
-        ExtractInput(selection, payload)
+        ExtractInput.from_bytes(selection, payload)
         for selection, payload in zip(project.sources, extracts, strict=True)
     )
     source_checks = retained_source_checks(project, inputs)
-    model_checks = projected_model_checks(tables, frozenset({CheckKind.MODEL}))
+    model_checks = projected_model_checks(
+        tables, frozenset({CheckKind.MODEL}), coverage_roles(project)
+    )
     assert source_checks
     assert all(check.status == CheckStatus.PASS for check in source_checks)
     assert model_checks
@@ -1000,7 +1008,7 @@ def test_extracted_fill_reconciles_stated_principal_on_both_position_legs(
         _value(row, "decimal_value")
         for row in tables["observations"]
         if row["record_kind"] == "postings"
-        and row["field_name"].startswith("component.")
+        and text(row["field_name"], "observation field").startswith("component.")
     } == {100, 2}
 
 
@@ -1025,10 +1033,10 @@ def test_authored_principal_is_retained_and_required_to_balance(principal: str) 
     )
     _, model = _run(value, extracts)
     if principal != "100":
-        (issue,) = model["inventory_issues"]
+        (issue,) = inventory_issues(model.book)
         assert issue["code"] == "unbalanced_booking_weights"
-        assert model["tables"]["lots"] == []
+        assert model.tables["lots"] == []
         return
-    (observation,) = model["tables"]["observations"]
+    (observation,) = model.tables["observations"]
     assert _value(observation, "decimal_value") == 100
     assert observation["declaration_id"] is not None

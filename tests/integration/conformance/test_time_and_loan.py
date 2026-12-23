@@ -8,7 +8,8 @@ import pytest
 from tests.integration.conformance.corpus import FixtureCase, load_case
 
 from jbt.contracts.declarations import validate_declaration
-from jbt.contracts.validation import ContractError, validate_tables
+from jbt.contracts.primitives import ContractError
+from jbt.contracts.validation import validate_tables
 from jbt.domain.errors import TemporalError
 from jbt.domain.time import (
     Precision,
@@ -190,7 +191,9 @@ def test_known_loan_split_replays_but_unallocated_observation_does_not_book() ->
         postings[posting["txn_id"]].append(posting)
     payment = postings[case.aliases["mortgage-payment"]]
     components = {row["posting_id"]: _number(row, "amount") for row in payment}
-    assert components[case.aliases["mortgage-cash"]] == -12
+    assert components[case.aliases["mortgage-cash"]] == -Fraction(
+        case.expected_answers["known_gross_payment"]
+    )
     assert components[case.aliases["mortgage-principal"]] == Fraction(
         case.expected_answers["known_principal_repaid"]
     )

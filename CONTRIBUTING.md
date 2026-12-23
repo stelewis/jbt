@@ -20,7 +20,7 @@ By contributing, you agree that your work is licensed under Apache-2.0.
 4. Make your changes and run the full quality gate locally:
 
    ```sh
-   uv run --locked ruff format && uv run --locked ruff check --fix && uv check --locked && uv run --locked tq check && uv run --locked pytest -q
+   uv run --locked ruff format && uv run --locked ruff check --fix && uv check --locked && uv run --locked pytest -q
    ```
 
    CI runs the same checks on pull requests.
@@ -52,7 +52,7 @@ Read or search the documents before starting larger changes; links in the [Devel
 - Formatting and linting are handled by [ruff](https://docs.astral.sh/ruff/).
 - Type checking uses [ty](https://docs.astral.sh/ty/).
 - Pre-commit hooks are managed by [prek](https://prek.j178.dev/).
-- Tests run with `pytest`; test quality is checked with `uv run --locked tq check`.
+- Tests run with `pytest`.
 
 ## Documentation
 

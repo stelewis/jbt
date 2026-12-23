@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from tests.fixtures.synthetic_importer.synthetic_statements.adapter import (
-    SECTION,
     Entry,
     Statement,
 )
@@ -98,16 +97,36 @@ def installed_cli(
     return _install_tool(selected.resolve(), plugin, directory)
 
 
-def test_installed_wheel_builds_with_packaged_and_external_importers(
+def test_installed_wheel_authors_and_replays_packaged_and_external_profiles(
     tmp_path: Path,
-    project_document: dict,
     installed_cli: Path,
 ) -> None:
     repository = Path(__file__).resolve().parents[2]
     root = tmp_path / "project"
-    root.mkdir()
     inbox = tmp_path / "inbox"
     inbox.mkdir()
+
+    def run(command: str, *arguments: str) -> dict:
+        return _cli(
+            command,
+            "--root",
+            str(root),
+            *arguments,
+            cwd=inbox,
+            executable=installed_cli,
+        )
+
+    run("init")
+    accounts = {
+        name: run("account", "add", name, "--kind", kind, "--currency", "USD")["id"]
+        for name, kind in (
+            ("Checking", "checking"),
+            ("Card", "card"),
+            ("External checking", "checking"),
+            ("Brokerage", "brokerage"),
+        )
+    }
+    equity = run("instrument", "add", "Example equity")["id"]
     statement = Statement(
         "2026-01-01",
         "2026-02-01",
@@ -119,35 +138,53 @@ def test_installed_wheel_builds_with_packaged_and_external_importers(
         complete=True,
         replaces=None,
     )
+    ofx = repository / "examples/checking-card"
+    flex = repository / "examples/brokerage"
     sources = (
         (
             "prior.ofx",
             "ofx",
             "bank-feed",
-            (
-                repository / "tests/jbt/importers/fixtures_synthetic/prior.ofx"
-            ).read_bytes(),
+            (ofx / "prior.ofx").read_bytes(),
+            ("Checking", "Card"),
         ),
         (
-            "opening.json",
+            "main.ofx",
+            "ofx",
+            "bank-feed",
+            (ofx / "main.ofx").read_bytes(),
+            (),
+        ),
+        (
+            "external.json",
             "synthetic-statements",
             "synthetic-feed",
-            Statement(
-                "2025-12-31", "2026-01-01", 100, (), complete=True, replaces=None
-            ).encode(),
+            statement.encode(),
+            ("External checking",),
         ),
-        ("main.json", "synthetic-statements", "synthetic-feed", statement.encode()),
+        (
+            "flex-opening.xml",
+            "ibkr-flex",
+            "broker-feed",
+            (flex / "flex-opening.xml").read_bytes(),
+            ("Brokerage",),
+        ),
+        (
+            "flex-activity.xml",
+            "ibkr-flex",
+            "broker-feed",
+            (flex / "flex-activity.xml").read_bytes(),
+            (),
+        ),
     )
-    accessions = []
-    for name, importer, scope, data in sources:
+    previews = {}
+    for name, importer, scope, data, bindings in sources:
         path = inbox / name
         path.write_bytes(data)
-        receipt = _cli(
-            "acquire",
-            "--root",
-            str(root),
+        preview = run(
+            "intake",
             str(path),
-            "--retry-key",
+            "--reference",
             name,
             "--acquired-at",
             "2026-02-02T00:00:00Z",
@@ -155,30 +192,110 @@ def test_installed_wheel_builds_with_packaged_and_external_importers(
             scope,
             "--importer",
             importer,
-            cwd=inbox,
-            executable=installed_cli,
+            *(("--accept-known",) if not bindings else ()),
         )
-        accessions.append(receipt["accession_id"])
-    project_document["sources"] = accessions
-    account = next(d for d in project_document["declarations"] if d["key"] == "bank")
-    account["payload"]["bindings"].append(
-        {
-            "source_scope_id": "synthetic-feed",
-            "source_section": SECTION,
-            "source_position_key": None,
+        previews[name] = preview
+        if name == "flex-opening.xml":
+            (token,) = preview["sections"][0]["instruments"]
+            run(
+                "instrument",
+                "bind",
+                "Example equity",
+                "--source-scope",
+                scope,
+                "--token",
+                token,
+            )
+        if bindings:
+            run(
+                "accept",
+                name,
+                "--fingerprint",
+                preview["fingerprint"],
+                *(
+                    arg
+                    for number, account in enumerate(bindings, 1)
+                    for arg in ("--bind", str(number), account)
+                ),
+            )
+        path.unlink()
+
+    def point(receipt: str, section: int, index: int, *, opening: bool = False) -> dict:
+        row = previews[receipt]["sections"][section - 1]["points"][index]
+        return {
+            "receipt": receipt,
+            "section": section,
+            "locator": row["locator"],
+            **({"observation": row["observation"]} if opening else {}),
         }
+
+    policies = [
+        {"account": identifier, "civil_zone": "Etc/UTC", "basis": "posted"}
+        for name, identifier in accounts.items()
+        if name != "Brokerage"
+    ] + [
+        {
+            "account": accounts["Brokerage"],
+            "civil_zone": "Etc/UTC",
+            "basis": "trade-date",
+            "holdings": [{"instrument": equity, "measurement": "quantity"}],
+        },
+    ]
+    adoptions = [
+        {
+            "kind": "adoption",
+            "account": accounts[name],
+            "start": start,
+            "opening": points,
+        }
+        for name, start, points in (
+            ("Checking", "2026-01-01", [point("prior.ofx", 1, 0, opening=True)]),
+            ("Card", "2026-01-01", [point("prior.ofx", 2, 0, opening=True)]),
+            ("External checking", "2026-01-01", []),
+            (
+                "Brokerage",
+                "2026-01-05",
+                [point("flex-opening.xml", 1, index, opening=True) for index in (1, 2)],
+            ),
+        )
+    ]
+    interval = previews["flex-activity.xml"]["sections"][0]["movement_intervals"][0]
+    assert (interval["start"], interval["end"]) == ("2026-01-05", "2026-01-13")
+    comparisons = [
+        {
+            "id": f"{kind}-{target}",
+            "kind": kind,
+            "required": True,
+            "account": accounts["Brokerage"],
+            "instrument": instrument,
+            "start": interval["start"],
+            "end": interval["end"],
+            "opening": opening,
+            "closing": point("flex-activity.xml", 1, 1),
+            "movements": [
+                {
+                    "receipt": "flex-activity.xml",
+                    "section": 1,
+                    "part_key": interval["part_key"],
+                }
+            ],
+        }
+        for kind in ("source", "model")
+        for target, instrument, opening in (
+            ("cash", None, point("flex-activity.xml", 1, 0)),
+            ("shares", equity, point("flex-opening.xml", 1, 2)),
+        )
+    ]
+    (root / "policy.json").write_text(
+        json.dumps({"schema_version": 1, "accounts": policies})
     )
-    project_path = root / "project.json"
-    project_path.write_text(json.dumps(project_document))
-    report = _cli(
-        "build",
-        "--root",
-        str(root),
-        "--project",
-        "project.json",
-        cwd=tmp_path,
-        executable=installed_cli,
+    (root / "facts.json").write_text(
+        json.dumps(
+            {"schema_version": 1, "facts": adoptions, "comparisons": comparisons}
+        )
     )
+
+    report = run("build", "--as-of", "2026-01-31")
     generation = root / report["generation"]
     execution = json.loads((generation / "execution.json").read_bytes())
     project = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))
@@ -188,10 +305,11 @@ def test_installed_wheel_builds_with_packaged_and_external_importers(
         "version": project["project"]["version"],
         "source_commit": None,
     }
-    builtin, external = execution["importers"]
-    assert builtin["importer_id"] == "ofx"
-    assert builtin["distribution"] == "jbt"
-    assert builtin["kind"] == "release"
+    flex_profile, ofx_profile, external = execution["importers"]
+    assert [
+        (profile["importer_id"], profile["distribution"], profile["kind"])
+        for profile in (flex_profile, ofx_profile)
+    ] == [("ibkr-flex", "jbt", "release"), ("ofx", "jbt", "release")]
     assert external == {
         "importer_id": "synthetic-statements",
         "distribution": "jbt-synthetic-statements",
@@ -199,6 +317,10 @@ def test_installed_wheel_builds_with_packaged_and_external_importers(
         "kind": "release",
         "profile": "synthetic-statements",
         "profile_version": 1,
-        "contract_version": 1,
+        "contract_version": 3,
         "maximum_bytes": 16_384,
     }
+    for name in ("record.json", "policy.json", "facts.json"):
+        (root / name).unlink()
+    root = root.rename(tmp_path / "relocated")
+    assert run("verify", "--baseline", report["descriptor_digest"])["equal"]

@@ -4,23 +4,27 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from tests.integration.conformance.attempt_reader import read_attempt
+from tests.fixtures.financial_build import build_fixture
+from tests.integration.conformance.attempt_reader import attempt_tables, read_attempt
 from tests.integration.conformance.corpus import approved_schemas
 from tests.integration.conformance.reader import read_snapshot, replay_rows
 
+from jbt.artifacts.integrity import ArtifactIntegrityError
 from jbt.domain.canonical import encode_json
-from jbt.runtime.decisions import (
+from jbt.runtime.replay import verify
+from jbt.runtime.review.commands import decide
+from jbt.runtime.review.requests import (
     DocumentLinkRequest,
     LifecycleLinkRequest,
     TransferRequest,
-    decide,
 )
-from jbt.runtime.worker import build, verify
-from jbt.storage.local import acquire, writer_lock
+from jbt.storage.acquisition import acquire
+from jbt.storage.journal import initialize_journal
+from jbt.storage.lock import writer_lock
 
 if TYPE_CHECKING:
     from jbt.runtime.execution import ObservedExecution
-    from jbt.runtime.worker import BuildReport
+    from jbt.runtime.publish import BuildReport
 
 pytestmark = [
     pytest.mark.integration,
@@ -77,7 +81,8 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
 ) -> None:
     """Prove retained guards, transit booking, sinks, and checked replay together."""
     example = Path(__file__).parents[2] / "examples/checking-card"
-    project = json.loads((example / "project.json").read_bytes())
+    fixture = Path(__file__).parent / "fixtures_synthetic/checking-card-machine.json"
+    project = json.loads(fixture.read_bytes())
     _transit(project)
     root = tmp_path / "record"
     root.mkdir()
@@ -96,6 +101,7 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
     (tmp_path / "main.ofx").write_bytes(main)
     (tmp_path / "receipt.txt").write_bytes(b"Invented purchase receipt: 8 USD\n")
     with writer_lock(root) as lock:
+        initialize_journal(root, lock=lock)
         sources = [
             acquire(
                 root,
@@ -125,17 +131,17 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
     project["configuration"]["as_of"] = "2026-03-01"
     (root / "project.json").write_bytes(encode_json(project, integer_strings=False))
 
-    def run() -> BuildReport:
-        return build(
+    def run(comparison: str | None = None) -> BuildReport:
+        return build_fixture(
             root,
             project="project.json",
             execution=release_execution,
-            comparison_baseline=None,
+            comparison_baseline=comparison,
         )
 
     initial = run()
     before = read_attempt(root, initial["attempt_digest"])
-    tables = before["model"]["tables"]
+    tables = attempt_tables(root, before, "transactions", "postings")
     transactions = {row["txn_id"]: row for row in tables["transactions"]}
     outgoing = next(
         row
@@ -160,9 +166,9 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         request=TransferRequest((outgoing["posting_id"],), (), "USD"),
         supersede=None,
     )
-    departed = run()
+    departed = run(initial["descriptor_digest"])
     in_transit = read_attempt(root, departed["attempt_digest"])
-    one_sided = in_transit["model"]["tables"]
+    one_sided = attempt_tables(root, in_transit, "links", "postings")
     assert not [row for row in one_sided["links"] if row["link_kind"] == "transfer"]
     transit = next(
         row for row in one_sided["postings"] if row["position_id"] == "transit"
@@ -184,7 +190,7 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
     after = read_attempt(root, completed["attempt_digest"])
     transfer = [
         row
-        for row in after["model"]["tables"]["links"]
+        for row in attempt_tables(root, after, "links")["links"]
         if row["link_kind"] == "transfer"
     ]
     assert {(row["member_role"], row["member_id"]) for row in transfer} == {
@@ -225,16 +231,23 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         request=LifecycleLinkRequest(failed["txn_id"], fee["txn_id"]),
         supersede=None,
     )
-    final = run()
+    (root / initial["generation"] / "summary.json").unlink()
+    comparison = root / departed["generation"]
+    for path in comparison.iterdir():
+        if path.name not in {"summary.json", "descriptor.json"}:
+            path.unlink()
+    final = run(departed["descriptor_digest"])
     linked = read_attempt(root, final["attempt_digest"])
-    assert {row["link_kind"] for row in linked["model"]["tables"]["links"]} == {
+    assert {
+        row["link_kind"] for row in attempt_tables(root, linked, "links")["links"]
+    } == {
         "transfer",
         "document",
         "lifecycle",
     }
     assert all(
         receipt["outcome"] == "applied"
-        for receipt in linked["model"]["review"]["receipts"]
+        for receipt in linked["evidence"]["review"]["receipts"]
     )
     generation = root / final["generation"]
     independent = read_snapshot(
@@ -256,6 +269,12 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
     }
     assert positions["cash"] == "93"
     assert positions["card-cash"] == "6"
+    transit_change = next(
+        row for row in report["changes"] if row["position_id"] == "transit"
+    )
+    assert [
+        transit_change[field]["coefficient"] for field in ("before", "after", "change")
+    ] == ["15", "0", "-15"]
     manifest = independent.manifest
     ordering_checks = [
         check for check in manifest["checks"] if check["check_kind"] == "commutativity"
@@ -274,3 +293,10 @@ def test_card_transfer_supersession_documents_and_fee_links_replay(  # noqa: PLR
         root, baseline_digest=final["descriptor_digest"], execution=release_execution
     )
     assert replay["equal"]
+    (comparison / "summary.json").write_bytes(b"{}")
+    with pytest.raises(ArtifactIntegrityError, match=r"digest: summary\.json"):
+        verify(
+            root,
+            baseline_digest=final["descriptor_digest"],
+            execution=release_execution,
+        )

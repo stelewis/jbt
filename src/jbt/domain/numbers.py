@@ -281,9 +281,7 @@ def _stored(coefficient: int, scale: int) -> ExactDecimal:
 
 
 def allocate_residual(
-    total: ExactDecimal,
-    weights: tuple[ExactDecimal, ...],
-    policy: RoundingPolicy,
+    total: ExactDecimal, weights: tuple[ExactDecimal, ...], policy: RoundingPolicy
 ) -> tuple[ExactDecimal, ...]:
     """Allocate by rounded cumulative shares in the supplied stable order."""
     if any(weight.coefficient.startswith("-") for weight in weights):

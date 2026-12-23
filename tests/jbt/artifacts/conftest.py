@@ -1,10 +1,9 @@
 import pytest
 from tests.jbt.artifacts.snapshot_inputs import SnapshotInput
 
-from jbt.artifacts.execution import ExecutionFacts, Producer
 from jbt.artifacts.integrity import byte_digest
 from jbt.artifacts.parquet import Compression, WriterSettings
-from jbt.artifacts.snapshot import BuildInput
+from jbt.artifacts.snapshot import BuildInput, ExecutionFacts, Producer
 from jbt.contracts.catalog import catalog
 from jbt.domain.canonical import encode_json
 

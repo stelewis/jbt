@@ -10,19 +10,17 @@ from tests.integration.conformance.corpus import (
     FixtureCase,
     _Bundle,
     case_ids,
-    fixture_cases,
     load_case,
 )
 from tests.integration.conformance.reader import canonical_bytes
 
-from jbt.contracts.catalog import catalog
 from jbt.contracts.declarations import validate_declaration
-from jbt.contracts.publication import _active_declarations
-from jbt.contracts.validation import (
-    ContractError,
-    validate_source_sequence_directions,
-    validate_tables,
+from jbt.contracts.manifest import (
+    validate_effective_declarations as _active_declarations,
 )
+from jbt.contracts.primitives import ContractError
+from jbt.contracts.tables.sequences import validate_source_sequence_directions
+from jbt.contracts.validation import validate_tables
 from jbt.domain.canonical import encode_json
 from jbt.domain.identity import (
     AcquiredAnchor,
@@ -145,7 +143,6 @@ def test_account_objects_preserve_defaults_and_irregular_periods() -> None:
         {
             "case_id": "synthetic-account",
             "expected_answers": {},
-            "oracle_notes": [],
             "events": [],
             "commodities": [],
             "accounts": [
@@ -240,16 +237,9 @@ def test_declaration_and_successor_ids_match_domain_without_display_labels() -> 
 
 
 @pytest.mark.parametrize("case_id", CASE_IDS)
-def test_complete_specimen_validates_real_tables_and_declarations(case_id: str) -> None:
+def test_complete_specimen_validates_tables_and_source_evidence(case_id: str) -> None:
     case = load_case(case_id)
     validate_tables(case.tables)
-    for declaration in case.tables["declarations"]:
-        payload = declaration["payload_json"]
-        assert isinstance(payload, str)
-        validate_declaration(json.loads(payload))
-    assert set(case.tables) == {table.name for table in catalog()}
-    assert case.oracle_notes
-    assert case.domain_records
     for source in case.tables["source_records"]:
         assert source["source_record_id"] == source_record_digest(
             AcquiredAnchor(
@@ -364,32 +354,6 @@ def test_identical_transfer_quantity_does_not_determine_transferred_principal() 
     assert b["principal"] == 90
     assert first.tables["disposals"] == alternative.tables["disposals"] == []
     assert len(first.tables["links"]) == len(alternative.tables["links"]) == 2
-
-
-def test_recorded_reference_settlements_are_not_calculated_again_by_reader() -> None:
-    case = load_case("reference")
-    settlements = [
-        _known_number(row, "amount") for row in case.tables["reference_settlements"]
-    ]
-    assert sorted(settlements) == [20, 30]
-    assert sum(settlements) == 50
-    collateral = sum(
-        _known_number(row, "amount")
-        for row in case.tables["postings"]
-        if row["position_id"] == case.aliases["margin"]
-    )
-    assert collateral == 160
-    assert (
-        sum(
-            _known_number(row, "units_delta")
-            for row in case.tables["inventory_changes"]
-        )
-        == 0
-    )
-    quotes = {row["basis"]: _known_number(row, "rate") for row in case.tables["prices"]}
-    assert quotes == {"mark": 103, "index": 102, "trade": 104}
-    assert 2 * quotes["mark"] * 10 == 2060
-    assert "settlement" not in quotes
 
 
 def test_gross_assertions_do_not_certify_netting_counterexamples() -> None:
@@ -870,46 +834,6 @@ def test_spinoff_basis_applications_bind_exact_parent_and_child_changes() -> Non
         validate_tables(swapped)
 
 
-def test_reference_transfer_preserves_carried_reference_across_positions() -> None:
-    case = load_case("reference-variants")
-    validate_tables(case.tables)
-    changed = deepcopy(case.tables)
-    for alias, field in (
-        ("variant-transfer-in", "reference_after"),
-        ("variant-three-B-close", "reference_before"),
-    ):
-        row = next(
-            row
-            for row in changed["reference_changes"]
-            if row["reference_change_id"] == case.aliases[alias]
-        )
-        _change_number(row, field, "102")
-    with pytest.raises(ContractError, match="reference_transfer_continuity"):
-        validate_tables(changed)
-
-
-def test_nary_outcomes_remain_distinct_and_links_do_not_generate_holdings() -> None:
-    case = load_case("outcomes")
-    outcome_members = [
-        row for row in case.tables["links"] if row["link_kind"] == "complete_set"
-    ]
-    assert {row["member_id"] for row in outcome_members} == {
-        case.aliases["O1"],
-        case.aliases["O2"],
-        case.aliases["O3"],
-    }
-    assert len(outcome_members) == 3
-    assert sum(row["member_role"] == "roll" for row in case.tables["links"]) == 2
-    amounts = defaultdict(Fraction)
-    for posting in case.tables["postings"]:
-        if posting["position_id"]:
-            amounts[posting["position_id"]] += _known_number(posting, "amount")
-    assert amounts[case.aliases["cash-A"]] == 0
-    for name in ("outcome-1", "outcome-2", "outcome-3"):
-        assert amounts[case.aliases[name]] == 0
-    assert case.tables["inventory_changes"] == []
-
-
 def _change_number(row: dict, field: str, coefficient: str, scale: int = 0) -> None:
     row[field + "_coefficient"] = coefficient
     row[field + "_scale"] = scale
@@ -951,11 +875,6 @@ def _mutated_tables(case_id: str, mutation: str) -> dict:
             and row["change_role"] == "target"
         )
         _change_number(target, "principal_delta", "999")
-    elif mutation == "reference_before":
-        close = next(
-            row for row in tables["reference_changes"] if row["change_kind"] == "close"
-        )
-        _change_number(close, "reference_before", "100")
     elif mutation == "both_lot_and_pool":
         target = next(
             row for row in tables["inventory_changes"] if row["pool_id"] is not None
@@ -993,7 +912,6 @@ def _mutated_tables(case_id: str, mutation: str) -> dict:
             "transfer_component",
             "allocation_component_conservation",
         ),
-        ("reference", "reference_before", "reference_continuity"),
         ("pools", "both_lot_and_pool", "inventory_slice"),
         ("participation", "pending_step", "recognized_step"),
         ("brokerage", "boundary_account", "boundary_leg"),
@@ -1008,10 +926,3 @@ def test_invalid_financial_specimens_fail_the_owning_constraint(
 ) -> None:
     with pytest.raises(ContractError, match=constraint):
         validate_tables(_mutated_tables(case_id, mutation))
-
-
-def test_every_catalog_table_has_a_nonempty_specimen() -> None:
-    populated = {
-        name for case in fixture_cases() for name, rows in case.tables.items() if rows
-    }
-    assert populated == {table.name for table in catalog()}

@@ -91,7 +91,7 @@ def _movement(context: ExtractionContext, entry: dict) -> dict:
 
 
 class BrokerageImporter:
-    contract_version = 1
+    contract_version = 3
     profile = "synthetic-brokerage"
     profile_version = 1
     maximum_bytes = 16_384
@@ -151,7 +151,7 @@ class BrokerageImporter:
                 }
             )
         return {
-            "schema_version": 1,
+            "schema_version": self.contract_version,
             "source_scope_id": context.source_scope_id,
             "source_blob_digest": context.source_blob_digest,
             "importer_id": context.importer_id,
@@ -169,9 +169,11 @@ class BrokerageImporter:
                     {
                         "section_id": SECTION,
                         "source_class": "statement",
+                        "input_kind": "brokerage_statement",
                         "institution": "Synthetic Institution",
                         "source_account_identifier": "SYNTHETIC-ACCOUNT",
                         "stated_currency": "USD",
+                        "cash_currencies": ["USD"],
                         "account_context": [],
                         "revisions": [],
                         "evidence_parts": parts,

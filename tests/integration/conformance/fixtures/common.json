@@ -97,16 +97,6 @@
       "counterparty": "lender",
       "measurement": "quantity",
       "inventory": "quantity"
-    },
-    {
-      "id": "margin",
-      "account": "A",
-      "commodity": "USD",
-      "kind": "claim",
-      "counterparty": "custodian",
-      "measurement": "quantity",
-      "inventory": "quantity",
-      "purpose": "collateral"
     }
   ],
   "policies": [

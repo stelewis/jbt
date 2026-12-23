@@ -9,7 +9,7 @@ Core contributor commands for day-to-day work.
 
 Create or update the developer environment from the committed, reviewed `uv.lock` without silently re-resolving dependencies. Supported Python is 3.14 or later; `uv` may select an installed interpreter or provision one.
 
-Use `uv run --locked jbt build --root <synthetic-root> --project project.json` to try application changes. An editable checkout records a development producer and bypasses persistent stage cache, even when clean. Keep source unchanged during a command.
+Use the [authoring walkthrough](../../user/quickstart.md) with `uv run --locked jbt` to try application changes in a fresh synthetic record. An editable checkout records a development producer, even when clean. Keep source unchanged during a command.
 
 ## Fast edit loop
 
@@ -32,7 +32,7 @@ The [contract dependencies](./contract-dependencies.md) include native libraries
 
 ## Full quality gate
 
-- `uv run --locked ruff format --check && uv run --locked ruff check && uv check --locked && uv run --locked tq check && uv run --locked pytest -q`
+- `uv run --locked ruff format --check && uv run --locked ruff check && uv check --locked && uv run --locked pytest -q`
 
 Run this combined check before opening or updating a pull request. For changes to packaging or installed entry points, also follow the [wheel smoke test](../standards/releases.md#build-and-smoke-test-the-release).
 

@@ -4,23 +4,14 @@ A reproducible build system for financial records.
 
 `jbt` turns archived financial sources and versioned human decisions into reproducible financial records. It brings build-system discipline to Plain Text Accounting: preserve source facts, reconcile statements, track corrections, and regenerate ledgers and other outputs from declared inputs.
 
-## Installation
-
-<!--
-Replace this section with the shortest user-facing installation path.
--->
-
 ## Usage
 
-The project is currently in pre-alpha development and is not ready for use with real financial records.
-
-<!-- Replace this section with the shortest path to a useful run. -->
+`jbt` is pre-alpha and is not ready for real financial records. Follow the [quickstart](docs/user/quickstart.md) to create a fresh synthetic record, reconcile checking, card and brokerage evidence, and verify a retained build.
 
 ## Documentation
 
 Start with [docs/index.md](docs/index.md).
 
-- [Quickstart](docs/user/quickstart.md)
 - [Project overview](docs/user/about.md)
 
 ## Contributing

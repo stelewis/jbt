@@ -59,12 +59,6 @@
     "unallocated_principal": null,
     "unallocated_interest": null
   },
-  "negative_cases": [
-    {"id": "unresolved-fold", "mutation": "omit_offset_and_resolution", "owner": "civil-time", "expected": "required_instant_unresolved"},
-    {"id": "conflicting-fold", "mutation": "earlier_offset_with_later_decision", "owner": "civil-time", "expected": "zone_offset_disagreement"},
-    {"id": "utc-period-substitution", "mutation": "use_utc_date_instead_of_local", "owner": "civil-coverage", "expected": "wrong-period"},
-    {"id": "invent-loan-allocation", "mutation": "derive_principal_interest_from_gross", "owner": "loan-evidence", "expected": "missing-allocation"}
-  ],
   "events": [
     {
       "id": "unallocated-loan-observation",

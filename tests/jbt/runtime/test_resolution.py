@@ -5,17 +5,19 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 import pytest
+from tests.fixtures.model_checks import projected_model_checks
 from tests.fixtures.synthetic_importer.synthetic_statements.adapter import (
     SECTION,
     Entry,
     Statement,
     importer,
 )
-from tests.jbt.model.test_quantity import history, run, source
+from tests.jbt.model.test_resolution import history, run, source
 
-from jbt.artifacts.beancount import BeancountProjectionError
+from jbt.artifacts.beancount.policy import BeancountProjectionError
 from jbt.artifacts.integrity import byte_digest
-from jbt.checks.quantity import CheckKind, CheckStatus
+from jbt.checks.results import CheckKind, CheckStatus
+from jbt.contracts.primitives import ContractError
 from jbt.domain.canonical import encode_json
 from jbt.domain.identity import Occurrence, event_id
 from jbt.domain.ids import RecordId, RecordKind, SemanticKey
@@ -23,33 +25,28 @@ from jbt.domain.quantity import EventState, FactKind
 from jbt.domain.time import TimeRole
 from jbt.extraction import ExtractionContext
 from jbt.extraction import extract as extract_wire
-from jbt.model.booking import book
-from jbt.model.quantity import (
-    AuthorityMode,
-    EventKind,
-    FindingCode,
-    ResolutionStatus,
-    SupportKind,
-    resolve,
-)
-from jbt.runtime.checks import (
-    projected_account_checks,
-    projected_model_checks,
-)
+from jbt.model.booking.engine import book
+from jbt.model.enrichment import resolve
+from jbt.model.events import EventKind, ResolutionStatus, SupportKind
+from jbt.model.findings import FindingCode
+from jbt.model.policy import AuthorityMode
 from jbt.runtime.outputs import ledger
-from jbt.runtime.project import Declaration, Project, read_project
-from jbt.runtime.resolution import (
-    ExtractInput,
-    Prepared,
-    prepare,
-    project_resolution,
-    source_civil_context,
-)
+from jbt.runtime.project import ExtractInput, Project, read_project
+from jbt.runtime.projection import Prepared, project_resolution
+from jbt.runtime.resolution import prepare
+from jbt.runtime.table_checks import coverage_roles, projected_account_checks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
-    from pytest_mock import MockerFixture
+
+def _retained_inputs(
+    project: Project, payloads: Iterable[bytes]
+) -> tuple[ExtractInput, ...]:
+    return tuple(
+        ExtractInput.from_bytes(selection, payload)
+        for selection, payload in zip(project.sources, payloads, strict=True)
+    )
 
 
 def test_dimension_projection_does_not_select_an_earlier_listed_future_revision(
@@ -72,10 +69,25 @@ def test_dimension_projection_does_not_select_an_earlier_listed_future_revision(
         declaration
         for declaration in project.declarations
         if declaration.key == current["key"]
-        and declaration.valid_from != date(2027, 1, 1)
+        and declaration.validity.start != date(2027, 1, 1)
     )
-    assert account["declaration_id"] == expected.revision
+    assert account["declaration_id"] == expected.revision.value
     assert account["institution"] == current["payload"]["institution"]
+
+
+def test_symbol_validity_must_overlap_its_commodity_revision(
+    project_document: dict,
+    make_inputs: Callable[[dict], tuple[Project, tuple[ExtractInput, ...]]],
+) -> None:
+    commodity = next(
+        item
+        for item in project_document["declarations"]
+        if item["payload"]["kind"] == "commodity" and item["payload"]["symbols"]
+    )
+    commodity["valid_from"], commodity["valid_to"] = "2000-01-01", "2025-01-01"
+    project, extracts = make_inputs(project_document)
+    with pytest.raises(ContractError, match="symbol_validity_disjoint"):
+        prepare(project, extracts)
 
 
 @pytest.mark.parametrize("suffix", [b"", b"\n\n"])
@@ -106,14 +118,8 @@ def test_ofx_source_replacement_preserves_identity_and_selected_evidence(
         )
     )
     value, extracts = history((original, corrected))
-    project = read_project(encode_json(value, integer_strings=False))
-    prepared = prepare(
-        project,
-        tuple(
-            ExtractInput(selection, payload)
-            for selection, payload in zip(project.sources, extracts, strict=True)
-        ),
-    )
+    project = read_project(value)
+    prepared = prepare(project, _retained_inputs(project, extracts))
     assert len(prepared.inputs.source_revisions) == 1
     original_movement = next(
         m
@@ -186,14 +192,8 @@ def test_ofx_source_deletion_adapts_retracted_not_cancelled_state() -> None:
         b"<CORRECTFITID>original-key</CORRECTFITID><CORRECTACTION>DELETE</CORRECTACTION>",
     )
     value, extracts = history((original, deletion))
-    project = read_project(encode_json(value, integer_strings=False))
-    prepared = prepare(
-        project,
-        tuple(
-            ExtractInput(selection, payload)
-            for selection, payload in zip(project.sources, extracts, strict=True)
-        ),
-    )
+    project = read_project(value)
+    prepared = prepare(project, _retained_inputs(project, extracts))
     resolution = resolve(prepared.inputs)
     (event,) = [event for event in resolution.events if event.declaration is None]
     assert event.state == EventState.RETRACTED
@@ -211,7 +211,7 @@ def synthetic_inputs(
         context = ExtractionContext(
             "synthetic-feed", byte_digest(raw), "synthetic-statements"
         )
-        documents.append(json.loads(extract_wire(importer, raw, context)))
+        documents.append(extract_wire(importer, raw, context).value)
     project_document["sources"] = [d["source_blob_digest"] for d in documents]
     account = next(d for d in project_document["declarations"] if d["key"] == "bank")
     account["payload"]["bindings"].append(
@@ -222,10 +222,9 @@ def synthetic_inputs(
         }
     )
     project_document["configuration"]["as_of"] = "2026-03-02"
-    project = read_project(encode_json(project_document, integer_strings=False))
-    return project, tuple(
-        ExtractInput(selection, encode_json(document, integer_strings=False))
-        for selection, document in zip(project.sources, documents, strict=True)
+    project = read_project(project_document)
+    return project, _retained_inputs(
+        project, (encode_json(value, integer_strings=False) for value in documents)
     )
 
 
@@ -365,9 +364,7 @@ def test_authority_adapter_resolves_registry_basis_role_and_source_scope_names()
     None
 ):
     value, extracts = history()
-    project = read_project(encode_json(value, integer_strings=False))
-    configuration = project.configuration_document()
-    configuration["source_authority"] = [
+    value["configuration"]["source_authority"] = [
         {
             "account_id": "bank",
             "fact_kind": "movement",
@@ -378,16 +375,8 @@ def test_authority_adapter_resolves_registry_basis_role_and_source_scope_names()
             "source_scope_id": "bank-feed",
         }
     ]
-    project = replace(
-        project, configuration=encode_json(configuration, integer_strings=False)
-    )
-    prepared = prepare(
-        project,
-        tuple(
-            ExtractInput(selection, payload)
-            for selection, payload in zip(project.sources, extracts, strict=True)
-        ),
-    )
+    project = read_project(value)
+    prepared = prepare(project, _retained_inputs(project, extracts))
     (authority,) = prepared.inputs.authorities
     assert authority.account.value == "bank"
     assert authority.fact_kind == FactKind.MOVEMENT
@@ -409,12 +398,11 @@ def test_native_balance_guard_evidence_blocks_unresolved_commodity() -> None:
         if record["kind"] == "assertion" and record["source_section"] == section
     )
     assertion["payload"]["observations"][0]["commodity_token"] = "UNKNOWN"  # noqa: S105
-    project = read_project(encode_json(value, integer_strings=False))
+    project = read_project(value)
     prepared = prepare(
         project,
-        tuple(
-            ExtractInput(selection, encode_json(payload, integer_strings=False))
-            for selection, payload in zip(project.sources, retained, strict=True)
+        _retained_inputs(
+            project, (encode_json(value, integer_strings=False) for value in retained)
         ),
     )
     native = next(
@@ -445,12 +433,11 @@ def test_disagreeing_status_semantics_in_one_scope_block_affected_events() -> No
     for mapping in retained[-1]["status_mappings"]:
         if mapping["candidate_state"] == "recognized":
             mapping["candidate_state"] = "pending"
-    project = read_project(encode_json(value, integer_strings=False))
+    project = read_project(value)
     prepared = prepare(
         project,
-        tuple(
-            ExtractInput(selection, encode_json(payload, integer_strings=False))
-            for selection, payload in zip(project.sources, retained, strict=True)
+        _retained_inputs(
+            project, (encode_json(value, integer_strings=False) for value in retained)
         ),
     )
     resolution = resolve(prepared.inputs)
@@ -462,14 +449,8 @@ def test_disagreeing_status_semantics_in_one_scope_block_affected_events() -> No
 
 def test_reviewed_membership_and_retirement_publish_declaration_provenance() -> None:
     value, extracts = history()
-    project = read_project(encode_json(value, integer_strings=False))
-    prepared = prepare(
-        project,
-        tuple(
-            ExtractInput(selection, payload)
-            for selection, payload in zip(project.sources, extracts, strict=True)
-        ),
-    )
+    project = read_project(value)
+    prepared = prepare(project, _retained_inputs(project, extracts))
     resolution = resolve(prepared.inputs)
     original = next(e for e in resolution.events if e.support)
     decision = RecordId(project.entity, RecordKind.DECLARATION_REVISION, "a" * 64)
@@ -530,9 +511,7 @@ def test_reviewed_membership_and_retirement_publish_declaration_provenance() -> 
     } == {"txn_id", "support_kind"}
 
 
-def test_preparation_decodes_declarations_once_and_preserves_authored_metadata(
-    mocker: MockerFixture,
-) -> None:
+def test_projection_preserves_authored_metadata_and_rule_evidence() -> None:
     value, extracts = history()
     record = next(d for d in value["declarations"] if d["key"] == "initial-cash")[
         "payload"
@@ -565,14 +544,9 @@ def test_preparation_decodes_declarations_once_and_preserves_authored_metadata(
     )
     record["legs"][0]["posting_role"] = "principal"
     record["legs"][0]["symbol_as_stated"] = "stated USD"
-    project = read_project(encode_json(value, integer_strings=False))
-    inputs = tuple(
-        ExtractInput(selection, payload)
-        for selection, payload in zip(project.sources, extracts, strict=True)
-    )
-    decoded = mocker.spy(Declaration, "decode")
+    project = read_project(value)
+    inputs = _retained_inputs(project, extracts)
     prepared = prepare(project, inputs)
-    assert decoded.call_count == len(project.declarations)
     assert all(
         set(fields) <= {"description_as_stated", "links", "tags"}
         for fields in prepared.transaction_fields.values()
@@ -580,13 +554,8 @@ def test_preparation_decodes_declarations_once_and_preserves_authored_metadata(
 
     resolution = resolve(prepared.inputs)
     tables = project_resolution(prepared, book(prepared.booking, resolution))
-    assert decoded.call_count == len(project.declarations)
     revision = next(d.revision for d in project.declarations if d.key == "initial-cash")
-    event = next(
-        event
-        for event in resolution.events
-        if event.declaration is not None and event.declaration.value == revision
-    )
+    event = next(event for event in resolution.events if event.declaration == revision)
     transaction = next(
         t for t in tables["transactions"] if t["txn_id"] == event.identity.value
     )
@@ -602,8 +571,8 @@ def test_preparation_decodes_declarations_once_and_preserves_authored_metadata(
         and row["field_name"] == "tags"
     }
     assert tag_evidence == {
-        revision,
-        next(d.revision for d in project.declarations if d.key == "opening-tags"),
+        revision.value,
+        next(d.revision.value for d in project.declarations if d.key == "opening-tags"),
     }
     posting = next(
         p
@@ -738,10 +707,11 @@ def test_authored_assertion_and_timed_note_project_actual_records_and_provenance
     value["declarations"].append(note)
     project, _, resolution, tables = run(value, extracts)
     assert not any(f.blocking for f in resolution.findings)
-    assert all(
-        c.status == CheckStatus.PASS
-        for c in projected_model_checks(tables, frozenset({CheckKind.MODEL}))
+    checks = projected_model_checks(
+        tables, frozenset({CheckKind.MODEL}), coverage_roles(project)
     )
+    assert checks
+    assert all(c.status == CheckStatus.PASS for c in checks)
     (note_row,) = [r for r in tables["transactions"] if r["event_kind"] == "note"]
     (time,) = [r for r in tables["event_times"] if r["record_id"] == note_row["txn_id"]]
     assert (time["date_role"], time["timestamp_local"]) == ("occurred", "12:34:56.123")
@@ -755,7 +725,7 @@ def test_authored_assertion_and_timed_note_project_actual_records_and_provenance
     mapping = deepcopy(value["configuration"]["rendering"][0])
     mapping["target"] = {"table": "transactions", "key": [note_row["txn_id"]]}
     value["configuration"]["rendering"].append(mapping)
-    rendered_project = read_project(encode_json(value, integer_strings=False))
+    rendered_project = read_project(value)
     assert b"Invented audit note" in ledger(rendered_project, tables)
 
 
@@ -769,7 +739,7 @@ def test_authored_fact_policy_revisions_select_one_identity_at_the_horizon() -> 
     assert not any(f.blocking for f in resolution.findings)
     assert len([t for t in tables["transactions"] if t["event_kind"] == "opening"]) == 2
     current = next(
-        d.revision
+        d.revision.value
         for d in project.declarations
         if d.key == "initial-cash" and d.applies(date(2026, 2, 1))
     )
@@ -876,55 +846,31 @@ def test_exact_source_time_stays_retained_when_interpretation_is_blocked(
     }
 
 
-@pytest.mark.parametrize(
-    ("clock", "expected"),
-    [
-        ("04:50:00", ("bank", date(2026, 1, 31))),
-        ("05:00:00", ("bank-later", date(2026, 2, 1))),
-    ],
-)
-def test_source_context_selects_revision_by_converted_not_source_day(
-    clock: str,
-    expected: tuple[str, date],
-) -> None:
-    value, _ = history()
-    earlier = next(d for d in value["declarations"] if d["key"] == "bank")
-    earlier["payload"]["civil_zone"] = "America/New_York"
-    later = deepcopy(earlier)
-    earlier["valid_to"] = later["valid_from"] = "2026-02-01"
-    later["key"] = later["payload"]["account_id"] = "bank-later"
-    value["declarations"].append(later)
-    project = read_project(encode_json(value, integer_strings=False))
-    binding = earlier["payload"]["bindings"][0]
-    source = {
-        "timestamp_date": "2026-02-01",
-        "timestamp_local": clock,
-        "timestamp_offset_seconds": 0,
-        "timestamp_zone": None,
-        "timestamp_precision": "second",
-        "timestamp_fraction_digits": None,
-    }
-    scope = SemanticKey(binding["source_scope_id"])
-    section = SemanticKey(binding["source_section"])
-    account, zone, converted = source_civil_context(
-        project, scope=scope, section=section, time=source
-    )
-    assert (account.value, converted.date) == expected
-    assert zone == "America/New_York"
+@pytest.mark.parametrize("keep_timed_parts", [True, False])
+def test_statement_dating_ignores_observation_sets(*, keep_timed_parts: bool) -> None:
+    value, extracts = history()
+    document = json.loads(extracts[-1])
+    section = document["source_scope"]["sections"][0]
+    membership = {"part_key": "all", "kind": "observation_set", "record_locators": []}
+    section["evidence_parts"] = [
+        membership,
+        *(section["evidence_parts"] if keep_timed_parts else ()),
+    ]
+    prepared = prepare_changed_download(value, extracts, document)
+    dated = [
+        statement
+        for statement in prepared.inputs.statements
+        if statement.section.value == section["section_id"]
+    ]
+    assert len(dated) == 1 + keep_timed_parts
 
 
 def prepare_changed_download(
     value: dict, extracts: tuple[bytes, ...], retained: dict
 ) -> Prepared:
-    project = read_project(encode_json(value, integer_strings=False))
+    project = read_project(value)
     payloads = (*extracts[:-1], encode_json(retained, integer_strings=False))
-    return prepare(
-        project,
-        tuple(
-            ExtractInput(selection, payload)
-            for selection, payload in zip(project.sources, payloads, strict=True)
-        ),
-    )
+    return prepare(project, _retained_inputs(project, payloads))
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -1071,3 +1017,18 @@ def test_pending_binding_uses_initiation_before_supplementary_authorization() ->
     )
     assert event.effective_role == TimeRole.INITIATED
     assert dict(event.times)[TimeRole.INITIATED].date == pending.when
+
+
+def test_hold_expiry_stays_retained_without_a_model_time_role() -> None:
+    value, extracts = history()
+    retained = json.loads(extracts[-1])
+    payload = next(
+        r["payload"]
+        for r in retained["records"]
+        if r["kind"] == "transaction"
+        and any(t["date_role"] == "initiated" for t in r["payload"]["times"])
+    )
+    payload["times"].append({**payload["times"][0], "date_role": "expires"})
+    prepared = prepare_changed_download(value, extracts, retained)
+    (pending,) = [m for m in prepared.inputs.movements if m.state == EventState.PENDING]
+    assert {role for role, _ in pending.times} == {TimeRole.INITIATED}

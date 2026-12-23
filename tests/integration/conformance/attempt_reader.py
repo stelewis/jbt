@@ -1,4 +1,4 @@
-"""Independent retained native-model review and applicability consumer."""
+"""Independent retained attempt review and applicability consumer."""
 
 import hashlib
 import json
@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING, Any
 from tests.integration.conformance.consumer_arithmetic import read_number
 from tests.integration.conformance.decision_bodies import read_decision_body
 from tests.integration.conformance.journal_reader import read_entry, read_journal
-from tests.integration.conformance.reader import ReaderError, canonical_bytes
+from tests.integration.conformance.reader import (
+    ReaderError,
+    canonical_bytes,
+    read_parquet_tables,
+    read_pinned_file,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -132,48 +137,95 @@ def _review_report(root: Path, payload: bytes) -> dict:
             "schema_version",
             "attempt_digest",
             "selection",
-            "model_digest",
+            "evidence_digest",
+            "generation_digest",
             "checks",
             "failure",
         }
         and type(report["schema_version"]) is int
-        and report["schema_version"] == 3,
+        and report["schema_version"] == 4,
         "closed review report",
     )
-    digest = report.pop("model_digest")
-    report["model"] = None
+    digest = report.pop("evidence_digest")
+    generation = report["generation_digest"]
+    _require(
+        (generation is not None) == (report["failure"] is None)
+        and (
+            generation is None
+            or (
+                isinstance(generation, str)
+                and re.fullmatch(r"[0-9a-f]{64}", generation) is not None
+                and digest is not None
+            )
+        ),
+        "review disposition",
+    )
+    report["evidence"] = None
     if digest is not None:
         _require(
             isinstance(digest, str)
             and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
-            "model digest",
+            "evidence digest",
         )
-        payload = (root / "review-models" / digest).read_bytes()
-        _require(hashlib.sha256(payload).hexdigest() == digest, "model seal")
-        model = _document(payload)
+        payload = (root / "review-evidence" / digest).read_bytes()
+        _require(hashlib.sha256(payload).hexdigest() == digest, "evidence seal")
+        evidence = _document(payload)
         _require(
-            set(model)
+            set(evidence)
             == {
                 "schema_version",
-                "tables",
+                "context",
                 "findings",
                 "determinations",
-                "derivations",
-                "booking_checks",
                 "inventory_issues",
                 "review",
             }
-            and type(model["schema_version"]) is int
-            and model["schema_version"] == 2,
-            "closed native report model",
+            and type(evidence["schema_version"]) is int
+            and evidence["schema_version"] == 1
+            and (evidence["context"] is None) == (generation is not None),
+            "closed review evidence and disposition",
         )
-        review = model["review"]
+        review = evidence["review"]
         _require(
             set(review) == {"tail", "receipts", "rules", "proposals"},
             "closed review evidence",
         )
-        report["model"] = model
+        report["evidence"] = evidence
     return report
+
+
+def attempt_tables(root: Path, report: dict, *names: str) -> dict[str, list[dict]]:
+    """Read provisional review context or independently inspect pinned Parquet."""
+    generation = report["generation_digest"]
+    if generation is None:
+        return {name: report["evidence"]["context"][name] for name in names}
+    path = root / "generations" / generation
+    descriptor = json.loads(read_pinned_file(path, "descriptor.json", generation))
+    manifest = json.loads(
+        read_pinned_file(path, "manifest.json", descriptor["manifest_digest"])
+    )
+    _require(
+        [
+            item["digest"]
+            for item in manifest["inputs"]
+            if item["role"] == "retained-input-snapshot" and item["kind"] == "inputs"
+        ]
+        == [report["selection"]["input_digest"]],
+        "generation selection lineage",
+    )
+    digests = {item["path"]: item["byte_digest"] for item in descriptor["payloads"]}
+    schema = json.loads(
+        read_pinned_file(path, "tabular_schema.json", digests["tabular_schema.json"])
+    )
+    specifications = {
+        spec["name"]: spec for spec in schema["tables"] if spec["name"] in names
+    }
+    for name in names:
+        filename = f"{name}.parquet"
+        read_pinned_file(path, filename, digests[filename])
+    return read_parquet_tables(
+        path.resolve(), {"tables": [specifications[name] for name in names]}
+    )
 
 
 def _occurrence(value: str) -> dict:
@@ -232,11 +284,8 @@ def _leg(value: str | dict, *, native: bool = False) -> dict:
             "fee",
             "tax_withheld",
             "accrued_interest",
-            "variation_margin",
-            "funding",
             "borrow_fee",
             "cash",
-            "collateral",
             "book_result",
             "rounding",
         },
@@ -768,8 +817,7 @@ def _body_operands(body: dict, target: dict) -> None:
     )
 
 
-def _boundary(report: dict, key: str | None) -> list[dict]:
-    review = report["model"]["review"]
+def review_boundary(review: dict, key: str | None) -> list[dict]:
     inventory: dict[tuple, list[dict]] = {}
     for target in review["tail"]:
         _fields(target)
@@ -871,10 +919,10 @@ def _body_chain(entries: list[bytes], bodies: dict[str, bytes]) -> None:
         variants[key] = variant
 
 
-def _order_edges(model: dict, orders: list[tuple[dict, dict, dict]]) -> None:
+def _order_edges(tables: dict, orders: list[tuple[dict, dict, dict]]) -> None:
     declarations = {
         row["document_locator"]: row
-        for row in model["tables"]["declarations"]
+        for row in tables["declarations"]
         if row["declaration_kind"] == "order"
     }
     expected = {}
@@ -884,7 +932,7 @@ def _order_edges(model: dict, orders: list[tuple[dict, dict, dict]]) -> None:
         if receipt["outcome"] == "applied":
             expected[row["declaration_id"]] = (body["before"], body["after"])
     seen = set()
-    for edge in model["tables"]["book_step_dependencies"]:
+    for edge in tables["book_step_dependencies"]:
         if edge["constraint_kind"] != "decision":
             continue
         revision = edge["declaration_id"]
@@ -895,15 +943,17 @@ def _order_edges(model: dict, orders: list[tuple[dict, dict, dict]]) -> None:
             "order edge differs from reviewed endpoints",
         )
         seen.add(revision)
-    if not any(item["blocking"] for item in model["findings"]):
-        _require(seen == expected.keys(), "missing applied order edge")
+    _require(seen == expected.keys(), "missing applied order edge")
 
 
 def read_attempt(root: Path, attempt: str) -> dict:
     """Read only selected immutable evidence, never later live journal state."""
-    witness = (root / "attempts" / f"{attempt}.selection").read_bytes()
-    _require(hashlib.sha256(witness).hexdigest() == attempt, "attempt witness")
     invocation = _document(_retained(root, attempt))
+    _require(
+        set(invocation) == {"schema_version", "input_digest", "nonce"}
+        and invocation["schema_version"] == 2,
+        "attempt witness",
+    )
     selected = _document(_retained(root, invocation["input_digest"]))
     reference = _document((root / "attempts" / f"{attempt}.report").read_bytes())
     report = _review_report(root, _retained(root, reference["report_digest"]))
@@ -912,17 +962,23 @@ def read_attempt(root: Path, attempt: str) -> dict:
         report["selection"]["input_digest"] == invocation["input_digest"],
         "input selection lineage",
     )
-    if report["model"] is None:
+    if report["evidence"] is None:
         _require(report["failure"] is not None, "located failed attempt")
         return report
     journal = selected["journal"]
     _require(
         type(selected["schema_version"]) is int
-        and selected["schema_version"] == 2
+        and selected["schema_version"] == 4
         and set(journal) == {"head", "headers", "bases", "uncommitted"},
         "captured input selection schema",
     )
     head = canonical_bytes(journal["head"], integer_strings=False)
+    _require(
+        canonical_bytes(report["selection"]["journal_head"], integer_strings=False)
+        == head
+        and report["selection"]["uncommitted_sequences"] == journal["uncommitted"],
+        "report journal selection differs from captured inputs",
+    )
     entries = [_retained(root, digest) for digest in journal["headers"]]
     bodies = {
         entry.payload_digest: _retained(root, entry.payload_digest)
@@ -952,8 +1008,8 @@ def read_attempt(root: Path, attempt: str) -> dict:
         )
         _body_operands(body, target)
     _require(journal["bases"] == sorted(targets), "captured basis inventory")
-    receipts = report["model"]["review"]["receipts"]
-    _boundary(report, None)
+    receipts = report["evidence"]["review"]["receipts"]
+    review_boundary(report["evidence"]["review"], None)
     ordered = [
         active
         for stage in (
@@ -986,5 +1042,9 @@ def read_attempt(root: Path, attempt: str) -> dict:
         validate_receipt(receipt)
         if body["kind"] == "order":
             orders.append((_document(entries[entry.sequence - 1]), body, receipt))
-    _order_edges(report["model"], orders)
+    if report["generation_digest"] is not None and orders:
+        _order_edges(
+            attempt_tables(root, report, "declarations", "book_step_dependencies"),
+            orders,
+        )
     return report

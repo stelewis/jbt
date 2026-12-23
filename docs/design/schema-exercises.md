@@ -1,8 +1,8 @@
 # Schema Handoff Exercises
 
-These synthetic exercises test whether an independent implementer can carry the [acceptance histories](./acceptance.md) through the [tables](./analysis-boundary.md) and [declaration payloads](./declarations.md). They fix expected rows, equations, and failures, not a processor implementation. Delivery step 0 turns them into machine-schema fixtures and an independent reader before processors depend on the baseline.
+These synthetic exercises test whether an independent implementer can carry the [acceptance histories](./acceptance.md) through the [tables](./analysis-boundary.md) and [declaration payloads](./declarations.md). Use projections for contracts with a producing workflow. Future-only histories preserve equations, unresolved choices and counterexamples without specifying a production schema.
 
-IDs below are readable aliases for generated IDs, all within entity `E`; a fixture must substitute the canonical IDs and exact revision digests. Table projections omit only unrelated descriptive/date/provenance columns, which the fixture must populate from its synthetic evidence. They do not define relaxed table schemas. Decimal notation in tables expands to normalized `N` with null source scale unless precision is explicitly stated. Every example uses recognized events unless specified otherwise; null and zero are never interchangeable.
+IDs below are readable aliases for generated IDs, all within entity `E`. Published rows use canonical IDs and exact revision digests. Table projections omit only unrelated descriptive/date/provenance columns, which the fixture must populate from its synthetic evidence. They do not define relaxed table schemas. Decimal notation in tables expands to normalized `N` with null source scale unless precision is explicitly stated. Every example uses recognized events unless specified otherwise; null and zero are never interchangeable.
 
 ## One brokerage account, several relationships
 
@@ -91,89 +91,54 @@ The active journal revision supplies the declaration on the decision edge:
 
 Published sequences are opening 0, split 1, buy 2; split's `step_key` is `apply-split` and buy's is `acquire`. The split removes ten/adds twenty Q under the same root and unchanged principal; the new acquisition adds five. Result: 25 Q/principal 160. The opposite evidenced order gives 30 Q/principal 160. Missing order therefore fails; IDs or row indices cannot decide it. Adding buy→split creates a cycle and fails. A source-sequence edge is valid only with same-domain sequence observations and provenance. An unrelated independent cash event can use stable-ID tie-breaking after a recorded commutativity check; inserting it can change sequence indices, not step IDs.
 
-## Contract terms and recorded settlement
+## Deferred financial histories
 
-This complete linear-terms payload is retained as revision `linear-v1`:
+These are hand calculations, not payload templates. Before implementing one, identify the source facts and the reader or decision that depends on the distinction. An absent price, contract term, fee allocation, or status is not zero. Unsupported economic activity is not a successful empty extract.
 
-```json
-{
-  "schema_version": 1,
-  "kind": "contract_terms",
-  "commodity_id": "F",
-  "payoff": {
-    "kind": "linear_difference",
-    "reference_commodity_id": "USD",
-    "settlement_commodity_id": "USD",
-    "multiplier": {"coefficient": "10", "scale": 0, "source_scale": null}
-  },
-  "settlement": {
-    "mode": "cash",
-    "variation": "final",
-    "reference_reset": "on_final_variation",
-    "rounding": {"scale": 2, "mode": "half_even", "residual": "final_slice"}
-  },
-  "collateral": {"mode": "separate_position", "position_ids": ["margin"], "commodity_ids": ["USD"]},
-  "expiry": null,
-  "deliverables": [],
-  "evidence": [{"kind": "source_record", "id": "sr-contract"}]
-}
-```
+### Options and adjusted delivery
 
-F's position is contract/reference/individual against counterparty X, with terms linear-v1. Its commodity multiplier is also 10. Margin is a separate USD claim position with purpose collateral. Contract entry has one unit, a reference lot, and no principal/capitalized/expensed component or notional weight.
+Open a long adjusted call for 2 USD, write a put for 3, and buy another call for 4. Opening cash is −3. The last call expires with no cash: the 4 of principal is consumed as a loss. Under a policy carrying premiums into delivered shares:
 
-| Reference change / kind | Units | Before | After | Settlement reference | Attributed settlement posting / amount |
-| --- | --- | --- | --- | --- | --- |
-| entry / entry | +1 | null | 100 | null | none |
-| daily / reset | +1 | 100 | 103 | 103 | variation-cash / +30 USD |
-| close / close | +1 | 103 | null | 105 | closing-cash / +20 USD |
+| Event | Cash and delivery | Result |
+| --- | --- | --- |
+| Exercise adjusted call | Pay 50 USD; receive ten shares and 1 USD | Ten shares carry `2 + 50 − 1 = 51` USD |
+| Assignment of written put | Pay 50 USD; receive ten shares | Ten shares carry `50 − 3 = 47` USD |
 
-Each row names the reference lot, contract position, its recognized step, USD reference commodity, and linear-v1. Close additionally removes one inventory unit and has a disposal with proceeds 20, not 50 or 80. Cash is balanced by separate boundary book-result weights of -30 and -20. Margin begins 200 and a withdrawal moves 40 to free cash: margin 160, no reference change. The reader folds references to no open contract and sums cash settlement 50; it never re-evaluates the formula to create more cash.
+All options close. Ending cash is −102 USD; twenty shares carry 98 USD, and expense from expiry is 4 USD. Reject a full close leaving part of the call premium behind, treating assignment as a second premium receipt, or delivering stock on expiry without exercise evidence. Premium capitalization is a policy choice. Rights, adjusted deliverables and exercise windows must come from the contract (expiry only, a stated start, or specific exercise dates); dates outside the contract cannot authorize exercise.
 
-For collateral-only variation, a different declared terms revision uses `variation=collateral_only` and `reference_reset=none`: a +30 collateral movement leaves reference 100, closing at 105 settles 50, and collateral return is separate. It is not an alternative interpretation of the final-settlement rows above. Reject collateral-only with a reset, missing multiplier, an inconsistent instrument multiplier, and a close using reference 100 after a recorded reset to 103.
+### Final settlement, collateral and funding
 
-The conditional-payoff variant also has a concrete shape, without embedding a pricing program:
+For one long linear contract with multiplier 10, entry at 100, final variation at 103 and close at 105 pay 30 then 20. The original 100 remains evidence but cannot be used to calculate another 50 on close. A withdrawal of 40 from collateral 200 leaves collateral 160 without changing profit. Under collateral-only variation, the same interim 30 leaves the reference at 100, close pays 50, and collateral return is separate. Reject a missing or inconsistent multiplier, a reset on collateral movement, or a stale reference. Linear prices need not be positive.
 
-```json
-{
-  "kind": "conditional",
-  "underlying_ids": ["INDEX"],
-  "conditions": [
-    {
-      "condition_key": "call",
-      "kind": "autocall",
-      "underlying_id": "INDEX",
-      "comparison": "gte",
-      "level": {"amount": {"coefficient": "100", "scale": 0, "source_scale": null}, "commodity_id": "USD"},
-      "monitoring": "dated",
-      "observation_dates": ["2026-06-30"],
-      "event_evidence_required": true
-    }
-  ],
-  "cashflows": [
-    {"flow_key": "redemption", "condition_key": "call", "date": null, "amount": null}
-  ]
-}
-```
+For four further contracts at 100, reset one at 101 (+10); the other three stay at 100. Move two of those three to another account without resetting or settling. Close all at 105 (+40, +50 and +100), then sell two at 105 and cover at 101 (+80): additional settlement 280, or 330 including the first history. Fees of 4 USD and 2 EUR attributed by units split 1 USD/0.5 EUR and 3 USD/1.5 EUR across the one/three portions. Do not invent a converted book amount or another fee expense. A separate 12 USD collateral contribution takes 160 to 172 without changing profit. Reject repricing on transfer even when subsequent closes use the same wrong price, or assigning a single reset price to the unsplit four units.
 
-This is the `payoff` member of a terms payload, not a standalone declaration. Supply the common terms fields and retained issuer evidence; a source-reported autocall and redemption of 1,020 USD can then produce a linked recognized redemption. Without that event evidence or required amount, there is no fabricated redemption. Reject an unknown condition key, an undeclared underlying, a bare string formula in amount, or a continuous-monitoring condition with invented observed dates. A close quote above 100 does not prove an unstated intraday barrier path.
+If one fill reverses long one to short one, only one unit closes; retain the opening short separately against the same source fill. If two contracts carry a 2 EUR acquisition fee, closing one under pro-rata attribution releases 1 EUR and leaves 1 EUR with the other. Neither changes the reference or creates a second expense.
 
-## N-ary links and concurrent quotes
+For one inverse perpetual with multiplier 100, entry at 100 USD/BTC and final variation at 200 pay `100 × (1/100 − 1/200) = 0.5 BTC`. Funding −0.01 and +0.02 BTC changes cash, not contract units or reference. Venue liquidation at 125 settles `100 × (1/200 − 1/125) = −0.3 BTC`; trading result is +0.2 BTC. Releasing 0.25 of the original 1 BTC collateral leaves 0.75 collateral and 0.46 free BTC. There is no expiry. Do not use a zero denominator, substitute notional for cash, or net different collateral instruments.
 
-Three distinct outcome instruments O1, O2, and O3 form complete set C. A `contract_terms` declaration has null commodity, `payoff.kind=complete_set`, sorted outcome IDs O1/O2/O3, one unit per outcome, and redemption of one USD for a complete bundle; cash settlement has no variation/reset, no collateral, and retained market-rule evidence. Resolution evidence is required. Its link rows are:
+Concurrent mark, index and last-trade quotes of 103, 102 and 104 are distinct. At multiplier 10, two contracts marked at 103 have marked notional 2,060, not book cost or profit. An index valuation uses 102; a required but absent settlement price makes that valuation unavailable.
 
-| Link | Kind | Role | Member kind | Member ID | Terms |
-| --- | --- | --- | --- | --- | --- |
-| C | complete_set | outcome | commodity | O1 | complete-v1 |
-| C | complete_set | outcome | commodity | O2 | complete-v1 |
-| C | complete_set | outcome | commodity | O3 | complete-v1 |
-| strategy | trade_chain | open | transaction | open | null |
-| strategy | trade_chain | roll | transaction | roll1 | null |
-| strategy | trade_chain | roll | transaction | roll2 | null |
-| strategy | trade_chain | close | transaction | close | null |
+### Claims and obligations
 
-Origin is declaration for C and derived for strategy. The three outcomes remain separately held and valued; neither relation emits inventory changes. Reject C missing O3 or containing another instrument, mismatched terms revisions among members, two strategy opens, and a blob in a roll role. Partial strategy closes can have several distinct close members; chronology follows their steps, not alphabetical role order.
+An ETF held as property is not an issuer claim on an ETN. A trust claim of 30 USD and a failed-exchange claim of 40 USD have different counterparties; neither is free cash. Buy a structured note for 100 and a convertible for 50. Only the issuer-confirmed barrier coupon of 5 is income: cash −145, one note at 100 and, after confirmed conversion, five shares at 50. Missing intraday observations do not prove a trigger or its absence. For an autocall threshold of 100 on June 30, an evidenced issuer redemption of 1,020 is distinct from a close above 100. Unknown condition, underlying, monitoring dates or payment forbid the dependent determination; text is not an executable pricing formula.
 
-At the same market and instant, F has three quotes: mark 103, index 102, and last trade 104. Publish three price IDs with bases `mark`, `index`, and `trade`, all F/USD. A mark valuation of two contracts with multiplier 10 uses 2 × 103 × 10 = 2,060 as marked notional, not book acquisition cost or unrealized settlement gain. A consumer requesting index must select 102; a consumer requesting absent settlement has unavailable valuation rather than substituting mark. No uniqueness constraint may collapse rows by instrument/date alone.
+Borrow and sell two shares for 20, pay a borrow fee of 1 and substitute dividend of 2, and cover for 26: the −2 share obligation and principal −20 close; the loss is 6. Separately buy two shares at 20 financed by debt 15 and cash 5; liquidate one for 8. Loss is 2 and one share remains at 10. Refinancing closes the old 15 and opens 15 against the new lender, not an expense. Combined cash is −6, separate charges total 3 and losses total 8. A later unsplit payment of 5 establishes neither principal reduction nor interest expense.
+
+### On-chain movements and identity
+
+| Evidence | Independent outcome and counterexample |
+| --- | --- |
+| Start with 10 native units. Wrap 2, unwrap 1; deposit 2 native and 4 chain-A stablecoin units for one pool token; redeem it for 1.5 native and 5 stablecoin units. | Wrapped balance 1; pool units zero. Preserve the changed return ratio rather than inferring a reversal of the deposit or a taxable gain. |
+| Bridge 3 of 10 chain-A stablecoin units for 3 chain-B units with the same symbol; spend 1 on chain B. | Including the pool, chain A ends at 8, chain B at 2. A bridge-message correspondence is not a same-instrument transfer or a fiat valuation. |
+| A failed transfer pays 0.1 of a separate gas token from a balance of 2. One orphan-block receipt of 4 native units is replaced by a canonical receipt of 1; a later reversal removes 0.5. | Gas is 1.9; no failed principal moves. Native ends at `10 − 2 + 1 − 2 + 1.5 + 1 − 0.5 = 9`. Do not reclassify the gas as native, count the orphan, or erase the later reversal. |
+| A stated rebase adds 1 to 10 units. A fork delivers 1 and an airdrop 2 with no cost evidence. | Rebased quantity 11; fork and airdrop principal and fees remain unknown, not zero. |
+| Wallet A holds token IDs 1 and 2 of the same NFT contract. Move token 1 to B. | A holds token 2 only; B holds token 1. A shared chain and contract do not imply fungibility. |
+
+### Outcome sets and strategy relationships
+
+Split one USD into one each of three exhaustive outcomes. On evidenced resolution O1 pays one USD; O2 and O3 expire worthless. Ending cash change and all outcome units are zero. Omission of O3, addition of an unrelated instrument, or conflicting redemption terms invalidate a complete-set claim. Set membership alone neither creates a holding nor proves resolution.
+
+Open ten Q for 100 USD; roll all ten into five R at 100, roll those into eight Q at 100, then close for 100. Each of three disposals releases principal 100 for proceeds 100; final holdings and net cash are zero. One open, two distinct rolls and one close describe this strategy but create no extra movement. Do not reuse a single event as two different trades, count two opens as one strategy opening, admit an evidence blob as a roll, or order the trades alphabetically by role.
 
 ## Numeric limits and rounding
 

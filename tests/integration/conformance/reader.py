@@ -41,10 +41,9 @@ SCHEMA_FILES = frozenset(
         "registry_schema",
         "extraction_schema",
         "derivation_definitions_schema",
-        "envelope_schema",
         "execution_record_schema",
         "checks_artifact_schema",
-        "model_artifact_schema",
+        "outcomes_artifact_schema",
         "summary_artifact_schema",
     )
 )
@@ -117,16 +116,12 @@ class Inventory:
     capitalized_fee: Fraction | None = Fraction()
     expensed_fee: Fraction | None = Fraction()
     fees: dict[str, Fraction] = field(default_factory=dict)
-    book_fees: dict[str, Fraction | None] = field(default_factory=dict)
 
 
 @dataclass
 class ReplayResult:
     inventory: dict[SliceKey, Inventory]
-    references: dict[tuple[str, str, str], Fraction]
     quantity_positions: dict[tuple[str, str], Fraction]
-    allocation_edges: tuple[Row, ...]
-    settlements: dict[tuple[str, str], Fraction]
 
 
 def effective_posting_date(posting: Row, transaction: Row, *, role: str) -> date | None:
@@ -184,40 +179,6 @@ def _apply_change(state: Inventory, change: Row, fees: list[Row]) -> None:
         state.fees[identity] = _add(
             state.fees.get(identity, Fraction()), _required_number(fee, "amount_delta")
         )
-        previous = state.book_fees.get(identity, Fraction())
-        delta = _number(fee, "book_amount_delta")
-        state.book_fees[identity] = (
-            None if previous is None or delta is None else _add(previous, delta)
-        )
-
-
-def _apply_reference(
-    references: dict[tuple[str, str, str], Fraction],
-    row: Row,
-    inventory: dict[SliceKey, Inventory],
-) -> None:
-    key = (row["entity_id"], row["position_id"], row["lot_id"])
-    before, after = _number(row, "reference_before"), _number(row, "reference_after")
-    kind = row["change_kind"]
-    _require(kind in {"entry", "reset", "close"}, "unknown reference transition")
-    units = inventory[(key[0], key[1], "lot", key[2])].units
-    if kind in {"entry", "reset"}:
-        _require(
-            _required_number(row, "units") == units and units != 0,
-            "reference transition requires a complete named slice",
-        )
-    if kind == "entry":
-        _require(before is None and after is not None, "invalid reference entry")
-        _require(key not in references, "duplicate reference entry")
-    else:
-        _require(
-            before == references.get(key) and before is not None, "stale reference"
-        )
-        _require((kind == "reset") == (after is not None), "invalid reference change")
-    if after is not None:
-        references[key] = after
-    elif units == 0:
-        del references[key]
 
 
 def _step_prefix(steps: dict[str, Row], cutoff: date | None) -> list[Row]:
@@ -442,20 +403,6 @@ def _quantity_replay(
     return quantities
 
 
-def _settlement_replay(
-    tables: Tables, *, entity: str, selected_ids: set[str]
-) -> dict[tuple[str, str], Fraction]:
-    references = _index(tables, "reference_changes", "reference_change_id", entity)
-    settlements: dict[tuple[str, str], Fraction] = {}
-    for row in _rows_for(tables, "reference_settlements", entity):
-        if references[row["reference_change_id"]]["step_id"] in selected_ids:
-            key = (entity, row["commodity_id"])
-            settlements[key] = _add(
-                settlements.get(key, Fraction()), _required_number(row, "amount")
-            )
-    return settlements
-
-
 def replay_rows(
     tables: Tables, *, entity: str, effective_date: date | None = None
 ) -> ReplayResult:
@@ -465,13 +412,10 @@ def replay_rows(
     allocations = _index(tables, "inventory_allocations", "allocation_id", entity)
     changes: dict[str, list[Row]] = defaultdict(list)
     fees: dict[str, list[Row]] = defaultdict(list)
-    references_by_step: dict[str, list[Row]] = defaultdict(list)
     for row in _rows_for(tables, "inventory_changes", entity):
         changes[allocations[row["allocation_id"]]["step_id"]].append(row)
     for row in _rows_for(tables, "inventory_fee_changes", entity):
         fees[row["change_id"]].append(row)
-    for row in _rows_for(tables, "reference_changes", entity):
-        references_by_step[row["step_id"]].append(row)
     for edge in _rows_for(tables, "book_step_dependencies", entity):
         _require(
             steps[edge["before_step_id"]]["sequence"]
@@ -479,7 +423,7 @@ def replay_rows(
             "backward replay dependency",
         )
     _check_same_day_split_order(tables, entity=entity)
-    result = ReplayResult({}, {}, {}, (), {})
+    inventory: dict[SliceKey, Inventory] = {}
     selected = _step_prefix(steps, effective_date)
     selected_ids = {row["step_id"] for row in selected}
     for step in selected:
@@ -491,24 +435,15 @@ def replay_rows(
         for change in changes[step["step_id"]]:
             key = _slice(change)
             if key not in touched:
-                previous = result.inventory.get(key)
+                previous = inventory.get(key)
                 if previous is None or previous.units == 0:
-                    result.inventory[key] = Inventory()
+                    inventory[key] = Inventory()
                 touched.add(key)
-            _apply_change(result.inventory[key], change, fees[change["change_id"]])
-        _check_step_state(result.inventory, touched, positions)
-        for reference in references_by_step[step["step_id"]]:
-            _apply_reference(result.references, reference, result.inventory)
-    result.quantity_positions = _quantity_replay(
-        tables, entity=entity, selected_ids=selected_ids
+            _apply_change(inventory[key], change, fees[change["change_id"]])
+        _check_step_state(inventory, touched, positions)
+    return ReplayResult(
+        inventory, _quantity_replay(tables, entity=entity, selected_ids=selected_ids)
     )
-    result.settlements = _settlement_replay(
-        tables, entity=entity, selected_ids=selected_ids
-    )
-    result.allocation_edges = tuple(
-        row for row in allocations.values() if row["step_id"] in selected_ids
-    )
-    return result
 
 
 def allocation_ancestors(tables: Tables, *, entity: str, target: str) -> set[str]:
@@ -821,7 +756,6 @@ def _validate_transfer_links(tables: Tables) -> None:
             _require(
                 member["member_kind"] == "posting"
                 and member["origin"] == "correction"
-                and member["terms_declaration_id"] is None
                 and identity in postings
                 and identity not in claimed,
                 "missing or reused transfer posting",
@@ -1195,9 +1129,6 @@ def _require_field_evidence(tables: Tables, specifications: dict[str, Row]) -> N
         "disposals": "proceeds_total disposal_fees_total",
         "fee_allocations": "amount book_amount treatment",
         "inventory_fee_changes": "amount_delta book_amount_delta",
-        "reference_changes": "change_kind units reference_before reference_after "
-        "settlement_reference",
-        "reference_settlements": "amount",
         "balances": "amount",
         "prices": "rate date basis",
     }
@@ -1401,76 +1332,7 @@ def _validate_financial_rows(tables: Tables, *, entity: str) -> None:
             weights[key] = _add(weights[key], _required_number(row, "amount"))
     _require(all(value == 0 for value in weights.values()), "unbalanced weights")
     _validate_fee_lineage(tables, entity=entity)
-    _validate_settlements(tables, entity=entity)
-    _validate_reference_transfers(tables, entity=entity, positions=positions)
     replay_rows(tables, entity=entity)
-
-
-def _validate_reference_transfers(
-    tables: Tables, *, entity: str, positions: dict[str, Row]
-) -> None:
-    changes: dict[str, dict[str, Row]] = defaultdict(dict)
-    for change in _rows_for(tables, "inventory_changes", entity):
-        changes[change["allocation_id"]][change["change_role"]] = change
-    references: dict[tuple[object, ...], list[Row]] = defaultdict(list)
-    for change in _rows_for(tables, "reference_changes", entity):
-        key = (
-            change["step_id"],
-            change["position_id"],
-            change["lot_id"],
-            change["change_kind"],
-            _required_number(change, "units"),
-        )
-        references[key].append(change)
-    for allocation in _rows_for(tables, "inventory_allocations", entity):
-        if allocation["allocation_kind"] != "transfer":
-            continue
-        source = changes[allocation["allocation_id"]]["source"]
-        target = changes[allocation["allocation_id"]]["target"]
-        kinds = {
-            positions[row["position_id"]]["measurement_kind"]
-            for row in (source, target)
-        }
-        if "reference" not in kinds:
-            continue
-        _require(
-            kinds == {"reference"}
-            and source["lot_id"] is not None
-            and target["lot_id"] is not None,
-            "reference transfer requires two referenced lots",
-        )
-        step = allocation["step_id"]
-        outgoing = references[
-            (
-                step,
-                source["position_id"],
-                source["lot_id"],
-                "close",
-                -_required_number(source, "units_delta"),
-            )
-        ]
-        incoming = references[
-            (
-                step,
-                target["position_id"],
-                target["lot_id"],
-                "entry",
-                _required_number(target, "units_delta"),
-            )
-        ]
-        _require(
-            len(outgoing) == len(incoming) == 1,
-            "reference transfer requires a paired close and entry",
-        )
-        before, after = outgoing[0], incoming[0]
-        _require(
-            before["reference_commodity_id"] == after["reference_commodity_id"]
-            and before["terms_declaration_id"] == after["terms_declaration_id"]
-            and _number(before, "reference_before") == _number(after, "reference_after")
-            and before["settlement_reference_coefficient"] is None
-            and after["settlement_reference_coefficient"] is None,
-            "transferred reference changed",
-        )
 
 
 def _validate_fee_lineage(tables: Tables, *, entity: str) -> None:
@@ -1497,25 +1359,6 @@ def _validate_fee_lineage(tables: Tables, *, entity: str) -> None:
                     totals[(identity, treatment)] == value,
                     "inventory fee component disagrees with original lineage",
                 )
-
-
-def _validate_settlements(tables: Tables, *, entity: str) -> None:
-    postings = _index(tables, "postings", "posting_id", entity)
-    totals: dict[str, Fraction] = defaultdict(Fraction)
-    for row in _rows_for(tables, "reference_settlements", entity):
-        posting = postings[row["settlement_posting_id"]]
-        _require(
-            posting["commodity_id"] == row["commodity_id"]
-            and posting["step_id"] is not None,
-            "settlement posting mismatch",
-        )
-        identity = row["settlement_posting_id"]
-        totals[identity] = _add(totals[identity], _required_number(row, "amount"))
-    for identity, amount in totals.items():
-        _require(
-            amount == _required_number(postings[identity], "amount"),
-            "settlement attributions disagree with existing cash",
-        )
 
 
 def _canonical(value: object, *, integer_strings: bool) -> object:
@@ -1596,7 +1439,7 @@ def _json(payload: bytes) -> Row:
     return result
 
 
-def _pinned_file(root: Path, name: str, digest: str) -> bytes:
+def read_pinned_file(root: Path, name: str, digest: str) -> bytes:
     _require(
         re.fullmatch(
             r"[a-z][a-z0-9_-]*(?:\.(json|parquet|beancount|ledger|txt))?",
@@ -1717,7 +1560,7 @@ def _wire_integers(  # noqa: C901 - typed alternatives and tuple schemas
     return value
 
 
-def _read_parquet(root: Path, schema: Row) -> dict[str, list[Row]]:
+def read_parquet_tables(root: Path, schema: Row) -> dict[str, list[Row]]:
     physical = {
         "string": "VARCHAR",
         "integer": "BIGINT",
@@ -1822,7 +1665,7 @@ def _artifact_documents(
         "complete independently approved schema pins required",
     )
     _require(not root.is_symlink() and root.is_dir(), "unsafe snapshot root")
-    descriptor_bytes = _pinned_file(root, "descriptor.json", descriptor_digest)
+    descriptor_bytes = read_pinned_file(root, "descriptor.json", descriptor_digest)
     descriptor = _json(descriptor_bytes)
     _require(descriptor_bytes == canonical_bytes(descriptor), "noncanonical descriptor")
     _require(
@@ -1837,7 +1680,7 @@ def _artifact_documents(
         "unsupported schema version",
     )
     _require(descriptor["manifest_path"] == "manifest.json", "manifest filename")
-    manifest_bytes = _pinned_file(
+    manifest_bytes = read_pinned_file(
         root, descriptor["manifest_path"], descriptor["manifest_digest"]
     )
     manifest = _json(manifest_bytes)
@@ -1855,7 +1698,7 @@ def _artifact_documents(
     payloads = {}
     for entry in descriptor["payloads"]:
         _require(set(entry) == {"path", "byte_digest"}, "payload declaration fields")
-        payloads[entry["path"]] = _pinned_file(
+        payloads[entry["path"]] = read_pinned_file(
             root, entry["path"], entry["byte_digest"]
         )
     for name, digest in expected_schema_digests.items():
@@ -1970,7 +1813,7 @@ def read_snapshot(
     descriptor, manifest, schema, documents = _artifact_documents(
         root, descriptor_digest, expected_version, expected_schema_digests
     )
-    tables = _read_parquet(root.resolve(), schema)
+    tables = read_parquet_tables(root.resolve(), schema)
     _verify_manifest(descriptor, manifest, schema, tables)
     resources = _verify_resources(
         descriptor, manifest, documents, tables, expected_schema_digests

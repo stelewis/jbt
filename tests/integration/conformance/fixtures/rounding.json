@@ -20,14 +20,6 @@
     "final_principal": "0",
     "rounded_original_average_three_times": "9.99"
   },
-  "negative_cases": [
-    {
-      "id": "lost-residual",
-      "mutation": "final_principal_residual",
-      "owner": "full-close",
-      "expected": "remaining-principal"
-    }
-  ],
   "events": [
     {
       "id": "thirds-buy",

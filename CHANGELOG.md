@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Reconcile overlapping bank and card records, review source revisions, and record corrections and transfers without editing generated output.
-- Book individual lots, pooled cost, cost transfers, and corporate actions. Ambiguous order or missing basis blocks publication.
-- Publish reconciled Parquet tables, a summary, and a Beancount projection for supported records. Verify a pinned build from retained inputs with the recorded `jbt` and importer versions.
+- Start private checking, card, savings and brokerage records from local evidence. Reuse confirmed bindings for overlapping downloads, then build Parquet tables and a summary through an explicit reporting date.
+- Intake supported Interactive Brokers Activity Flex XML from the Client Portal. Reconcile trade-date cash and units separately, and book cost-tracked holdings from independently evidenced lots. Missing required comparisons or unsupported revisions block publication.
+- Review retained attempts and record guarded corrections without editing generated output. Verify a pinned generation without the inbox or working documents.
+
+### Fixed
+
+- A crash during a journal append no longer blocks later builds and decisions on an abandoned staging file.

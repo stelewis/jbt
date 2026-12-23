@@ -10,14 +10,8 @@ from hashlib import sha256
 
 from jbt.domain.canonical import JsonValue, encode_json
 from jbt.domain.errors import DomainError, IdentityError
-from jbt.domain.identity import declaration_id, revision_id
-from jbt.domain.ids import (
-    EntityId,
-    RecordId,
-    RecordKind,
-    SemanticKey,
-    validate_digest,
-)
+from jbt.domain.identity import revision_id
+from jbt.domain.ids import EntityId, RecordId, SemanticKey, validate_digest
 
 
 class JournalError(DomainError):
@@ -142,11 +136,6 @@ class JournalEntry:
             _digest(self.payload_digest, "journal_entry.payload_digest")
 
     @property
-    def declaration_id(self) -> RecordId:
-        """Use the existing stable declaration identity namespace."""
-        return declaration_id(self.entity, RecordKind.DECLARATION, self.key)
-
-    @property
     def revision_id(self) -> RecordId:
         """Bind the entire canonical header in the owning revision contract."""
         return revision_id(
@@ -159,8 +148,6 @@ class JournalEntry:
 
 
 def _entry_document(entry: JournalEntry) -> dict[str, JsonValue]:
-    if not isinstance(entry, JournalEntry):
-        raise JournalError(constraint="typed_entry_required", location="journal_entry")
     return {
         "schema_version": 1,
         "sequence": entry.sequence,
@@ -203,19 +190,18 @@ class JournalHead:
         if self.entry_digest is not None:
             _digest(self.entry_digest, "journal_head.entry_digest")
 
+    def document(self) -> dict[str, JsonValue]:
+        """Represent the committed prefix in a containing JSON document."""
+        return {
+            "schema_version": 1,
+            "sequence": self.sequence,
+            "entry_digest": self.entry_digest,
+        }
+
 
 def encode_head(head: JournalHead) -> bytes:
     """Encode the closed commit reference as exact LF-terminated JSON."""
-    if not isinstance(head, JournalHead):
-        raise JournalError(constraint="typed_head_required", location="journal_head")
-    return encode_json(
-        {
-            "schema_version": 1,
-            "sequence": head.sequence,
-            "entry_digest": head.entry_digest,
-        },
-        integer_strings=False,
-    )
+    return encode_json(head.document(), integer_strings=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +218,7 @@ class JournalSelection:
 
     head: JournalHead
     committed_entries: tuple[JournalEntry, ...]
+    committed_digests: tuple[str, ...]
     active_decisions: tuple[ActiveDecision, ...]
     unselected_entries: tuple[JournalEntry, ...]
 
@@ -255,28 +242,20 @@ def _chain_digests(entries: tuple[JournalEntry, ...]) -> tuple[str, ...]:
     return tuple(digests)
 
 
-def _check_head(head: JournalHead, digests: tuple[str, ...], *, location: str) -> None:
-    if head.sequence > len(digests):
-        raise JournalError(constraint="head_entry_missing", location=location)
-    if head.sequence and head.entry_digest != digests[head.sequence - 1]:
-        raise JournalError(constraint="head_digest_mismatch", location=location)
-
-
 def _fold(
     entries: tuple[JournalEntry, ...], digests: tuple[str, ...]
 ) -> tuple[ActiveDecision, ...]:
-    recorded: set[tuple[EntityId, SemanticKey]] = set()
-    active: dict[tuple[EntityId, SemanticKey], ActiveDecision] = {}
+    # Keep retired keys and original insertion order across all revisions.
+    revisions: dict[tuple[EntityId, SemanticKey], ActiveDecision | None] = {}
     for entry in entries:
         key = (entry.entity, entry.key)
         location = f"journal.entries[{entry.sequence - 1}]"
         if entry.operation is JournalOperation.RECORD:
-            if key in recorded:
+            if key in revisions:
                 raise JournalError(constraint="duplicate_record_key", location=location)
-            recorded.add(key)
-            active[key] = ActiveDecision(entry, entry.sequence)
+            revisions[key] = ActiveDecision(entry, entry.sequence)
             continue
-        prior = active.get(key)
+        prior = revisions.get(key)
         if (
             prior is None
             or entry.prior_entry_digest != digests[prior.entry.sequence - 1]
@@ -290,52 +269,26 @@ def _fold(
                 constraint="same_decision_kind_required", location=f"{location}.kind"
             )
         if entry.operation is JournalOperation.RETRACT:
-            del active[key]
+            revisions[key] = None
         else:
-            active[key] = ActiveDecision(entry, prior.logical_position)
-    return tuple(sorted(active.values(), key=lambda item: item.logical_position))
+            revisions[key] = ActiveDecision(entry, prior.logical_position)
+    return tuple(item for item in revisions.values() if item is not None)
 
 
 def select_journal(
-    entries: tuple[JournalEntry, ...],
-    *,
-    head: JournalHead,
-    retained_heads: tuple[JournalHead, ...],
+    entries: tuple[JournalEntry, ...], *, head: JournalHead
 ) -> JournalSelection:
-    """Validate custody and fold only the pinned committed prefix.
-
-    Every supplied entry must form one physical chain. Retained heads must
-    belong to this selection's history; historical replay supplies only its
-    applicable retained heads, never reads or reconciles live state.
-    """
-    if type(entries) is not tuple or any(
-        not isinstance(entry, JournalEntry) for entry in entries
-    ):
-        raise JournalError(
-            constraint="immutable_typed_entries_required", location="journal.entries"
-        )
-    if not isinstance(head, JournalHead):
-        raise JournalError(constraint="typed_head_required", location="journal.head")
-    if type(retained_heads) is not tuple or any(
-        not isinstance(retained, JournalHead) for retained in retained_heads
-    ):
-        raise JournalError(
-            constraint="immutable_typed_heads_required",
-            location="journal.retained_heads",
-        )
+    """Validate the entire physical chain and fold only the selected prefix."""
     digests = _chain_digests(entries)
-    _check_head(head, digests, location="journal.head")
-    for index, retained in enumerate(retained_heads):
-        location = f"journal.retained_heads[{index}]"
-        if retained.sequence > head.sequence:
-            raise JournalError(
-                constraint="retained_head_extension_required", location=location
-            )
-        _check_head(retained, digests, location=location)
+    if head.sequence > len(digests):
+        raise JournalError(constraint="head_entry_missing", location="journal.head")
+    if head.sequence and head.entry_digest != digests[head.sequence - 1]:
+        raise JournalError(constraint="head_digest_mismatch", location="journal.head")
     committed = entries[: head.sequence]
     return JournalSelection(
         head=head,
         committed_entries=committed,
+        committed_digests=digests[: head.sequence],
         active_decisions=_fold(committed, digests),
         unselected_entries=entries[head.sequence :],
     )

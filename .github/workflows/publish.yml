@@ -40,7 +40,6 @@ jobs:
           uv run --no-sync ruff check .
           uv run --no-sync ruff format --check .
           uv check --locked --no-sync
-          uv run --no-sync tq check
           uv run --no-sync pytest
       - name: Build distributions
         run: uv build --no-sources

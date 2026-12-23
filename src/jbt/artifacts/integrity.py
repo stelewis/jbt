@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
+MAXIMUM_PAYLOAD_BYTES = 64 * 1024 * 1024
+
 
 class IntegrityCode(StrEnum):
     """Failures that prevent interpreting an artifact."""
@@ -27,7 +29,7 @@ class IntegrityCode(StrEnum):
     CHANGED = "changed"
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class ArtifactIntegrityError(ValueError):
     """Safe location and named integrity failure, without payload contents."""
 
@@ -148,14 +150,15 @@ def read_payload(
     directory = _open_root(root)
     try:
         descriptor = _open_payload(directory, filename)
-        with os.fdopen(descriptor, "rb") as stream:
-            before = os.fstat(stream.fileno())
+        try:
+            before = os.fstat(descriptor)
             if not stat.S_ISREG(before.st_mode):
                 raise ArtifactIntegrityError(IntegrityCode.PATH, filename)
             if before.st_size > maximum_bytes:
                 raise ArtifactIntegrityError(IntegrityCode.SIZE, filename)
-            content = stream.read(maximum_bytes + 1)
-            after = os.fstat(stream.fileno())
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                content = stream.read(maximum_bytes + 1)
+            after = os.fstat(descriptor)
             if (
                 before.st_dev,
                 before.st_ino,
@@ -170,6 +173,8 @@ def read_payload(
                 after.st_ctime_ns,
             ):
                 raise ArtifactIntegrityError(IntegrityCode.CHANGED, filename)
+        finally:
+            os.close(descriptor)
     finally:
         os.close(directory)
     if len(content) > maximum_bytes:

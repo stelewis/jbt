@@ -232,7 +232,6 @@ def read_journal(
     head: bytes,
     *,
     bodies: Mapping[str, bytes],
-    retained_heads: Sequence[bytes] = (),
 ) -> JournalObservation:
     """Prove custody and logical order, without interpreting sealed bodies."""
     parsed = tuple(read_entry(payload) for payload in entries)
@@ -250,13 +249,11 @@ def read_journal(
                 "retained body seal mismatch",
             )
     selected_head = read_head(head)
-    for candidate in (selected_head, *(read_head(raw) for raw in retained_heads)):
-        _require(candidate.sequence <= selected_head.sequence, "retained head rollback")
-        _require(candidate.sequence <= len(parsed), "head entry missing")
-        expected = (
-            None if candidate.sequence == 0 else parsed[candidate.sequence - 1].digest
-        )
-        _require(candidate.entry_digest == expected, "head digest mismatch")
+    _require(selected_head.sequence <= len(parsed), "head entry missing")
+    expected = (
+        parsed[selected_head.sequence - 1].digest if selected_head.sequence else None
+    )
+    _require(selected_head.entry_digest == expected, "head digest mismatch")
     prefix = parsed[: selected_head.sequence]
     return JournalObservation(
         selected_head, prefix, _fold(prefix), parsed[selected_head.sequence :]

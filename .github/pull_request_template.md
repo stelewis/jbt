@@ -11,7 +11,6 @@ Describe what this PR changes and why.
 - [ ] `uv run --locked ruff format`
 - [ ] `uv run --locked ruff check --fix`
 - [ ] `uv check --locked`
-- [ ] `uv run --locked tq check`
 - [ ] `uv run --locked pytest -q`
 
 ## Policy Checks

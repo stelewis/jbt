@@ -1,73 +1,60 @@
-"""Original-position reviewed correspondence and scoped evidence replacement."""
+"""Merge-stage decisions: reviewed correspondence and statement revision."""
 
-# Diagnostic codes and physical schema booleans are intentional.
-# ruff: noqa: EM101, FBT003
-from __future__ import annotations
-
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from jbt.domain.canonical import encode_json
+from jbt.domain.canonical import json_text
 from jbt.domain.decisions import (
-    DecisionError,
     IdentityBody,
     IdentityMode,
     StatementRevisionBody,
     structural_references,
 )
-from jbt.domain.guards import (
-    Guard,
-    GuardField,
-    GuardOutcome,
-    GuardReference,
-    GuardTarget,
-    evaluate_guard,
-    projection_digest,
-)
+from jbt.domain.errors import DecisionError
+from jbt.domain.guards import GuardOutcome, GuardReference, GuardTarget
 from jbt.domain.identity import Occurrence, SourceKeyAnchor, event_id
 from jbt.domain.ids import RecordId, RecordKind, SemanticKey
 from jbt.domain.quantity import EventState, FactKind, ReviewState
-from jbt.domain.review import compound_candidates, compound_references
-from jbt.model.corrections import Decision, Receipt, leg_facts
-from jbt.model.merge import occurrence_evidence, source_membership, statement_evidence
-from jbt.model.quantity import (
+from jbt.domain.review import compound_references
+from jbt.model.correspondence import source_membership
+from jbt.model.events import (
     Determination,
     Event,
     EventKind,
-    Finding,
-    FindingCode,
-    IdentitySelection,
-    Inputs,
-    Resolution,
     ResolutionStatus,
-    StatementReplacement,
     Support,
     SupportKind,
-    Validity,
-    merge,
+)
+from jbt.model.evidence import IdentitySelection, StatementReplacement
+from jbt.model.findings import Finding, FindingCode
+from jbt.model.merge import merge, occurrence_evidence, statement_evidence
+from jbt.model.policy import Validity
+from jbt.model.review import (
+    Receipt,
+    decimal_facts,
+    evaluate_members,
+    leg_facts,
+    text_field,
+    time_facts,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from jbt.domain.time import TimeRole
-    from jbt.model.quantity import StatementPart
+    from jbt.model.evidence import Statement, StatementPart
+    from jbt.model.resolution import Inputs, Resolution
+    from jbt.model.review import Decision, Restore
 
 
-def _wire(value: object) -> str:
-    return encode_json(value, integer_strings=False).decode().strip()
+def _period(value: Validity) -> list[str | None]:
+    return [
+        value.start.isoformat() if value.start else None,
+        value.end.isoformat() if value.end else None,
+    ]
 
 
-def _period(value: Validity | None) -> list[str | None] | None:
-    return (
-        [
-            value.start.isoformat() if value.start else None,
-            value.end.isoformat() if value.end else None,
-        ]
-        if value is not None
-        else None
-    )
-
-
-def _replacement(value: StatementReplacement) -> dict[str, object]:
+def _replacement_facts(value: StatementReplacement) -> dict[str, object]:
     return {
         "replaced": [key.value for key in value.replaced],
         "replacement": [key.value for key in value.replacement],
@@ -79,130 +66,117 @@ def _replacement(value: StatementReplacement) -> dict[str, object]:
     }
 
 
+def _part_facts(
+    part: StatementPart, movements: Mapping[str, Mapping[str, object]]
+) -> dict[str, object]:
+    return {
+        "key": part.key.value,
+        "fact_kind": part.fact_kind.value,
+        "basis": part.basis.value,
+        "date_role": part.date_role.value,
+        "period": _period(part.validity),
+        "complete": part.complete,
+        "point": time_facts(part.point) if part.point else None,
+        "source_records": [record.value for record in part.source_records],
+        "movements": [
+            movements[record.value]
+            for record in part.source_records
+            if record.value in movements
+        ],
+        "balances": [
+            {
+                "source_record": balance.source_record.value,
+                "key": balance.observation_key.value,
+                "account": balance.account.value,
+                "position": balance.position.value if balance.position else None,
+                "commodity": balance.commodity.value,
+                "amount": decimal_facts(balance.amount),
+            }
+            for balance in part.balances
+        ],
+    }
+
+
+def _review_target(
+    reference: GuardReference,
+    facts: Mapping[str, object],
+    membership: object,
+    *,
+    active: bool,
+) -> GuardTarget:
+    """Seal one native row's facts and its current membership."""
+    return GuardTarget(
+        reference,
+        (
+            text_field("facts", json_text(facts)),
+            text_field("membership", json_text(membership)),
+        ),
+        active=active,
+    )
+
+
+def _reference(inputs: Inputs, table: str, key: str) -> GuardReference:
+    return GuardReference(inputs.entity, SemanticKey(table), (key,))
+
+
+def _statement_target(
+    inputs: Inputs,
+    statement: Statement,
+    replacements: tuple[StatementReplacement, ...],
+    movements: Mapping[str, Mapping[str, object]],
+) -> GuardTarget:
+    facts = {
+        "statement": statement.identity.value,
+        "scope": statement.scope.value,
+        "section": statement.section.value,
+        "blob_digest": statement.blob_digest,
+        "account": statement.account.value if statement.account else None,
+        "parts": [_part_facts(part, movements) for part in statement.parts],
+    }
+    return _review_target(
+        _reference(inputs, "review_statements", statement.identity.value),
+        facts,
+        [_replacement_facts(value) for value in replacements],
+        active=statement.account is not None,
+    )
+
+
 def native_targets(inputs: Inputs) -> tuple[GuardTarget, ...]:
     """Review source economics independently of unresolved correspondence."""
-    occurrences = occurrence_evidence(inputs)
     source_targets = []
-    facts_by_source = {}
-    for evidence in occurrences:
+    movements = {}
+    for evidence in occurrence_evidence(inputs):
         movement = evidence.movement
         facts = {
             "source_record": movement.source_record.value,
             "source_anchor": asdict(movement.anchor),
-            "source_identity": asdict(
-                Occurrence(movement.source_key or movement.anchor, movement.event_key)
-            ),
+            "source_identity": asdict(movement.occurrence),
             "state": movement.state.value,
             "effective_date": movement.when.isoformat(),
             "effective_role": movement.effective_role.value,
             "dates": [value.isoformat() if value else None for value in movement.dates],
             "legs": [leg_facts(leg) for leg in evidence.legs],
         }
-        facts_by_source[movement.source_record.value] = facts
+        movements[movement.source_record.value] = facts
+        disposition = evidence.disposition
         source_targets.append(
-            GuardTarget(
-                GuardReference(
-                    inputs.entity,
-                    SemanticKey("review_sources"),
-                    (movement.source_record.value,),
-                ),
-                (
-                    GuardField("facts", "string", False, _wire(facts)),
-                    GuardField(
-                        "membership",
-                        "string",
-                        False,
-                        _wire(
-                            {
-                                "canonical": asdict(evidence.canonical),
-                                "identity": evidence.identity.value,
-                                "disposition": (
-                                    evidence.disposition.value
-                                    if evidence.disposition is not None
-                                    and evidence.disposition
-                                    in {SupportKind.ECLIPSED, SupportKind.REPLACED}
-                                    else "live"
-                                ),
-                            }
-                        ),
-                    ),
-                ),
+            _review_target(
+                _reference(inputs, "review_sources", movement.source_record.value),
+                facts,
+                {
+                    "canonical": asdict(evidence.canonical),
+                    "identity": evidence.identity.value,
+                    "disposition": disposition.value
+                    if disposition in {SupportKind.ECLIPSED, SupportKind.REPLACED}
+                    else "live",
+                },
                 active=not any(finding.blocking for finding in evidence.findings),
             )
         )
-    statement_targets = []
-    for statement, replacements in statement_evidence(inputs):
-        facts = {
-            "statement": statement.identity.value,
-            "scope": statement.scope.value,
-            "section": statement.section.value,
-            "blob_digest": statement.blob_digest,
-            "account": statement.account.value if statement.account else None,
-            "parts": [
-                {
-                    "key": part.key.value,
-                    "fact_kind": part.fact_kind.value,
-                    "basis": part.basis.value,
-                    "date_role": part.date_role.value,
-                    "period": _period(part.validity),
-                    "complete": part.complete,
-                    "point": (
-                        {
-                            "date": part.point.date.isoformat(),
-                            "local": part.point.local,
-                            "offset_minutes": part.point.offset_minutes,
-                            "zone": part.point.zone,
-                            "precision": part.point.precision.value,
-                            "fraction_digits": part.point.fraction_digits,
-                        }
-                        if part.point
-                        else None
-                    ),
-                    "source_records": [record.value for record in part.source_records],
-                    "movements": [
-                        facts_by_source[record.value]
-                        for record in part.source_records
-                        if record.value in facts_by_source
-                    ],
-                    "balances": [
-                        {
-                            "source_record": balance.source_record.value,
-                            "key": balance.observation_key.value,
-                            "account": balance.account.value,
-                            "position": balance.position.value
-                            if balance.position
-                            else None,
-                            "commodity": balance.commodity.value,
-                            "amount": {
-                                "coefficient": balance.amount.coefficient,
-                                "scale": balance.amount.scale,
-                            },
-                        }
-                        for balance in part.balances
-                    ],
-                }
-                for part in statement.parts
-            ],
-        }
-        statement_targets.append(
-            GuardTarget(
-                GuardReference(
-                    inputs.entity,
-                    SemanticKey("review_statements"),
-                    (statement.identity.value,),
-                ),
-                (
-                    GuardField("facts", "string", False, _wire(facts)),
-                    GuardField(
-                        "membership",
-                        "string",
-                        False,
-                        _wire([_replacement(value) for value in replacements]),
-                    ),
-                ),
-                active=statement.account is not None,
-            )
-        )
+    statement_targets = (
+        _statement_target(inputs, statement, replacements, movements)
+        for statement, replacements in statement_evidence(inputs)
+    )
     return tuple(
         sorted(
             (*source_targets, *statement_targets),
@@ -214,12 +188,16 @@ def native_targets(inputs: Inputs) -> tuple[GuardTarget, ...]:
 def _identity_selection(inputs: Inputs, body: IdentityBody) -> IdentitySelection:
     movements = {movement.source_record: movement for movement in inputs.movements}
     if any(record not in movements for record in body.members):
-        raise DecisionError("identity_member_missing", "decision.identity")
+        raise DecisionError(
+            constraint="identity_member_missing", location="decision.identity"
+        )
     canonical = movements[body.canonical]
     if any(
         movements[record].event_key != canonical.event_key for record in body.members
     ):
-        raise DecisionError("same_component_required", "decision.identity")
+        raise DecisionError(
+            constraint="same_component_required", location="decision.identity"
+        )
     if body.mode == IdentityMode.OCCURRENCE:
         return IdentitySelection(
             Occurrence(canonical.anchor, canonical.event_key),
@@ -230,7 +208,9 @@ def _identity_selection(inputs: Inputs, body: IdentityBody) -> IdentitySelection
     if canonical.source_key is None or not isinstance(
         destination.anchor, SourceKeyAnchor
     ):
-        raise DecisionError("canonical_source_key_required", "decision.identity")
+        raise DecisionError(
+            constraint="canonical_source_key_required", location="decision.identity"
+        )
     families: set[SourceKeyAnchor] = set()
     records = []
     for record in body.members:
@@ -243,21 +223,46 @@ def _identity_selection(inputs: Inputs, body: IdentityBody) -> IdentitySelection
     return IdentitySelection(
         destination,
         source_records=tuple(records),
-        families=tuple(sorted(families, key=lambda value: _wire(asdict(value)))),
+        families=tuple(sorted(families, key=lambda value: json_text(asdict(value)))),
     )
 
 
-def _matching_parts(part: StatementPart, body: StatementRevisionBody) -> bool:
-    if part.fact_kind != body.fact_kind or part.basis != body.basis:
-        return False
-    if part.point is not None:
-        return body.start <= part.point.date < body.end
-    period = part.validity
-    return (
-        period is not None
-        and (period.start is None or period.start < body.end)
-        and (period.end is None or body.start < period.end)
+def _revision_error(*, constraint: str) -> DecisionError:
+    return DecisionError(constraint=constraint, location="decision.statement_revision")
+
+
+def _matching_parts(
+    statement: Statement, body: StatementRevisionBody
+) -> tuple[StatementPart, ...]:
+    """Parts on the revised basis that intersect the reviewed period."""
+    revised = Validity(body.start, body.end)
+    return tuple(
+        part
+        for part in statement.parts
+        if part.fact_kind == body.fact_kind
+        and part.basis == body.basis
+        and (
+            revised.applies(part.point.date)
+            if part.point is not None
+            else part.validity.overlaps(revised)
+        )
     )
+
+
+def _require_complete(
+    parts: tuple[StatementPart, ...], body: StatementRevisionBody
+) -> None:
+    """Replacing movements needs complete evidence over the whole period."""
+    covered = body.start
+    for period in sorted(
+        (part.validity for part in parts if part.complete),
+        key=lambda period: period.start or body.start,
+    ):
+        if period.start is not None and period.start > covered:
+            break
+        covered = max(covered, period.end or body.end)
+    if covered < body.end:
+        raise _revision_error(constraint="complete_revision_scope_required")
 
 
 def _revision_selection(
@@ -267,41 +272,20 @@ def _revision_selection(
         statement.identity.value: statement for statement in inputs.statements
     }
     roles: set[TimeRole] = set()
+    replacement_parts: list[StatementPart] = []
     for identifier in (*body.replaced, *body.replacement):
         statement = statements.get(identifier)
         if statement is None or statement.account != body.account:
-            raise DecisionError(
-                "revision_statement_scope", "decision.statement_revision"
-            )
-        parts = tuple(part for part in statement.parts if _matching_parts(part, body))
-        if not parts:
-            raise DecisionError("revision_basis_scope", "decision.statement_revision")
+            raise _revision_error(constraint="revision_statement_scope")
+        if not (parts := _matching_parts(statement, body)):
+            raise _revision_error(constraint="revision_basis_scope")
         roles.update(part.date_role for part in parts)
+        if identifier in body.replacement:
+            replacement_parts.extend(parts)
     if len(roles) != 1:
-        raise DecisionError(
-            "revision_date_role_ambiguous", "decision.statement_revision"
-        )
+        raise _revision_error(constraint="revision_date_role_ambiguous")
     if body.fact_kind == FactKind.MOVEMENT:
-        periods = sorted(
-            (
-                part.validity
-                for identifier in body.replacement
-                for part in statements[identifier].parts
-                if _matching_parts(part, body)
-                and part.complete
-                and part.validity is not None
-            ),
-            key=lambda period: period.start or body.start,
-        )
-        covered = body.start
-        for period in periods:
-            if period.start is not None and period.start > covered:
-                break
-            covered = max(covered, period.end or body.end)
-        if covered < body.end:
-            raise DecisionError(
-                "complete_revision_scope_required", "decision.statement_revision"
-            )
+        _require_complete(tuple(replacement_parts), body)
     return StatementReplacement(
         tuple(SemanticKey(value) for value in body.replaced),
         tuple(SemanticKey(value) for value in body.replacement),
@@ -333,7 +317,7 @@ def _apply(inputs: Inputs, body: IdentityBody | StatementRevisionBody) -> Inputs
 
 def _changes(
     before: tuple[GuardTarget, ...], after: tuple[GuardTarget, ...]
-) -> tuple[tuple[GuardReference, tuple[GuardTarget, ...]], ...]:
+) -> Restore:
     old = {target.reference: target for target in before}
     new = {target.reference: target for target in after}
     return tuple(
@@ -347,13 +331,14 @@ def _changes(
 
 
 def _retirement_history(inputs: Inputs, resolution: Resolution) -> Resolution:
+    """Keep a retracted record of identities that review reassigned."""
     if not resolution.retired:
         return resolution
     groups = {}
     for evidence in occurrence_evidence(inputs):
         movement = evidence.movement
         for occurrence in {
-            Occurrence(movement.source_key or movement.anchor, movement.event_key),
+            movement.occurrence,
             Occurrence(movement.anchor, movement.event_key),
         }:
             identity = event_id(inputs.entity, occurrence)
@@ -364,9 +349,8 @@ def _retirement_history(inputs: Inputs, resolution: Resolution) -> Resolution:
     for identity, members in groups.items():
         if identity in present:
             continue
-        evidence, occurrence = min(
-            members, key=lambda item: item[0].movement.source_record.value
-        )
+        members.sort(key=lambda item: item[0].movement.source_record.value)
+        evidence, occurrence = members[0]
         movement = evidence.movement
         event = Event(
             identity,
@@ -380,9 +364,7 @@ def _retirement_history(inputs: Inputs, resolution: Resolution) -> Resolution:
             evidence.legs,
             tuple(
                 Support(item.movement.source_record, SupportKind.REPLACED)
-                for item, _ in sorted(
-                    members, key=lambda pair: pair[0].movement.source_record.value
-                )
+                for item, _ in members
             ),
             None,
             effective_role=movement.effective_role,
@@ -400,81 +382,67 @@ def _retirement_history(inputs: Inputs, resolution: Resolution) -> Resolution:
     )
 
 
-def _lineage(
-    resolution: Resolution,
-    origins: dict[RecordId, RecordId],
-    identity_origins: dict[RecordId, RecordId],
-    participation: dict[RecordId, tuple[int, RecordId]],
-) -> Resolution:
-    determinations = []
-    for determination in resolution.determinations:
-        event = determination.event
-        if event is not None:
-            support = tuple(
-                replace(member, decision=origins.get(member.source_record))
-                for member in event.support
-            )
-            corrections = dict(event.corrections)
-            decisions = tuple(
-                participation[member.source_record]
-                for member in support
-                if member.source_record in participation
-            )
-            if event.state == EventState.RETRACTED:
-                if (
-                    event.identity in resolution.retired
-                    and event.identity in identity_origins
-                ):
-                    corrections["event_state"] = identity_origins[event.identity]
-                elif decisions:
-                    corrections["event_state"] = max(
-                        decisions, key=lambda value: value[0]
-                    )[1]
-            event = replace(
-                event,
-                support=support,
-                identity_decision=identity_origins.get(event.identity),
-                corrections=tuple(sorted(corrections.items())),
-            )
-        determinations.append(
-            replace(determination, event=event) if event is not None else determination
+@dataclass
+class _Lineage:
+    """Which decision last changed each source, identity, and state."""
+
+    sources: dict[RecordId, RecordId] = field(default_factory=dict)
+    identities: dict[RecordId, RecordId] = field(default_factory=dict)
+    participation: dict[RecordId, tuple[int, RecordId]] = field(default_factory=dict)
+
+    def record(
+        self,
+        before: Inputs,
+        after: Inputs,
+        decision: Decision,
+        position: int,
+        changes: Restore,
+    ) -> None:
+        revision = decision.entry.revision_id
+        sources = tuple(
+            RecordId(before.entity, RecordKind.SOURCE_RECORD, str(reference.key[0]))
+            for reference, _ in changes
+            if reference.table.value == "review_sources"
         )
-    return replace(resolution, determinations=tuple(determinations))
-
-
-def _changed_lineage(
-    before: Inputs,
-    after: Inputs,
-    decision: Decision,
-    position: int,
-    changes: tuple[tuple[GuardReference, tuple[GuardTarget, ...]], ...],
-) -> tuple[
-    dict[RecordId, RecordId],
-    dict[RecordId, RecordId],
-    dict[RecordId, tuple[int, RecordId]],
-]:
-    sources = {
-        RecordId(
-            before.entity, RecordKind.SOURCE_RECORD, str(reference.key[0])
-        ): decision.entry.revision_id
-        for reference, _ in changes
-        if reference.table.value == "review_sources"
-    }
-    identities = {}
-    participation = {}
-    if isinstance(decision.body, IdentityBody):
+        self.sources.update(dict.fromkeys(sources, revision))
+        if not isinstance(decision.body, IdentityBody):
+            self.participation.update(dict.fromkeys(sources, (position, revision)))
+            return
         old, new = source_membership(before), source_membership(after)
         for record, canonical in new.items():
             if canonical != old[record]:
                 for occurrence in (old[record], canonical):
-                    identities[event_id(before.entity, occurrence)] = (
-                        decision.entry.revision_id
-                    )
-    else:
-        participation = {
-            record: (position, revision) for record, revision in sources.items()
-        }
-    return sources, identities, participation
+                    self.identities[event_id(before.entity, occurrence)] = revision
+
+    def apply(self, resolution: Resolution) -> Resolution:
+        events = {}
+        for event in resolution.events:
+            support = tuple(
+                replace(member, decision=self.sources.get(member.source_record))
+                for member in event.support
+            )
+            corrections = dict(event.corrections)
+            if event.state == EventState.RETRACTED:
+                if (
+                    event.identity in resolution.retired
+                    and event.identity in self.identities
+                ):
+                    corrections["event_state"] = self.identities[event.identity]
+                elif decisions := [
+                    self.participation[member.source_record]
+                    for member in support
+                    if member.source_record in self.participation
+                ]:
+                    corrections["event_state"] = max(
+                        decisions, key=lambda value: value[0]
+                    )[1]
+            events[event.identity] = replace(
+                event,
+                support=support,
+                identity_decision=self.identities.get(event.identity),
+                corrections=tuple(sorted(corrections.items())),
+            )
+        return resolution.with_events(events)
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,21 +461,18 @@ def fold(inputs: Inputs, decisions: tuple[Decision, ...]) -> MergeFold:
     inventory = native_targets(current)
     receipts = []
     findings = []
-    blocked: set[RecordId] = set()
-    origins: dict[RecordId, RecordId] = {}
-    identity_origins: dict[RecordId, RecordId] = {}
-    participation: dict[RecordId, tuple[int, RecordId]] = {}
+    blocked: set[str] = set()
+    lineage = _Lineage()
     for position, decision in enumerate(decisions):
         body, expected = decision.body, decision.expected
         if not isinstance(body, IdentityBody | StatementRevisionBody):
-            raise TypeError("merge_decision_required")
+            message = "merge_decision_required"
+            raise TypeError(message)
         if compound_references(expected) != structural_references(body):
-            raise DecisionError("decision_basis_operands", "decision.merge")
-        guard = Guard(
-            expected.reference, ("members",), projection_digest(expected, ("members",))
-        )
-        candidates = compound_candidates(expected, inventory)
-        evaluation = evaluate_guard(guard, candidates)
+            raise DecisionError(
+                constraint="decision_basis_operands", location="decision.merge"
+            )
+        candidates, evaluation = evaluate_members(expected, inventory)
         restore = ()
         if evaluation.outcome != GuardOutcome.APPLIED:
             findings.append(
@@ -516,7 +481,7 @@ def fold(inputs: Inputs, decisions: tuple[Decision, ...]) -> MergeFold:
             if isinstance(body, IdentityBody):
                 membership = source_membership(current)
                 blocked.update(
-                    event_id(inputs.entity, membership[record])
+                    event_id(inputs.entity, membership[record]).value
                     for record in body.members
                     if record in membership
                 )
@@ -534,30 +499,15 @@ def fold(inputs: Inputs, decisions: tuple[Decision, ...]) -> MergeFold:
             else:
                 new_inventory = native_targets(updated)
                 restore = _changes(inventory, new_inventory)
-                source_changes, identity_changes, state_changes = _changed_lineage(
-                    current, updated, decision, position, restore
-                )
-                origins.update(source_changes)
-                identity_origins.update(identity_changes)
-                participation.update(state_changes)
+                lineage.record(current, updated, decision, position, restore)
                 current, inventory = updated, new_inventory
         receipts.append(
             Receipt(decision.entry, expected, candidates, evaluation, restore)
         )
-    resolution = _lineage(
-        _retirement_history(current, merge(current)),
-        origins,
-        identity_origins,
-        participation,
+    resolution = lineage.apply(_retirement_history(current, merge(current)))
+    return MergeFold(
+        current,
+        resolution.blocking(blocked).with_findings(*findings),
+        tuple(receipts),
+        inventory,
     )
-    resolution = replace(
-        resolution,
-        determinations=tuple(
-            replace(determination, status=ResolutionStatus.BLOCKED)
-            if determination.identity in blocked
-            else determination
-            for determination in resolution.determinations
-        ),
-        findings=(*resolution.findings, *findings),
-    )
-    return MergeFold(current, resolution, tuple(receipts), inventory)

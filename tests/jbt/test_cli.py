@@ -3,24 +3,25 @@ from __future__ import annotations
 import json
 import sys
 from datetime import date
-from importlib import metadata
 from typing import TYPE_CHECKING
 
 import pytest
 
 from jbt import cli
-from jbt.artifacts.beancount import BeancountProjectionError
+from jbt.artifacts.beancount.policy import BeancountProjectionError
 from jbt.domain.decisions import IdentityMode
 from jbt.domain.errors import IdentityError, NumericLimitError
-from jbt.runtime import decisions, execution, worker
-from jbt.runtime.decisions import (
+from jbt.domain.quantity import FactKind
+from jbt.runtime import execution, record
+from jbt.runtime.review import commands, view
+from jbt.runtime.review.requests import (
     DocumentLinkRequest,
     IdentityRequest,
     LifecycleLinkRequest,
     RevisionRequest,
     TransferRequest,
-    report,
 )
+from jbt.storage.acquisition import read_receipt
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -28,67 +29,6 @@ if TYPE_CHECKING:
 
 def arguments(monkeypatch: pytest.MonkeyPatch, *values: str) -> None:
     monkeypatch.setattr(sys, "argv", ["jbt", *values])
-
-
-@pytest.mark.parametrize("importer", [None, "custom-not-installed"])
-def test_acquisition_does_not_load_importers(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    importer: str | None,
-    project_document: dict,
-) -> None:
-    source = tmp_path / "evidence"
-    source.write_bytes(b"synthetic archive")
-    root = tmp_path / "root"
-    root.mkdir()
-    monkeypatch.setattr(
-        metadata,
-        "entry_points",
-        lambda **_kwargs: pytest.fail("acquisition discovered plugins"),
-    )
-    values = [
-        "acquire",
-        "--root",
-        str(root),
-        str(source),
-        "--retry-key",
-        "archive",
-        "--acquired-at",
-        "2026-01-01T00:00:00Z",
-        "--source-scope",
-        "bank-feed",
-    ]
-    if importer is not None:
-        values.extend(("--importer", importer))
-    arguments(monkeypatch, *values)
-    assert cli.main() == 0
-    receipt = json.loads(capsys.readouterr().out)
-    assert receipt["importer_id"] == importer
-    if importer is None:
-        values[5] = "archive-two"
-        arguments(monkeypatch, *values)
-        assert cli.main() == 0
-        second = json.loads(capsys.readouterr().out)
-        project_document["sources"] = [
-            retained["accession_id"] for retained in (receipt, second)
-        ]
-        (root / "project.json").write_text(json.dumps(project_document))
-        arguments(
-            monkeypatch, "build", "--root", str(root), "--project", "project.json"
-        )
-        assert cli.main() == 1
-        diagnostic = capsys.readouterr().err
-        assert "archive_only_source" in diagnostic
-        assert "attempt=" in diagnostic
-        attempt = diagnostic.strip().rsplit("attempt=", 1)[1]
-        retained = report(root, attempt)
-        assert retained["model"] is None
-        failure = retained["failure"]
-        assert isinstance(failure, dict)
-        assert failure["code"] == "archive_only_source"
-        assert not (root / "current.json").exists()
-        assert not (root / "cache").exists()
 
 
 def test_help_has_only_local_financial_commands(
@@ -99,52 +39,9 @@ def test_help_has_only_local_financial_commands(
         cli.main()
     assert stopped.value.code == 0
     text = capsys.readouterr().out
-    assert "acquire" in text
+    assert "intake" in text
     assert "prepare" not in text
     assert "environment" not in text
-
-
-def test_build_dispatches_once_observed_execution_and_canonical_root(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    physical = tmp_path / "physical"
-    root = physical / "project"
-    root.mkdir(parents=True)
-    (root / "project.json").write_text("{}")
-    alias = tmp_path / "alias"
-    alias.symlink_to(physical, target_is_directory=True)
-    observed = object()
-    calls: list[str] = []
-
-    def observe() -> object:
-        calls.append("observe")
-        return observed
-
-    def build(selected: Path, **kwargs: object) -> dict:
-        assert selected == root
-        assert kwargs == {
-            "project": "project.json",
-            "execution": observed,
-            "comparison_baseline": None,
-        }
-        calls.append("build")
-        return {"generation": "pinned"}
-
-    monkeypatch.setattr(execution, "observe_execution", observe)
-    monkeypatch.setattr(worker, "build", build)
-    arguments(
-        monkeypatch,
-        "build",
-        "--root",
-        str(alias / "project"),
-        "--project",
-        "project.json",
-    )
-    assert cli.main() == 0
-    assert calls == ["observe", "build"]
-    assert json.loads(capsys.readouterr().out) == {"generation": "pinned"}
 
 
 @pytest.mark.parametrize(
@@ -300,7 +197,7 @@ def test_build_dispatches_once_observed_execution_and_canonical_root(
                     ("a" * 64,),
                     ("b" * 64,),
                     "bank",
-                    "movement",
+                    FactKind.MOVEMENT,
                     "posted",
                     date(2026, 1, 1),
                     date(2026, 2, 1),
@@ -326,8 +223,7 @@ def test_review_commands_dispatch_without_building(  # noqa: PLR0913 - explicit 
         calls.append(values)
         return {"entry": "recorded"}
 
-    monkeypatch.setattr(decisions, method, dispatch)
-    monkeypatch.setattr(worker, "build", lambda *_a, **_k: pytest.fail("built"))
+    monkeypatch.setattr(view if method == "show" else commands, method, dispatch)
     monkeypatch.setattr(
         execution, "observe_execution", lambda: pytest.fail("observed execution")
     )
@@ -357,20 +253,50 @@ def test_review_commands_dispatch_without_building(  # noqa: PLR0913 - explicit 
     assert json.loads(capsys.readouterr().out) == {"entry": "recorded"}
 
 
-@pytest.mark.parametrize("project", ["../outside", "/absolute"])
-def test_confined_project_rejected_before_observation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    project: str,
+def test_init_succeeds_after_build_rejects_an_empty_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(execution, "observe_execution", lambda: pytest.fail("observed"))
-    arguments(monkeypatch, "build", "--root", str(tmp_path), "--project", project)
+    root = tmp_path / "record"
+    root.mkdir(mode=0o700)
+    arguments(monkeypatch, "build", "--root", str(root), "--as-of", "2026-01-31")
     assert cli.main() == 1
-    assert "relative_path_required" in capsys.readouterr().err
+    assert capsys.readouterr().err.strip() == "jbt: record_not_initialized: record.json"
+    arguments(monkeypatch, "init", "--root", str(root))
+    assert cli.main() == 0
 
 
-def test_acquisition_preserves_evidence_and_rejects_symlinks(
+def test_build_rejects_a_horizon_without_a_following_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments(monkeypatch, "build", "--root", str(tmp_path), "--as-of", "9999-12-31")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    assert "before 9999-12-31" in capsys.readouterr().err
+
+
+def test_init_retries_after_journal_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "record"
+
+    def interrupt(*_args: object, **_kwargs: object) -> None:
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record.Record, "save", interrupt)
+        with pytest.raises(InterruptedError):
+            record.init(root)
+    head = root / "journal/head.json"
+    assert not (root / "record.json").exists()
+    (root / (".tmp-" + "0" * 32)).write_bytes(b"{")
+    inode = head.stat().st_ino
+    entity = record.init(root)
+    assert record.init(root) == entity
+    assert head.stat().st_ino == inode
+
+
+def test_archive_intake_preserves_evidence_and_rejects_symlinks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -378,27 +304,32 @@ def test_acquisition_preserves_evidence_and_rejects_symlinks(
     source = tmp_path / "source.ofx"
     source.write_bytes(b"synthetic evidence")
     root = tmp_path / "project"
-    root.mkdir()
+    arguments(monkeypatch, "init", "--root", str(root))
+    assert cli.main() == 0
+    capsys.readouterr()
     base = [
-        "acquire",
+        "intake",
         "--root",
         str(root),
         str(source),
-        "--retry-key",
+        "--reference",
         "first",
         "--acquired-at",
         "2026-02-02T00:00:00Z",
-        "--source-scope",
-        "bank-feed",
-        "--importer",
-        "ofx",
+        "--archive-only",
     ]
     arguments(monkeypatch, *base)
     assert cli.main() == 0
-    receipt = json.loads(capsys.readouterr().out)
+    assert json.loads(capsys.readouterr().out) == {
+        "reference": "first",
+        "fingerprint": None,
+        "sections": [],
+    }
+    receipt = read_receipt(root, "first")
+    assert receipt.importer_id is None
     assert source.read_bytes() == b"synthetic evidence"
     assert (
-        root / "objects" / receipt["object_digest"]
+        root / "objects" / receipt.object_digest
     ).read_bytes() == source.read_bytes()
     linked = tmp_path / "linked.ofx"
     linked.symlink_to(source)
@@ -430,29 +361,3 @@ def test_domain_and_sink_failures_emit_only_safe_diagnostics(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"jbt: {failure}\n"
-
-
-def test_invalid_project_identity_is_reported_without_a_traceback(
-    tmp_path: Path,
-    project_document: dict,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    project_document["entity_id"] = "invalid\nidentity"
-    (tmp_path / "project.json").write_text(json.dumps(project_document))
-    arguments(
-        monkeypatch, "build", "--root", str(tmp_path), "--project", "project.json"
-    )
-    assert cli.main() == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.startswith("jbt: canonical_key_required: entity_id; attempt=")
-    attempt = captured.err.strip().rsplit("attempt=", 1)[1]
-    retained = report(tmp_path, attempt)
-    assert retained["model"] is None
-    assert retained["failure"] == {
-        "code": "canonical_key_required",
-        "location": "entity_id",
-    }
-    assert "invalid\nidentity" not in captured.err
-    assert not (tmp_path / "current.json").exists()

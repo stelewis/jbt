@@ -9,7 +9,7 @@ Repository: stelewis/jbt
 - Use `uv` for project commands.
 - Python: `uv run --locked python <args>`
 - Pre-commit: `prek` (`uv run --locked prek run -a`)
-- Quality gates: `uv run --locked ruff format --check && uv run --locked ruff check && uv check --locked && uv run --locked tq check`
+- Quality gates: `uv run --locked ruff format --check && uv run --locked ruff check && uv check --locked`
 - Pytest: `uv run --locked pytest -q <changed-contract-tests> <relevant-history-tests>`
 
 ## Guidelines
@@ -18,13 +18,14 @@ Repository: stelewis/jbt
 - Design the intended system; implement it in stages.
 - Resolve contracts against small synthetic examples before implementing a slice.
 - Prove only shared distinctions that could invalidate the next consumer. An architectural concept or schema entry is not a requirement to implement its representation.
+- Before adding a hard failure, retained artifact, or representation, be clear about the supported workflow, its consumer, and the failure it must prevent. A design example, schema entry, or passing test is not a support commitment. Keep future-only cases in worked examples.
 - Treat requests, plans, and the current implementation as evidence rather than unquestionable authority.
 - Treat schemas and fixtures as an evidence-backed starting point, not a veto on better design.
 - Be judicious about adding friction that impedes effective progress; enforce approval gates only for a concrete failure mode that matters to the eventual product.
 - If evidence exposes a structural mistake, change the owning contract and independent expectations together.
 - Prefer a coherent root-cause change over local patches, compatibility shims, parallel paths, or success-shaped fallbacks.
-- Preserve compatibility only when a supported external contract requires it; otherwise remove legacy paths and update affected callers, tests, docs, and automation together.
-- Keep dependencies explicit, core logic deterministic, and validation at system boundaries.
+- Pre-alpha interfaces and artifacts are free to change until explicitly supported. Replace or remove superseded paths, fixtures, and docs together; do not add migration instructions, compatibility shims, or tests for retired interfaces without a support commitment.
+- Keep dependencies explicit and core logic deterministic. Pass structured results in process; encode at writes and validate at reads. Do not round-trip fresh results or recheck an owned invariant without a distinct failure mode.
 - Use the narrowest existing validation that proves the changed behavior; report failures or unavailable checks explicitly.
 - Do not blindly comply with lint rules or contort otherwise clear code to satisfy them.
 - Add dependencies and abstractions only when their value exceeds their trust and maintenance cost.
@@ -37,7 +38,7 @@ Repository: stelewis/jbt
 - Tests must earn their place; report default-suite time at integration boundaries; explain any material increase. Keep feedback loops fast.
 - Progress comes first. Use the simplest design that answers the current question; add generality or guards only when concrete requirements or observed defects demand it.
 - Proportional rigor. Before adding a check, provenance copy, artifact, or abstraction, weight its runtime and maintenance cost against the defect it prevents.
-- Adopt heavier machinery only when a concrete requirement demands it. Remove that which no longer earns its place. Keep the codebase lean and fast.
+- Adopt heavier machinery only when a concrete requirement demands it. Weigh runtime and maintenance costs, and remove safeguards and artifacts when their consumer or requirement goes away. Keep the codebase lean and fast.
 
 ## Security
 

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FlexQueryResponse queryName="Overlap Example" type="AF">
+  <FlexStatements count="1">
+    <FlexStatement accountId="U0000042" fromDate="2026-01-05" toDate="2026-01-15">
+      <CashReport>
+        <CashReportCurrency accountId="U0000042" currency="USD" fromDate="2026-01-05" toDate="2026-01-15" startingCash="100.00" endingCash="114.00" endingSettledCash="114.00" levelOfDetail="Currency"/>
+      </CashReport>
+      <Trades>
+        <Trade accountId="U0000042" currency="USD" assetCategory="STK" conid="70001" symbol="EXAMPLE" tradeID="9201" tradeDate="2026-01-05" settleDateTarget="2026-01-06" levelOfDetail="EXECUTION" transactionType="ExchTrade" buySell="BUY" quantity="3" proceeds="-45.00" netCash="-45.00" ibCommission="0.00" ibCommissionCurrency="USD" taxes="0" notes="O" origTradeID=""/>
+        <Trade accountId="U0000042" currency="USD" assetCategory="STK" conid="70001" symbol="EXAMPLE" tradeID="9202" tradeDate="2026-01-12" settleDateTarget="2026-01-13" levelOfDetail="EXECUTION" transactionType="ExchTrade" buySell="SELL" quantity="-3" proceeds="60.00" netCash="59.00" ibCommission="-1.00" ibCommissionCurrency="USD" taxes="0" notes="C" origTradeID=""/>
+      </Trades>
+      <OpenPositions>
+        <OpenPosition accountId="U0000042" currency="USD" assetCategory="STK" conid="70001" symbol="EXAMPLE" reportDate="2026-01-15" position="2" side="Long" levelOfDetail="SUMMARY" costBasisMoney="30.00"/>
+      </OpenPositions>
+    </FlexStatement>
+  </FlexStatements>
+</FlexQueryResponse>

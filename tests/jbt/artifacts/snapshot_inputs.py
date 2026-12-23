@@ -6,11 +6,14 @@ from jbt.contracts.validation import validate_tables
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from pathlib import Path
 
-    from jbt.artifacts.execution import ExecutionFacts
     from jbt.artifacts.parquet import WriterSettings
-    from jbt.artifacts.snapshot import BuildInput, OutputPayload, SnapshotResult
+    from jbt.artifacts.snapshot import (
+        BuildInput,
+        ExecutionFacts,
+        OutputPayload,
+        PreparedSnapshot,
+    )
     from jbt.runtime.project import Project
 
 
@@ -26,9 +29,9 @@ class SnapshotInput:
     extra_schemas: Mapping[str, dict] = field(default_factory=dict)
 
 
-def assemble_snapshot(
-    root: Path, inputs: SnapshotInput, settings: WriterSettings
-) -> SnapshotResult:
+def prepare_snapshot(
+    inputs: SnapshotInput, settings: WriterSettings
+) -> PreparedSnapshot:
     assembly = SnapshotAssembly(
         inputs.tables,
         inputs.builds,
@@ -41,7 +44,7 @@ def assemble_snapshot(
         metadata=inputs.metadata,
         resources=inputs.resources,
         output_payloads=inputs.output_payloads,
-    ).write(root)
+    )
 
 
 def validate_projection(
@@ -57,7 +60,7 @@ def validate_projection(
                     "producer_version": "test",
                     "schema_version": 1,
                     "schema_digest": "0" * 64,
-                    "as_of": project.configuration_document()["as_of"],
+                    "as_of": project.configuration["as_of"],
                     "execution_fingerprint": "0" * 64,
                 }
             ],

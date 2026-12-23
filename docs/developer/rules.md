@@ -14,6 +14,7 @@ The evaluation unit is a balancing boundary leg with its event context. Every ru
 | `transactions.date_authorized`, `date_traded`, `date_posted`, `date_settled`, `date_value` | Nullable civil dates, each qualified with `transactions.` |
 | `postings.amount` | Exact signed balancing-leg units: a source cash debit of -5 produces a +5 boundary amount |
 | `postings.commodity_id`, `postings.category_id` | Resolved commodity key and original nullable category key |
+| `postings.posting_role` | The balancing leg's role key: `commission`, `fee`, `tax_withheld` or `accrued_interest` for an exchange's stated charges, `principal` for other source movements, or an authored leg's stated role |
 | `postings.account_id` | The event's account when exactly one account owns its position legs; null for multi-account events, never an invented boundary-leg owner |
 | `postings.date_authorized`, `date_traded`, `date_posted`, `date_settled`, `date_value` | Each qualified with `postings.`; effective leg dates after explicit inheritance, before corrections |
 | Manifest-registered source fields | Exact record-linked observations, with the registry's text, decimal, or date type; `json_text` remains text, not an executable expression |

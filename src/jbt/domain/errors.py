@@ -9,7 +9,6 @@ class DomainError(ValueError):
 
     constraint: str
     location: str
-    references: tuple[str, ...] = ()
 
     def __str__(self) -> str:
         """Return only the constraint and its schema location."""
@@ -38,6 +37,10 @@ class GuardError(DomainError):
 
 class TemporalError(DomainError):
     """A temporal observation or required resolution is invalid."""
+
+
+class DecisionError(DomainError):
+    """A decision violates a located, payload-safe constraint."""
 
 
 class CanonicalError(DomainError):

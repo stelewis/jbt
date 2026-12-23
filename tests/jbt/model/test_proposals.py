@@ -9,17 +9,17 @@ from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
 from jbt.domain.time import TimeRole
-from jbt.model.proposals import IdentityProposal, TransferProposal, proposals
-from jbt.model.quantity import (
+from jbt.model.events import (
     Determination,
     Event,
     EventKind,
     Leg,
-    Resolution,
     ResolutionStatus,
     Support,
     SupportKind,
 )
+from jbt.model.proposals import IdentityProposal, TransferProposal, proposals
+from jbt.model.resolution import Resolution
 
 
 def _event(key: str, *, pending: bool, day: int) -> Event:

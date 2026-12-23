@@ -1,10 +1,5 @@
-import json
-from dataclasses import FrozenInstanceError
 from hashlib import sha256
-from pathlib import Path
 from typing import TYPE_CHECKING
-
-import pytest
 
 from jbt.domain.identity import (
     Occurrence,
@@ -13,37 +8,23 @@ from jbt.domain.identity import (
     source_record_digest,
 )
 from jbt.domain.ids import EntityId, SemanticKey
-from jbt.extraction import ExtractionContext
-from jbt.extraction import extract as extract_wire
-from jbt.importers import ofx
-from jbt.importers.ofx import (
-    MAX_BYTES,
-    MAX_DEPTH,
-    MAX_NODES,
-    MAX_ROWS,
-    OfxError,
-    extract,
-    importer,
-    source_anchor,
-)
-
-FIXTURES = Path(__file__).parent / "fixtures_synthetic"
+from jbt.extraction import ExtractionContext, extract
+from jbt.importers.ofx import importer
+from jbt.observations.wire import source_anchor
 
 if TYPE_CHECKING:
-    import xml.etree.ElementTree as ET
-
-
-def _source(name: str = "bank-card") -> bytes:
-    return (FIXTURES / f"{name}.ofx").read_bytes()
+    from collections.abc import Callable
 
 
 def _wire(raw: bytes) -> dict:
     context = ExtractionContext("synthetic-feed", sha256(raw).hexdigest(), "ofx")
-    return json.loads(extract_wire(importer, raw, context))
+    return extract(importer, raw, context).value
 
 
-def test_hand_calculated_bank_card_facts_and_separate_evidence() -> None:
-    document = _wire(_source())
+def test_hand_calculated_bank_card_facts_and_separate_evidence(
+    bank_card: bytes,
+) -> None:
+    document = _wire(bank_card)
     bank, card = document["source_scope"]["sections"]
     assert (bank["source_account_identifier"], card["source_account_identifier"]) == (
         "CHECKING-1",
@@ -170,13 +151,12 @@ def test_hand_calculated_bank_card_facts_and_separate_evidence() -> None:
         assert row["source_record_id"] == source_record_digest(
             source_anchor(context, row["source_section"], row["record_locator"])
         )
-    field_name = "sections"
-    with pytest.raises(FrozenInstanceError):
-        setattr(extract(_source()), field_name, ())
 
 
-def test_two_keyless_pending_subjects_keep_their_own_field_evidence() -> None:
-    document = _wire(_source())
+def test_two_keyless_pending_subjects_keep_their_own_field_evidence(
+    bank_card: bytes,
+) -> None:
+    document = _wire(bank_card)
     pending = [
         row
         for row in document["records"]
@@ -210,8 +190,10 @@ def test_two_keyless_pending_subjects_keep_their_own_field_evidence() -> None:
     }
 
 
-def test_reordering_responses_and_rows_preserves_keys_not_occurrences() -> None:
-    raw = _source()
+def test_reordering_responses_and_rows_preserves_keys_not_occurrences(
+    bank_card: bytes,
+) -> None:
+    raw = bank_card
     first = raw.index(b"<STMTTRN>")
     end = raw.index(b"</STMTTRN>", first) + len(b"</STMTTRN>")
     second = raw.index(b"<STMTTRN>", end)
@@ -267,8 +249,10 @@ def test_reordering_responses_and_rows_preserves_keys_not_occurrences() -> None:
     assert len({v[0] for v in original.values()}) == 5
 
 
-def test_same_service_response_ordinals_do_not_choose_section_identity() -> None:
-    raw = _source()
+def test_same_service_response_ordinals_do_not_choose_section_identity(
+    bank_card: bytes,
+) -> None:
+    raw = bank_card
     start = raw.index(b"<STMTTRNRS>")
     end = raw.index(b"</STMTTRNRS>") + len(b"</STMTTRNRS>")
     first = raw[start:end]
@@ -296,88 +280,11 @@ def test_same_service_response_ordinals_do_not_choose_section_identity() -> None
     assert "STMTTRNRS[2]" in locator(after)
 
 
-@pytest.mark.parametrize(
-    ("old", "new", "code"),
-    [
-        ("<FITID>same-b", "<FITID>same-a", "duplicate_fitid"),
-        ("<FITID>same-b", "<FITID> same-b", "unsupported_identifier"),
-        ("<STMTTRNP>", "<STMTTRNP><FITID>invented</FITID>", "unsupported_element"),
-        ("<CORRECTACTION>REPLACE</CORRECTACTION>", "", "correction_pair_required"),
-        ("<CORRECTFITID>old-b</CORRECTFITID>", "", "correction_pair_required"),
-        ("<FITID>deletion</FITID>", "", "missing_element"),
-        ("<TRNAMT>-0.000</TRNAMT>", "", "missing_element"),
-        ("<DTPOSTED>20260109</DTPOSTED>", "", "missing_element"),
-        ("<TRNTYPE>HOLD", "<TRNTYPE>DEBIT", "hold_expiration_required"),
-        ("<DTTRAN>20251231235000[-5:EST]</DTTRAN>", "", "missing_element"),
-        ("<ORIGCURRENCY>", "<CURRENCY/><ORIGCURRENCY>", "unsupported_element"),
-        ("<CCSTMTTRNRS>", "<CCSTMTENDRS/> <CCSTMTTRNRS>", "unsupported_element"),
-        (
-            "<NAME>Foreign purchase",
-            "<NAME><PRIVATE-SOURCE/>Foreign purchase",
-            "invalid_value",
-        ),
-    ],
-)
-def test_malformed_or_unsupported_economics_fail_safely(
-    old: str, new: str, code: str
+def test_year_zero_is_retained_in_time_and_source_date_projections(
+    bank_card: bytes,
 ) -> None:
-    with pytest.raises(OfxError) as error:
-        extract(_source().replace(old.encode(), new.encode()))
-    assert error.value.code == code
-    assert "PRIVATE-SOURCE" not in str(error.value)
-    assert error.value.location
-
-
-@pytest.mark.parametrize(
-    ("token", "local", "offset", "zone"),
-    [
-        ("20260101", None, None, None),
-        ("20260101235000", "23:50:00", 0, None),
-        ("20260101235000[-5]", "23:50:00", -18000, None),
-        ("20260101235000.000[5.50:IST]", "23:50:00.000", 19800, "IST"),
-        ("20260101235000.124[+12:ZONE]", "23:50:00.124", 43200, "ZONE"),
-        ("20260101235000[+5.01]", "23:50:00", 18036, None),
-        ("20260101235000[-5.01:ZONE]", "23:50:00", -18036, "ZONE"),
-        ("20260101235000.124[-0.01]", "23:50:00.124", -36, None),
-        ("20260101235000[5.50:Asia/Calcutta]", "23:50:00", 19800, "Asia/Calcutta"),
-        ("20260101235060[0:GMT]", "23:50:60", 0, "GMT"),
-    ],
-)
-def test_primary_datetime_forms_preserve_stated_precision(
-    token: str, local: str | None, offset: int | None, zone: str | None
-) -> None:
-    document = extract(
-        _source().replace(b"20260112</DTPOSTED>", token.encode() + b"</DTPOSTED>")
-    )
-    source_time = document.sections[0].transactions[0].times[0][1]
-    assert source_time.raw == token
-    time = source_time.observation
-    assert (time.local, time.offset_seconds, time.zone) == (local, offset, zone)
-
-
-@pytest.mark.parametrize(
-    ("token", "code"),
-    [
-        ("20260101235000[13]", "invalid_offset"),
-        ("20260101235000[-12.01]", "invalid_offset"),
-        ("20260230", "invalid_datetime"),
-        ("01000229", "invalid_datetime"),
-        ("20260101235061", "invalid_datetime"),
-        ("20260101246000", "invalid_datetime"),
-        ("202601012350", "unsupported_datetime"),
-        ("20260101235000.12", "unsupported_datetime"),
-    ],
-)
-def test_invalid_datetimes_are_explicit(token: str, code: str) -> None:
-    with pytest.raises(OfxError, match=code):
-        extract(
-            _source().replace(b"20260112</DTPOSTED>", token.encode() + b"</DTPOSTED>")
-        )
-
-
-def test_year_zero_is_retained_in_time_and_source_date_projections() -> None:
     document = _wire(
-        _source().replace(
+        bank_card.replace(
             b"20260112</DTPOSTED>", b"00000229235060.124[5.01]</DTPOSTED>"
         )
     )
@@ -403,118 +310,10 @@ def test_year_zero_is_retained_in_time_and_source_date_projections() -> None:
     assert raw == "00000229235060.124[5.01]"
 
 
-@pytest.mark.parametrize(
-    ("token", "coefficient", "scale", "source_scale"),
-    [
-        ("-0.000000000000000000", "0", 0, 18),
-        ("1.234567890123456789", "1234567890123456789", 18, 18),
-        ("9" * 96, "9" * 96, 0, 0),
-        ("0." + "0" * 37 + "1", "1", 38, 38),
-    ],
-)
-def test_exact_numeric_capacity(
-    token: str, coefficient: str, scale: int, source_scale: int
+def test_cash_equation_retains_independent_points(
+    ofx_source: Callable[[str], bytes],
 ) -> None:
-    document = extract(_source().replace(b"20.00", token.encode(), 1))
-    amount = document.sections[0].transactions[0].amount
-    assert (amount.coefficient, amount.scale, amount.source_scale) == (
-        coefficient,
-        scale,
-        source_scale,
-    )
-
-
-@pytest.mark.parametrize("token", ["9" * 97, "0." + "0" * 38 + "1", "NaN", "+1", " 1"])
-def test_numeric_capacity_or_syntax_rejected(token: str) -> None:
-    with pytest.raises(OfxError, match="invalid_amount"):
-        extract(_source().replace(b"20.00", token.encode(), 1))
-
-
-@pytest.mark.parametrize(
-    "markup",
-    [
-        b"<!DOCTYPE OFX [<!ENTITY x SYSTEM 'file:///not-read'>]>",
-        b"<!-- hidden -->",
-        b"<?other value?>",
-    ],
-)
-def test_forbidden_markup_rejected_before_parser(markup: bytes) -> None:
-    with pytest.raises(OfxError, match="forbidden_markup"):
-        extract(_source().replace(b"<OFX>", markup + b"<OFX>"))
-
-
-def test_encoding_and_unknown_names_are_not_revealed() -> None:
-    with pytest.raises(OfxError, match="unsupported_encoding"):
-        extract(_source().replace(b"Foreign purchase", b"\xff"))
-    with pytest.raises(OfxError) as error:
-        extract(
-            _source().replace(b"<OFX>", b'<OFX><x:SECRET xmlns:x="private-value"/>')
-        )
-    assert str(error.value) == "unsupported_element: OFX"
-
-
-@pytest.mark.parametrize(
-    ("body", "code", "allocated"),
-    [
-        (b"<OFX>" + b"<X>" * MAX_DEPTH, "depth_limit", MAX_DEPTH),
-        (
-            b"<OFX>"
-            + b"<STMTTRN/>" * (MAX_ROWS // 2)
-            + b"<STMTTRNP/>" * (MAX_ROWS // 2)
-            + b"<STMTTRNP>",
-            "row_limit",
-            MAX_ROWS + 1,
-        ),
-        (b"<OFX>" + b"<X/>" * (MAX_NODES - 1) + b"<X>", "node_limit", MAX_NODES),
-    ],
-)
-def test_parser_limits_before_excess_allocation(
-    body: bytes, code: str, allocated: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    built = []
-
-    class RecordingBuilder(ofx._GuardedTreeBuilder):  # noqa: SLF001
-        def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
-            node = super().start(tag, attrs)
-            built.append(tag)
-            return node
-
-    monkeypatch.setattr(ofx, "_GuardedTreeBuilder", RecordingBuilder)
-    with pytest.raises(OfxError, match=code):
-        extract(_source().split(b"<OFX>", 1)[0] + body)
-    assert len(built) == allocated
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        b"<OFX>" + b"<X>" * (MAX_DEPTH - 1) + b"</X>" * (MAX_DEPTH - 1) + b"</OFX>",
-        b"<OFX>" + b"<X/>" * (MAX_NODES - 1) + b"</OFX>",
-    ],
-)
-def test_exact_structural_budgets_reach_profile_validation(body: bytes) -> None:
-    with pytest.raises(OfxError, match="unsupported_element"):
-        extract(_source().split(b"<OFX>", 1)[0] + body)
-
-
-def test_exact_rows_and_bytes_admitted() -> None:
-    raw = _source("prior")
-    row = (
-        b"<STMTTRN><TRNTYPE>OTHER</TRNTYPE><DTPOSTED>20260112</DTPOSTED>"
-        b"<TRNAMT>0</TRNAMT><FITID>row-%d</FITID></STMTTRN>"
-    )
-    raw = raw.replace(
-        b"</BANKTRANLIST>",
-        b"".join(row % i for i in range(MAX_ROWS)) + b"</BANKTRANLIST>",
-    )
-    raw += b" " * (MAX_BYTES - len(raw))
-    assert len(extract(raw).sections[0].transactions) == MAX_ROWS
-    with pytest.raises(OfxError, match="size_limit"):
-        extract(raw + b" ")
-
-
-def test_cash_equation_retains_independent_points() -> None:
-    prior, main = (_wire(_source(name)) for name in ("prior", "main"))
+    prior, main = (_wire(ofx_source(name)) for name in ("prior", "main"))
     amounts = [
         r["payload"]["legs"][0]["amount"]["coefficient"]
         for r in main["records"]

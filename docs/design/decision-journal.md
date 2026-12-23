@@ -26,7 +26,7 @@ The closed entry fields are:
 
 Identifiers remain nonempty NFC keys without Unicode Cc controls. They are rejected, never repaired. Descriptive reasons may contain decomposed text, padding, newlines, and controls as valid UTF-8.
 
-The entry's byte digest is SHA-256 over its complete canonical bytes. It is not embedded in those bytes. Stable declaration identity uses the existing entity-qualified declaration namespace. Immutable declaration revision identity uses the existing revision framing with unbounded effective endpoints and the complete header as payload; the body seal binds its content without including a self-reference.
+The entry's byte digest is SHA-256 over its complete canonical bytes. It is not embedded in those bytes. The immutable declaration revision ID uses the existing revision framing with unbounded effective endpoints and the complete header as payload; the body seal binds its content without including a self-reference.
 
 A head has exactly `schema_version`, `sequence`, and `entry_digest`. Sequence zero with a null digest selects the empty journal. A positive sequence through `2^63 - 1` requires that selected entry's exact byte digest.
 
@@ -36,9 +36,7 @@ The journal entry/head, decision-body, and review-report schemas validate retain
 
 Supplied entries form one contiguous chain beginning at sequence 1. Each preceding-entry digest must match the independently computed canonical bytes. Gaps, duplicate sequences, reordered entries, broken links, and a selected head that does not match its entry are errors.
 
-The selected head must extend every supplied retained head. A retained head cannot be later than the selected head, and its digest must agree at its sequence. This rejects a valid-looking truncated chain together with a rolled-back head.
-
-Selection returns the committed prefix and an explicit unselected suffix. It never folds the suffix. Input capture treats entries beyond the live committed head as uncommitted appends; pinned historical replay may instead encounter entries committed later. The caller supplies the retained heads applicable to its selection rather than silently consulting live state.
+Selection returns the committed prefix and an explicit unselected suffix. It never folds the suffix. Append retains headers by digest before committing the head. Build capture checks and pins those retained headers and reports entries beyond the head as uncommitted appends. Historical verification uses only the generation's pinned head, headers, bodies, and bases; it does not open the live journal.
 
 ## Active decisions and logical order
 

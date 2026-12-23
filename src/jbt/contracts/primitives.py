@@ -1,12 +1,21 @@
-"""Bounded scalar checks shared by table and declaration boundaries."""
+"""Bounded scalar checks shared by every contract boundary."""
 
+import json
 import re
+from datetime import date
 from fractions import Fraction
 
 from jbt.domain.errors import IdentityError
 from jbt.domain.ids import validate_key
 
 SCALE_LIMIT = 38
+DATE_ROLES = ("authorized", "traded", "posted", "settled", "value")
+# Which of (decimal, text, date) an observed value of each type populates.
+_VALUE_SLOTS = {
+    "decimal": (True, False, False),
+    "text": (False, True, False),
+    "date": (False, False, True),
+}
 
 
 class ContractError(ValueError):
@@ -23,6 +32,13 @@ def require(condition: bool, code: str, location: str) -> None:  # noqa: FBT001
     """Reject an invariant without coercion or repair."""
     if not condition:
         raise ContractError(code, location)
+
+
+def present[T](value: T | None, code: str, location: str) -> T:
+    """Narrow a value an invariant cannot omit."""
+    if value is None:
+        raise ContractError(code, location)
+    return value
 
 
 def number(row: dict, field: str) -> Fraction | None:
@@ -76,6 +92,35 @@ def validate_identifier(value: str, location: str) -> None:
     except IdentityError as error:
         code = error.constraint
         raise ContractError(code, location) from error
+
+
+def compact_json(value: object) -> str:
+    """Encode a key list exactly as retained identifiers carry it."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def require_date(value: str, location: str, encoding: str, invalid: str) -> None:
+    """Require an ISO ``YYYY-MM-DD`` text naming a real calendar date."""
+    require(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) is not None, encoding, location)
+    try:
+        date.fromisoformat(value)
+    except ValueError as error:
+        raise ContractError(invalid, location) from error
+
+
+def require_date_overrides(leg: dict, location: str) -> None:
+    """Require a stated leg date exactly when its mode overrides the event."""
+    for role in DATE_ROLES:
+        require(
+            (leg[f"date_{role}"] is not None) == (leg[f"date_{role}_mode"] == "value"),
+            "date_override",
+            location,
+        )
+
+
+def holds_only_value(row: dict, fields: tuple[str, str, str], kind: str) -> bool:
+    """Whether only the decimal, text, or date field of ``kind`` is populated."""
+    return tuple(row[field] is not None for field in fields) == _VALUE_SLOTS[kind]
 
 
 def validate_json_values(value: object, location: str) -> None:

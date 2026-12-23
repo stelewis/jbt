@@ -42,14 +42,6 @@
     "cash_receipts": "40",
     "child_origin_date": "2026-01-02"
   },
-  "negative_cases": [
-    {
-      "id": "double-cash",
-      "mutation": "duplicate_settlement_consideration",
-      "owner": "consideration",
-      "expected": "cash-counted-once"
-    }
-  ],
   "positions": [
     {
       "id": "receivable",

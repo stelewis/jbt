@@ -15,7 +15,7 @@ from jbt.checks.coverage import (
     gaps,
     lifecycle_checks,
 )
-from jbt.checks.quantity import CheckStatus
+from jbt.checks.results import CheckStatus
 from jbt.domain.ids import SemanticKey
 from jbt.domain.time import TimeRole
 

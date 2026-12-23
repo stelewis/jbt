@@ -34,7 +34,7 @@ Entries form one ordered chain per financial root. Each carries its sequence and
 
 Before that replacement, the old head remains authoritative. An entry beyond the head is an explicitly reported, uncommitted append and is never applied automatically. After replacement but before durability acknowledgement, failure is uncertain acknowledgement, not guaranteed rollback.
 
-Input capture validates the entire selected chain and pins its exact head. The current head must extend every head retained by earlier attempts: the digest at each retained sequence must agree. A valid shorter chain together with a rolled-back head is therefore rejected rather than mistaken for a fresh journal. Missing or changed committed entries also fail capture.
+Record initialization durably establishes the empty journal before installing the record. Builds validate the live chain and pin its committed head. A missing journal, head, or committed entry fails capture; a build or decision command never initializes or repairs it.
 
 Verification replays the baseline's pinned head, not the live head. Later entries cannot alter that historical replay. Financial roots retain the immutable entries needed by their captured selections; builds do not garbage-collect them.
 
@@ -46,21 +46,21 @@ A variant and target kind have a contract-defined guard profile. It covers the r
 
 Evaluate the profile against the state immediately before its entry applies. Facts may come from upstream stages or earlier active entries in the same stage; they cannot depend on a later stage or the entry's own output. This permits a later decision to guard an earlier assignment's result without making either depend on final booking.
 
-One evaluator returns the closed outcomes `applied`, `missing`, `ambiguous`, `inactive`, and `changed`. Each receipt retains its expected target, all matching pre-entry candidates, projection seals, and outcome. The target kind determines the profile. An unavailable field is not an invented null; an explicit typed unknown remains distinguishable from absence.
+The [decision-body contract](../design/decision-bodies.md#guard-profiles) defines the guard outcomes and the receipt evidence needed to reconstruct them.
 
 Superseding an earlier entry reconstructs the active fold and re-evaluates its dependents. For example, a split into child amounts 40 and 60 followed by a category assignment guarding the first child's amount 40 stays applicable when that split is superseded with identical values. Changing the split to 45 and 55 makes the dependent guard `changed`, not `missing`: the replacement split still precedes its child assignment. Two active assignments to one field are a conflict, not last-writer-wins. A failed guard blocks publication, never redirects to a retired successor or a similar record, and cannot be waived.
 
-Publication validates receipts and their relationship to retained entries. It does not re-evaluate the guard against final rows. For example, a category assignment guarded against an unclassified leg records an unchanged pre-entry projection, then produces a classified leg; the changed final category does not invalidate its own receipt.
+Publication rejects blocking guard outcomes and checks projected decision-order edges against the sealed bodies. Independent review verification checks receipts against retained entries and their bases. Neither re-evaluates a guard against final rows: a category assignment guarded against an unclassified leg can produce a classified leg without invalidating its own receipt.
 
 ### Seal the basis when appending
 
-Review reads a sealed attempt report and its model, if available, without rerunning the project. The model includes blocked interpretations; these are not publishable financial rows. Identical models can share storage, while each attempt remains separately addressable. A published generation pins its deterministic input selection and carries its model independently of the attempt store.
+Review reads a sealed attempt report and digest-bound evidence without rerunning the project. For a published attempt, row context comes from the attempt's pinned generation, not `current`. A blocked attempt retains only the provisional rows needed to inspect it or append a decision; it does not publish a partial generation. If execution stops before interpretation, the report contains the located failure and any completed checks.
 
-Append checks the explicit attempt's journal head under the writer lock. Recording or superseding a decision seals the selected facts by digest in the body before committing the new head. Retraction names an active entry directly. Once committed, the body and sealed basis are financial inputs; the attempt ID is lineage, not a replay dependency. A content digest is not an approval signature.
+Append requires the journal head in the attempt report to match its retained input selection and, under the writer lock, the live head. Recording or superseding a decision seals the selected facts by digest in the body before committing the new head. Retraction names an active entry directly. Once committed, the body and sealed basis are financial inputs; the attempt ID is lineage, not a replay dependency. A content digest is not an approval signature.
 
 New decisions select from the end of their stage. Supersession reconstructs pre-entry state from target receipts and sparse reverse changes, so it can retarget within that state without using its prior output or facts introduced later. If a reviewed fact is unavailable, append fails.
 
-If the report or model is unavailable, build again for a new attempt. A rebuild can restore a model only by regenerating the exact content for its digest; it cannot replace journal inputs.
+If the report or material evidence is unavailable, build again for a new attempt. A rebuild can restore review evidence only by regenerating the exact content for its digest; it cannot replace journal inputs. [Financial replay](0012-retained-local-execution.md#make-replay-and-comparison-explicit) does not require the attempt's report or review evidence.
 
 ## Consequences
 
@@ -84,9 +84,9 @@ An assignment can invalidate its own check, while a later entry can conceal a ch
 
 An unchanged split would move behind existing child assignments and make their targets appear missing. Logical position belongs to the decision key; the append sequence belongs to its immutable history.
 
-### Treat a valid chain and head as sufficient
+### Detect partial restores by scanning historical attempts
 
-A truncated chain with a matching older head still looks valid. Retained-head extension proves that committed history has not been rolled back.
+Recovery requires a consistent recovery set for the selected point in time. Restoring only the journal from an older, internally valid copy is unsupported. Detecting that case would make ordinary builds and decisions depend on the availability of unrelated historical attempts. They do not scan those attempts or keep a second journal head.
 
 ### Publish partial or uncertified generations for review
 

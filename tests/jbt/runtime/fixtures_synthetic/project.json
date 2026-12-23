@@ -70,7 +70,6 @@
                 "measurement_kind": "quantity",
                 "inventory_method": "quantity",
                 "purpose": "general",
-                "terms_declaration_id": null,
                 "bindings": [],
                 "booking_declaration_id": null
             }
@@ -88,8 +87,6 @@
                 "isin": null,
                 "cusip": null,
                 "quote_commodity_id": null,
-                "contract_multiplier": null,
-                "terms_declaration_id": null,
                 "display_precision": 2,
                 "symbols": [
                     {

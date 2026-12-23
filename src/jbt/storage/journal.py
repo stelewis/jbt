@@ -5,15 +5,15 @@ at ``journal.head`` means acknowledgement is uncertain, not rollback.
 Entry/body/head-preparation failures precede commit. Never infer rollback
 from uncertain acknowledgement: retry the exact entry with its original
 expected head. Conflicting or additional orphans are never removed or
-promoted. Readers must supply all applicable retained heads.
+promoted.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import stat
 from contextlib import contextmanager, suppress
-from secrets import token_hex
 from typing import TYPE_CHECKING
 
 from jbt.artifacts.integrity import ArtifactIntegrityError, byte_digest
@@ -29,17 +29,19 @@ from jbt.domain.journal import (
     entry_digest,
     select_journal,
 )
-from jbt.storage.local import (
-    StorageCode,
-    StorageError,
-    WriterLock,
-    _directory,
-    _immutable,
-    _open_directory,
-    _read,
-    _require_lock,
-    _sync_installed,
+from jbt.storage.errors import StorageCode, StorageError
+from jbt.storage.filesystem import (
+    directory,
+    is_staging_name,
+    open_directory,
+    read,
+    sync_installed,
+    temporary_name,
+    write_immutable,
+    write_new,
 )
+from jbt.storage.lock import WriterLock, require_lock
+from jbt.storage.retained import put_retained
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -52,21 +54,17 @@ def _journal(
 ) -> Generator[tuple[int, int, int]]:
     owned = lock is None
     try:
-        root_fd = _open_directory(root) if lock is None else _require_lock(root, lock)
+        root_fd = open_directory(root) if lock is None else require_lock(root, lock)
     except StorageError as error:
         raise StorageError(error.code, "journal.root") from error
     except OSError as error:
         raise StorageError(StorageCode.UNCERTAIN, "journal.root") from error
     try:
-        journal_fd = _directory(root_fd, "journal", create=create)
-        try:
-            entries_fd = _directory(journal_fd, "entries", create=create)
-            try:
-                yield root_fd, journal_fd, entries_fd
-            finally:
-                os.close(entries_fd)
-        finally:
-            os.close(journal_fd)
+        with (
+            directory(root_fd, "journal", create=create) as journal_fd,
+            directory(journal_fd, "entries", create=create) as entries_fd,
+        ):
+            yield root_fd, journal_fd, entries_fd
     except FileNotFoundError as error:
         raise StorageError(StorageCode.MISSING, "journal") from error
     except StorageError as error:
@@ -85,7 +83,7 @@ def _name(sequence: int) -> str:
 
 
 def _entries(entries_fd: int) -> tuple[JournalEntry, ...]:
-    names = sorted(os.listdir(entries_fd))
+    names = sorted(name for name in os.listdir(entries_fd) if not is_staging_name(name))
     entries: list[JournalEntry] = []
     for sequence, name in enumerate(names, start=1):
         if re.fullmatch(r"[0-9]{19}\.json", name) is None:
@@ -93,7 +91,7 @@ def _entries(entries_fd: int) -> tuple[JournalEntry, ...]:
         if name != _name(sequence):
             raise StorageError(StorageCode.CORRUPT, "journal.entries.sequence")
         try:
-            entry = decode_entry(_read(entries_fd, name))
+            entry = decode_entry(read(entries_fd, name))
         except (ArtifactIntegrityError, ContractError) as error:
             raise StorageError(StorageCode.CORRUPT, "journal.entry") from error
         if entry.sequence != sequence:
@@ -104,7 +102,7 @@ def _entries(entries_fd: int) -> tuple[JournalEntry, ...]:
 
 def _head(journal_fd: int) -> JournalHead:
     try:
-        return decode_head(_read(journal_fd, "head.json"))
+        return decode_head(read(journal_fd, "head.json"))
     except (ArtifactIntegrityError, ContractError) as error:
         raise StorageError(StorageCode.CORRUPT, "journal.head") from error
 
@@ -117,88 +115,76 @@ def _bodies(
     }
     if not digests:
         return
-    inputs_fd = _directory(root_fd, "inputs")
-    try:
+    with directory(root_fd, "inputs") as inputs_fd:
         for digest in sorted(digests):
-            if byte_digest(_read(inputs_fd, digest)) != digest:
+            if byte_digest(read(inputs_fd, digest)) != digest:
                 raise StorageError(StorageCode.CORRUPT, "journal.payload")
             if sync:
-                _sync_installed(inputs_fd, digest)
-    finally:
-        os.close(inputs_fd)
+                sync_installed(inputs_fd, digest)
 
 
-def _selection(
-    root_fd: int,
-    journal_fd: int,
-    entries_fd: int,
-    *,
-    head: JournalHead | None,
-    retained_heads: tuple[JournalHead, ...],
-) -> JournalSelection:
-    selected_head = _head(journal_fd) if head is None else head
-    selection = select_journal(
-        _entries(entries_fd),
-        head=selected_head,
-        retained_heads=retained_heads,
-    )
+def _selection(root_fd: int, journal_fd: int, entries_fd: int) -> JournalSelection:
+    head = _head(journal_fd)
+    selection = select_journal(_entries(entries_fd), head=head)
     _bodies(root_fd, selection.committed_entries)
     return selection
 
 
-def initialize_journal(root: Path, *, lock: WriterLock) -> JournalHead:
+def initialize_journal(root: Path, *, lock: WriterLock) -> None:
     """Durably install an empty head; never reset an existing journal.
 
     Repeating initialization of an empty journal re-establishes durability.
-    Existing nonempty or lost heads fail; known empty-head suffixes remain.
+    A retry may finish a partial installation, never adopt existing entries.
     """
     if not isinstance(lock, WriterLock):
         raise StorageError(StorageCode.LOCK_REQUIRED, "journal.lock")
-    empty = JournalHead(0, None)
+    payload = encode_head(JournalHead(0, None))
     with _journal(root, lock=lock, create=True) as (_, journal_fd, entries_fd):
-        entries = _entries(entries_fd)
-        if entries and _head(journal_fd) != empty:
-            raise StorageError(StorageCode.CORRUPT, "journal.head.initialize")
-        select_journal(entries, head=empty, retained_heads=())
+        if os.listdir(entries_fd):  # noqa: PTH208 - anchored directory descriptor
+            raise StorageError(StorageCode.INVENTORY, "journal.initialize")
+        abandoned = set(os.listdir(journal_fd)) - {"entries", "head.json"}  # noqa: PTH208 - anchored directory descriptor
+        for name in abandoned:
+            info = os.stat(name, dir_fd=journal_fd, follow_symlinks=False)
+            if (
+                not is_staging_name(name)
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_size > len(payload)
+                or not payload.startswith(
+                    read(journal_fd, name, expected_size=info.st_size)
+                )
+            ):
+                raise StorageError(StorageCode.INVENTORY, "journal.initialize")
         try:
-            _immutable(journal_fd, "head.json", encode_head(empty))
+            write_immutable(journal_fd, "head.json", payload)
+            for name in abandoned:
+                os.unlink(name, dir_fd=journal_fd)
+            if abandoned:
+                os.fsync(journal_fd)
         except StorageError as error:
             raise StorageError(error.code, "journal.head.initialize") from error
         except OSError as error:
             raise StorageError(
                 StorageCode.UNCERTAIN, "journal.head.initialize"
             ) from error
-    return empty
 
 
-def read_journal(
-    root: Path,
-    *,
-    head: JournalHead | None,
-    retained_heads: tuple[JournalHead, ...],
-) -> JournalSelection:
-    """Select live (``None``) or an explicit pin without taking a lock.
+def read_journal(root: Path) -> JournalSelection:
+    """Select the live head without taking a lock.
 
-    Pinned reads never open the live head. All physical headers, including
-    the explicit unselected suffix, must form a canonical contiguous chain.
+    All physical headers, including the unselected suffix, must form a
+    canonical contiguous chain.
     Every committed body's retained bytes must match its header's seal.
-    Runtime owns body/base authentication and retained-head completeness.
+    Runtime owns decision-body interpretation and basis authentication.
     """
     with _journal(root) as (root_fd, journal_fd, entries_fd):
-        return _selection(
-            root_fd,
-            journal_fd,
-            entries_fd,
-            head=head,
-            retained_heads=retained_heads,
-        )
+        return _selection(root_fd, journal_fd, entries_fd)
 
 
 def _replace_head(journal_fd: int, head: JournalHead) -> None:
-    temporary = f".head-{token_hex(16)}"
+    temporary = temporary_name("head")
     try:
         try:
-            _immutable(journal_fd, temporary, encode_head(head))
+            write_new(journal_fd, temporary, encode_head(head))
         except (OSError, StorageError) as error:
             raise StorageError(StorageCode.UNCERTAIN, "journal.head.prepare") from error
         try:
@@ -232,12 +218,6 @@ def _validate_append(
     if selection.head == next_head:
         if selection.unselected_entries:
             raise StorageError(StorageCode.CONFLICT, "journal.suffix")
-        # The original head must still be the exact prefix of this retry.
-        select_journal(
-            selection.committed_entries,
-            head=expected_head,
-            retained_heads=(),
-        )
         return next_head
     if selection.head != expected_head:
         raise StorageError(StorageCode.CONFLICT, "journal.expected_head")
@@ -246,7 +226,6 @@ def _validate_append(
     select_journal(
         (*selection.committed_entries, entry),
         head=next_head,
-        retained_heads=(expected_head,),
     )
     return next_head
 
@@ -256,7 +235,6 @@ def append_journal(
     entry: JournalEntry,
     *,
     expected_head: JournalHead,
-    retained_heads: tuple[JournalHead, ...],
     lock: WriterLock,
 ) -> JournalHead:
     """Validate, sync the immutable entry/body, then commit the new head.
@@ -268,33 +246,21 @@ def append_journal(
     """
     if not isinstance(lock, WriterLock):
         raise StorageError(StorageCode.LOCK_REQUIRED, "journal.lock")
-    if not isinstance(entry, JournalEntry):
-        raise JournalError(
-            constraint="typed_entry_required", location="journal.append.entry"
-        )
-    if not isinstance(expected_head, JournalHead):
-        raise JournalError(
-            constraint="typed_head_required", location="journal.append.expected_head"
-        )
     with _journal(root, lock=lock) as (root_fd, journal_fd, entries_fd):
-        selection = _selection(
-            root_fd,
-            journal_fd,
-            entries_fd,
-            head=None,
-            retained_heads=retained_heads,
-        )
+        selection = _selection(root_fd, journal_fd, entries_fd)
         next_head = _validate_append(selection, entry, expected_head)
         _bodies(root_fd, (entry,), sync=True)
         try:
-            _immutable(entries_fd, _name(entry.sequence), encode_entry(entry))
+            payload = encode_entry(entry)
+            put_retained(root, payload, lock=lock)
+            write_immutable(entries_fd, _name(entry.sequence), payload)
         except StorageError as error:
             raise StorageError(error.code, "journal.entry") from error
         except OSError as error:
             raise StorageError(StorageCode.UNCERTAIN, "journal.entry") from error
         if selection.head == next_head:
             try:
-                _sync_installed(journal_fd, "head.json")
+                sync_installed(journal_fd, "head.json")
             except (OSError, StorageError) as error:
                 raise StorageError(StorageCode.UNCERTAIN, "journal.head") from error
         else:

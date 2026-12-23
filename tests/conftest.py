@@ -1,18 +1,16 @@
 import json
-from importlib import metadata
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from tests.fixtures.installed_importers import install_importers
 
 from jbt.artifacts.integrity import byte_digest
 from jbt.domain.canonical import encode_json
 from jbt.extraction import ExtractionContext
-from jbt.importers.ofx import extract, importer, to_extraction
+from jbt.importers.ofx import importer
 from jbt.runtime.execution import ObservedExecution, decode_execution
-from jbt.runtime.project import Project, read_project
-from jbt.runtime.resolution import ExtractInput
+from jbt.runtime.project import ExtractInput, Project, read_project
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,8 +23,8 @@ def extraction_documents() -> tuple[dict, ...]:
     for name in ("prior.ofx", "main.ofx"):
         raw = (directory / name).read_bytes()
         result.append(
-            to_extraction(
-                extract(raw), ExtractionContext("bank-feed", byte_digest(raw), "ofx")
+            importer.extract(
+                raw, ExtractionContext("bank-feed", byte_digest(raw), "ofx")
             )
         )
     return tuple(result)
@@ -37,9 +35,11 @@ def make_inputs(
     extraction_documents: tuple[dict, ...],
 ) -> Callable[[dict], tuple[Project, tuple[ExtractInput, ...]]]:
     def capture(value: dict) -> tuple[Project, tuple[ExtractInput, ...]]:
-        project = read_project(encode_json(value, integer_strings=False))
+        project = read_project(value)
         return project, tuple(
-            ExtractInput(selection, encode_json(document, integer_strings=False))
+            ExtractInput.from_bytes(
+                selection, encode_json(document, integer_strings=False)
+            )
             for selection, document in zip(
                 project.sources, extraction_documents, strict=True
             )
@@ -56,14 +56,7 @@ def project_document() -> dict:
 
 @pytest.fixture
 def installed_ofx_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    distribution = SimpleNamespace(
-        metadata=SimpleNamespace(
-            get_all=lambda key: ["jbt"] if key == "Name" else ["0.1.0a1"]
-        ),
-        read_text=lambda _name: None,
-    )
-    entry = SimpleNamespace(name="ofx", dist=distribution, load=lambda: importer)
-    monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [entry])
+    install_importers(monkeypatch, {"ofx": lambda: importer})
 
 
 @pytest.fixture
@@ -84,7 +77,6 @@ def release_execution() -> ObservedExecution:
                     "platform": "linux",
                     "architecture": "x86_64",
                 },
-                "distributions": [{"name": "jbt", "version": "0.1.0a1"}],
                 "importers": [],
             },
             integer_strings=False,

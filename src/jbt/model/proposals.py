@@ -1,27 +1,41 @@
 """Deterministic suggestions; correspondence always requires a decision."""
 
-from __future__ import annotations
-
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
-from jbt.domain.canonical import encode_json
+from jbt.domain.canonical import encode_json, json_text
 from jbt.domain.decisions import IdentityMode
-from jbt.domain.identity import AcquiredAnchor, SourceKeyAnchor, child_id
-from jbt.domain.ids import RecordKind
-from jbt.domain.quantity import EventState, LegKind, total
-from jbt.model.quantity import EventKind, ResolutionStatus, SupportKind
+from jbt.domain.identity import AcquiredAnchor, SourceKeyAnchor
+from jbt.domain.quantity import (
+    EventState,
+    LegKind,
+    is_negative,
+    is_positive,
+    negate,
+    total,
+)
+from jbt.model.events import EventKind, ResolutionStatus, SupportKind
 
 if TYPE_CHECKING:
     from datetime import date
 
     from jbt.domain.ids import RecordId, SemanticKey
     from jbt.domain.numbers import ExactDecimal
-    from jbt.model.quantity import Event, Resolution
+    from jbt.model.events import Event
+    from jbt.model.resolution import Resolution
 
 _POSTING_DISTANCE = timedelta(days=7)
+
+
+def _document(value: dict[str, object]) -> dict[str, object]:
+    """Name a proposal by its exact command operands."""
+    return {
+        "proposal_id": sha256(encode_json(value, integer_strings=False)).hexdigest(),
+        **value,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,50 +49,83 @@ class IdentityProposal:
 
     def document(self) -> dict[str, object]:
         """Use command operands without fabricating a reviewed basis."""
-        value = {
-            "kind": "identity",
-            "mode": self.mode.value,
-            "canonical": self.canonical.value,
-            "members": [member.value for member in self.members],
-            "reason": self.reason,
-        }
-        return {
-            "proposal_id": sha256(
-                encode_json(value, integer_strings=False)
-            ).hexdigest(),
-            **value,
-        }
-
-
-def _identity_proposals(resolution: Resolution) -> tuple[IdentityProposal, ...]:
-    """Suggest pending-to-posted matches without guessing through ambiguity."""
-    groups: dict[str, list[Event]] = {}
-    for determination in resolution.determinations:
-        event = determination.event
-        if (
-            determination.status != ResolutionStatus.RESOLVED
-            or event is None
-            or event.state
-            not in {
-                EventState.PENDING,
-                EventState.RECOGNIZED,
+        return _document(
+            {
+                "kind": "identity",
+                "mode": self.mode.value,
+                "canonical": self.canonical.value,
+                "members": [member.value for member in self.members],
+                "reason": self.reason,
             }
-        ):
-            continue
-        if not event.support:
-            continue
-        position_legs = tuple(leg for leg in event.legs if leg.kind == LegKind.POSITION)
-        shape = [
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TransferProposal:
+    """Opposite source aggregates that still require explicit human review."""
+
+    outgoing: tuple[RecordId, ...]
+    incoming: tuple[RecordId, ...]
+    commodity: SemanticKey
+
+    def document(self) -> dict[str, object]:
+        """Publish command operands without applying financial treatment."""
+        return _document(
+            {
+                "kind": "transfer",
+                "outgoing": [member.value for member in self.outgoing],
+                "incoming": [member.value for member in self.incoming],
+                "commodity": self.commodity.value,
+                "reason": "Opposite same-commodity source aggregates in different "
+                "accounts within seven days.",
+            }
+        )
+
+
+def _resolved_events(resolution: Resolution) -> tuple[Event, ...]:
+    return tuple(
+        d.event
+        for d in resolution.determinations
+        if d.status == ResolutionStatus.RESOLVED and d.event is not None
+    )
+
+
+def _selected_record(event: Event) -> RecordId:
+    return min(
+        (
+            support.source_record
+            for support in event.support
+            if support.kind == SupportKind.SELECTED
+        ),
+        key=lambda record: record.value,
+    )
+
+
+def _position_shape(event: Event) -> str:
+    return json_text(
+        [
             [
                 leg.account.value if leg.account else None,
                 leg.position.value if leg.position else None,
                 leg.commodity.value,
                 [leg.amount.coefficient, leg.amount.scale],
             ]
-            for leg in position_legs
+            for leg in event.legs
+            if leg.kind == LegKind.POSITION
         ]
-        key = encode_json(shape, integer_strings=False).decode()
-        groups.setdefault(key, []).append(event)
+    )
+
+
+def _posts_within_window(authorization: Event, posting: Event) -> bool:
+    return timedelta(0) <= posting.when - authorization.when <= _POSTING_DISTANCE
+
+
+def _identity_proposals(resolution: Resolution) -> list[IdentityProposal]:
+    """Suggest pending-to-posted matches without guessing through ambiguity."""
+    groups: dict[str, list[Event]] = defaultdict(list)
+    for event in _resolved_events(resolution):
+        if event.state in {EventState.PENDING, EventState.RECOGNIZED} and event.support:
+            groups[_position_shape(event)].append(event)
     result = []
     for events in groups.values():
         pending = tuple(
@@ -94,81 +141,26 @@ def _identity_proposals(resolution: Resolution) -> tuple[IdentityProposal, ...]:
             and isinstance(event.occurrence.anchor, SourceKeyAnchor)
         )
         for authorization in pending:
-            candidates = tuple(
-                event
-                for event in posted
-                if timedelta(0) <= event.when - authorization.when <= _POSTING_DISTANCE
-            )
+            candidates = [e for e in posted if _posts_within_window(authorization, e)]
             if len(candidates) != 1:
                 continue
-            event = candidates[0]
-            competing = tuple(
-                item
-                for item in pending
-                if timedelta(0) <= event.when - item.when <= _POSTING_DISTANCE
-            )
-            if len(competing) != 1:
+            (posting,) = candidates
+            if sum(_posts_within_window(item, posting) for item in pending) != 1:
                 continue
-            canonical = min(
-                (
-                    member
-                    for member in event.support
-                    if member.kind == SupportKind.SELECTED
-                ),
-                key=lambda member: member.source_record.value,
-            ).source_record
-            member = min(
-                (
-                    item
-                    for item in authorization.support
-                    if item.kind == SupportKind.SELECTED
-                ),
-                key=lambda item: item.source_record.value,
-            ).source_record
+            canonical = _selected_record(posting)
+            members = (canonical, _selected_record(authorization))
             result.append(
                 IdentityProposal(
                     canonical,
-                    tuple(sorted((canonical, member), key=lambda value: value.value)),
+                    tuple(sorted(members, key=lambda value: value.value)),
                     IdentityMode.KEY_FAMILY,
                     "Unique same-position, same-quantity posting within "
                     "seven days of authorization.",
                 )
             )
-    return tuple(
-        sorted(
-            result,
-            key=lambda proposal: (
-                proposal.canonical.value,
-                tuple(member.value for member in proposal.members),
-            ),
-        )
+    return sorted(
+        result, key=lambda p: (p.canonical.value, tuple(m.value for m in p.members))
     )
-
-
-@dataclass(frozen=True, slots=True)
-class TransferProposal:
-    """Opposite source aggregates that still require explicit human review."""
-
-    outgoing: tuple[RecordId, ...]
-    incoming: tuple[RecordId, ...]
-    commodity: SemanticKey
-
-    def document(self) -> dict[str, object]:
-        """Publish command operands without applying financial treatment."""
-        value = {
-            "kind": "transfer",
-            "outgoing": [member.value for member in self.outgoing],
-            "incoming": [member.value for member in self.incoming],
-            "commodity": self.commodity.value,
-            "reason": "Opposite same-commodity source aggregates in different "
-            "accounts within seven days.",
-        }
-        return {
-            "proposal_id": sha256(
-                encode_json(value, integer_strings=False)
-            ).hexdigest(),
-            **value,
-        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,88 +173,63 @@ class _TransferSide:
 
 
 def _transfer_candidates(resolution: Resolution) -> tuple[_TransferSide, ...]:
-    groups = {}
-    for determination in resolution.determinations:
-        event = determination.event
-        if (
-            determination.status != ResolutionStatus.RESOLVED
-            or event is None
-            or event.kind != EventKind.TRANSACTION
-            or event.state != EventState.RECOGNIZED
-        ):
+    """Each unclaimed posting, and each same-day same-direction aggregate."""
+    groups = defaultdict(list)
+    for event in _resolved_events(resolution):
+        if event.kind != EventKind.TRANSACTION or event.state != EventState.RECOGNIZED:
             continue
         for leg in event.legs:
             if (
-                leg.kind != LegKind.POSITION
-                or leg.account is None
-                or leg.source_leg is not None
-                or leg.transfer is not None
-                or not int(leg.amount.coefficient)
+                leg.kind == LegKind.POSITION
+                and leg.account is not None
+                and leg.source_leg is None
+                and leg.transfer is None
+                and leg.amount.rational().numerator
             ):
-                continue
-            key = (
-                leg.account,
-                leg.commodity,
-                event.when,
-                int(leg.amount.coefficient) > 0,
-            )
-            groups.setdefault(key, []).append(
-                (child_id(event.identity, RecordKind.LEG, leg.key), leg.amount)
-            )
+                key = leg.account, leg.commodity, event.when, is_positive(leg.amount)
+                groups[key].append((event.leg_id(leg), leg.amount))
     candidates = {}
-    for key, members in groups.items():
+    for (account, commodity, when, _), members in groups.items():
         for selection in (*((member,) for member in members), tuple(members)):
             ids = tuple(
-                sorted(
-                    (member for member, _ in selection), key=lambda member: member.value
-                )
+                sorted((member for member, _ in selection), key=lambda m: m.value)
             )
             candidates[ids] = _TransferSide(
-                ids, key[0], key[1], key[2], total(amount for _, amount in selection)
+                ids, account, commodity, when, total(amount for _, amount in selection)
             )
     return tuple(candidates.values())
 
 
-def _transfer_proposals(resolution: Resolution) -> tuple[TransferProposal, ...]:
+def _transfer_proposals(resolution: Resolution) -> list[TransferProposal]:
     candidates = _transfer_candidates(resolution)
-    incoming_by_value_day = {}
-    for incoming in candidates:
-        if int(incoming.amount.coefficient) > 0:
-            index = (
-                incoming.commodity,
-                incoming.amount.coefficient,
-                incoming.amount.scale,
-                incoming.when.toordinal(),
-            )
-            incoming_by_value_day.setdefault(index, []).append(incoming)
+    incoming_by_value_day: dict[tuple, list[_TransferSide]] = defaultdict(list)
+    for side in candidates:
+        if is_positive(side.amount):
+            amount = side.amount.coefficient, side.amount.scale
+            index = side.commodity, amount, side.when.toordinal()
+            incoming_by_value_day[index].append(side)
     result = []
     for outgoing in candidates:
-        if int(outgoing.amount.coefficient) > 0:
+        if not is_negative(outgoing.amount):
             continue
+        opposite = negate(outgoing.amount)
+        amount = opposite.coefficient, opposite.scale
         ordinal = outgoing.when.toordinal()
-        for day in range(
-            ordinal - _POSTING_DISTANCE.days,
-            ordinal + _POSTING_DISTANCE.days + 1,
-        ):
-            index = (
-                outgoing.commodity,
-                str(-int(outgoing.amount.coefficient)),
-                outgoing.amount.scale,
-                day,
-            )
+        window = _POSTING_DISTANCE.days
+        for day in range(ordinal - window, ordinal + window + 1):
             result.extend(
                 TransferProposal(outgoing.members, incoming.members, outgoing.commodity)
-                for incoming in incoming_by_value_day.get(index, ())
+                for incoming in incoming_by_value_day.get(
+                    (outgoing.commodity, amount, day), ()
+                )
                 if outgoing.account != incoming.account
             )
-    return tuple(
-        sorted(
-            result,
-            key=lambda proposal: (
-                tuple(member.value for member in proposal.outgoing),
-                tuple(member.value for member in proposal.incoming),
-            ),
-        )
+    return sorted(
+        result,
+        key=lambda p: (
+            tuple(member.value for member in p.outgoing),
+            tuple(member.value for member in p.incoming),
+        ),
     )
 
 

@@ -3,16 +3,16 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from jbt.artifacts.documents import JsonDocument, decode_extraction
+from jbt.contracts.extraction import validate_extraction
 from jbt.contracts.primitives import ContractError
-from jbt.contracts.publication import validate_extraction
+from jbt.domain.canonical import encode_json
 from jbt.domain.errors import IdentityError
 from jbt.domain.identity import AcquiredAnchor, source_record_digest
 from jbt.domain.ids import SemanticKey
 from jbt.extraction import (
     ExtractionContext,
     ExtractionError,
-    decode,
-    encode,
     extract,
 )
 
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 class OneByteImporter:
-    contract_version = 1
+    contract_version = 3
     profile = "one-byte"
     profile_version = 1
     maximum_bytes = 1
@@ -36,7 +36,7 @@ class OneByteImporter:
 def test_one_byte_profile_accepts_equality_and_rejects_over_before_adapter() -> None:
     context = ExtractionContext("synthetic", "a" * 64, "one-byte")
     expected = {
-        "schema_version": 1,
+        "schema_version": 3,
         "source_scope_id": "synthetic",
         "source_blob_digest": "a" * 64,
         "importer_id": "one-byte",
@@ -53,7 +53,7 @@ def test_one_byte_profile_accepts_equality_and_rejects_over_before_adapter() -> 
         return expected
 
     plugin = OneByteImporter(adapter)
-    assert decode(extract(plugin, b"A", context), context) == expected
+    assert extract(plugin, b"A", context).value == expected
     assert seen == [b"A"]
     with pytest.raises(ContractError, match="source_size_limit"):
         extract(plugin, b"AA", context)
@@ -84,7 +84,12 @@ def test_wire_round_trip_and_closed_context(
     context = ExtractionContext(
         value["source_scope_id"], value["source_blob_digest"], value["importer_id"]
     )
-    assert decode(encode(value, context), context) == value
+    result = extract(OneByteImporter(lambda *_: value), b"A", context)
+    content = JsonDocument.from_extraction(result).content
+    decoded = decode_extraction(content)
+    assert (decoded.value, decoded.content) == (value, content)
+    with pytest.raises(ContractError, match="extraction_canonical"):
+        decode_extraction(b" " + content)
     for field in ("source_scope_id", "source_blob_digest", "importer_id"):
         changed: dict = {
             **value,
@@ -94,19 +99,35 @@ def test_wire_round_trip_and_closed_context(
         }
         changed[field] = "b" * 64 if field == "source_blob_digest" else "other"
         with pytest.raises(ContractError, match="extraction_context_mismatch"):
-            encode(changed, context)
-        other_context = ExtractionContext(
-            changed["source_scope_id"],
-            changed["source_blob_digest"],
-            changed["importer_id"],
-        )
-        with pytest.raises(ContractError, match="extraction_context_mismatch"):
-            decode(encode(changed, other_context), context)
+            extract(OneByteImporter(lambda *_, changed=changed: changed), b"A", context)
     changed = {**value, "undeclared": True}
     with pytest.raises(ContractError, match="extraction"):
-        encode(changed, context)
+        extract(OneByteImporter(lambda *_: changed), b"A", context)
     with pytest.raises(ContractError, match="extraction"):
-        decode(b'{"schema_version":1}', context)
+        decode_extraction(b'{"schema_version":1}')
+
+
+def test_reused_importer_buffer_cannot_change_retained_observations(
+    extraction_documents: tuple[dict, ...],
+) -> None:
+    buffer = deepcopy(extraction_documents[0])
+    context = ExtractionContext(
+        buffer["source_scope_id"], buffer["source_blob_digest"], buffer["importer_id"]
+    )
+
+    def adapter(data: bytes, _context: ExtractionContext) -> dict:
+        if data == b"B":
+            buffer["records"].clear()
+            buffer["source_scope"]["sections"].clear()
+            buffer["unsupported_content"].clear()
+        return buffer
+
+    plugin = OneByteImporter(adapter)
+    first = JsonDocument.from_extraction(extract(plugin, b"A", context))
+    second = extract(plugin, b"B", context)
+    assert second.value["records"] == []
+    assert first.value == decode_extraction(first.content).value
+    assert first.value["records"]
 
 
 @pytest.mark.parametrize(
@@ -263,7 +284,7 @@ def test_generic_price_action_and_document_section_has_no_ofx_requirements() -> 
         "source_correction": None,
     }
     value = {
-        "schema_version": 1,
+        "schema_version": 3,
         "source_scope_id": context.source_scope_id,
         "source_blob_digest": context.source_blob_digest,
         "importer_id": context.importer_id,
@@ -273,9 +294,11 @@ def test_generic_price_action_and_document_section_has_no_ofx_requirements() -> 
                 {
                     "section_id": "reference",
                     "source_class": "document",
+                    "input_kind": "document",
                     "institution": None,
                     "source_account_identifier": None,
                     "stated_currency": None,
+                    "cash_currencies": [],
                     "account_context": [],
                     "revisions": [],
                     "evidence_parts": [
@@ -368,4 +391,4 @@ def test_generic_price_action_and_document_section_has_no_ofx_requirements() -> 
         ],
         "unsupported_content": [],
     }
-    assert decode(encode(value, context), context) == value
+    assert decode_extraction(encode_json(value, integer_strings=False)).value == value

@@ -59,26 +59,6 @@
     "paid_fee": "1",
     "reversal_effect": "5"
   },
-  "negative_cases": [
-    {
-      "id": "review-controls-booking",
-      "mutation": "ignored_fee_removed",
-      "owner": "participation",
-      "expected": "recognized-effect-retained"
-    },
-    {
-      "id": "pending-has-step",
-      "mutation": "pending_step",
-      "owner": "participation",
-      "expected": "nonrecognized-step"
-    },
-    {
-      "id": "unreviewed-membership",
-      "mutation": "identity_membership_removed",
-      "owner": "identity",
-      "expected": "explicit-membership-required"
-    }
-  ],
   "rows": {
     "source_records": [
       {

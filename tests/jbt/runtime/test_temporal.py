@@ -1,4 +1,3 @@
-import json
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,8 +9,14 @@ from jbt.domain.errors import TemporalError
 from jbt.domain.time import Precision, SourceTimeObservation
 from jbt.extraction import ExtractionContext, extract
 from jbt.importers.ofx import importer
-from jbt.runtime.resolution import model_time
-from jbt.runtime.temporal import convert_time, timezone_provenance, validate_zone
+from jbt.observations.model import Transaction
+from jbt.observations.wire import decode_wire
+from jbt.runtime.temporal import (
+    convert_time,
+    model_time,
+    timezone_provenance,
+    validate_zone,
+)
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -24,23 +29,19 @@ def test_unqualified_ofx_clock_uses_gmt_before_account_civil_conversion() -> Non
         b"<DTPOSTED>20260101235000</DTPOSTED>",
         1,
     )
-    wire = json.loads(
-        extract(
-            importer,
-            raw,
-            ExtractionContext("bank-feed", byte_digest(raw), "ofx"),
-        )
-    )
+    wire = extract(
+        importer,
+        raw,
+        ExtractionContext("bank-feed", byte_digest(raw), "ofx"),
+    ).value
     transaction = next(
-        record for record in wire["records"] if record["kind"] == "transaction"
+        record.payload
+        for record in decode_wire(wire).extraction.records
+        if isinstance(record.payload, Transaction)
     )
-    posted = next(
-        time
-        for time in transaction["payload"]["times"]
-        if time["date_role"] == "posted"
-    )
-    assert posted["timestamp_date"] == "2026-01-01"
-    assert posted["timestamp_offset_seconds"] == 0
+    posted = transaction.times["posted"]
+    assert posted.date == "2026-01-01"
+    assert posted.offset_seconds == 0
     converted = model_time(posted, civil_zone="Europe/Paris")
     assert (converted.date, converted.local, converted.offset_minutes) == (
         date(2026, 1, 2),

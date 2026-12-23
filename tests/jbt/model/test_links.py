@@ -21,23 +21,18 @@ from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState, negate, total
 from jbt.domain.review import compound_target
 from jbt.domain.time import TimeRole
-from jbt.model.corrections import Decision, targets
-from jbt.model.links import document_targets, fold
-from jbt.model.quantity import (
+from jbt.model.events import (
     Determination,
     Event,
     EventKind,
-    Finding,
-    FindingCode,
-    Inputs,
     Leg,
-    MemberRole,
-    Position,
-    PositionPurpose,
-    Resolution,
     ResolutionStatus,
-    Validity,
 )
+from jbt.model.findings import Finding, FindingCode
+from jbt.model.links import document_targets, fold
+from jbt.model.policy import Position, PositionPurpose, Validity
+from jbt.model.resolution import Inputs, MemberRole, Resolution
+from jbt.model.review import Decision, targets
 
 ENTITY = EntityId("invented-owner")
 REVIEW = ReviewBasisRef("a" * 64, "b" * 64)

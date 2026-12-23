@@ -16,7 +16,6 @@ from jbt.domain.time import (
     resolve_instant,
     shifted_date,
     source_instant,
-    validate_interval,
 )
 
 
@@ -262,14 +261,7 @@ def test_gap_requires_explicit_adjustment_and_offset_zone_disagreement_fails() -
         resolve_instant(explicit, resolution=conflicting)
 
 
-def test_civil_intervals_and_shifts_preserve_date_conventions() -> None:
-    start = date(2026, 9, 29)
-    validate_interval(start, start, inclusive=True)
-    validate_interval(start, None, inclusive=False)
-    with pytest.raises(TemporalError, match="interval_order"):
-        validate_interval(start, start, inclusive=False)
-    with pytest.raises(TemporalError, match="interval_order"):
-        validate_interval(start, date(2026, 9, 28), inclusive=True)
-    assert shifted_date(start, 1) == date(2026, 9, 30)
+def test_civil_shifts_stay_within_the_calendar() -> None:
+    assert shifted_date(date(2026, 9, 29), 1) == date(2026, 9, 30)
     with pytest.raises(TemporalError, match="civil_date_range"):
         shifted_date(date.max, 1)

@@ -39,8 +39,10 @@ class TimeRole(StrEnum):
     VALUE = "value"
     OCCURRED = "occurred"
     INITIATED = "initiated"
-    PENDING_AS_OF = "pending_as_of"
-    HOLD_EXPIRES = "hold_expires"
+
+
+# The civil-date roles every event and posting carries, in published order.
+DATE_ROLES = ("authorized", "traded", "posted", "settled", "value")
 
 
 def is_midnight(local: str | None) -> bool:
@@ -125,21 +127,14 @@ class SourceTimeObservation:
         if self.precision == Precision.DATE:
             if any(
                 item is not None
-                for item in (
-                    self.local,
-                    self.offset_seconds,
-                    self.fraction_digits,
-                )
+                for item in (self.local, self.offset_seconds, self.fraction_digits)
             ):
                 raise TemporalError(
                     constraint="date_only_fields", location="source_time"
                 )
             return
         _validate_local_time(
-            self.local,
-            self.precision,
-            self.fraction_digits,
-            last_second=60,
+            self.local, self.precision, self.fraction_digits, last_second=60
         )
 
 
@@ -217,10 +212,7 @@ class TimeObservation:
 
     def _validate_local(self) -> None:
         _validate_local_time(
-            self.local,
-            self.precision,
-            self.fraction_digits,
-            last_second=59,
+            self.local, self.precision, self.fraction_digits, last_second=59
         )
 
 
@@ -448,18 +440,6 @@ def civil_time(
         precision,
         len(instant.fraction) if instant.fraction is not None else None,
     )
-
-
-def validate_interval(start: date, end: date | None, *, inclusive: bool) -> None:
-    """Validate civil validity or inclusive statement intervals explicitly."""
-    if type(start) is not date or (end is not None and type(end) is not date):
-        raise TemporalError(constraint="civil_date_required", location="interval")
-    if type(inclusive) is not bool:
-        raise TemporalError(
-            constraint="interval_convention_required", location="interval"
-        )
-    if end is not None and (end < start or (end == start and not inclusive)):
-        raise TemporalError(constraint="interval_order", location="interval")
 
 
 def shifted_date(value: date, days: int) -> date:

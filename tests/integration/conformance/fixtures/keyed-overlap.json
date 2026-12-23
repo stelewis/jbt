@@ -19,20 +19,6 @@
       "identical-debit": 1
     }
   },
-  "negative_cases": [
-    {
-      "id": "double-support",
-      "mutation": "duplicate_component_membership",
-      "owner": "event-support",
-      "expected": "duplicate-membership"
-    },
-    {
-      "id": "changed-source-key",
-      "mutation": "missing_anchor_evidence",
-      "owner": "economic-identity",
-      "expected": "missing-source-key-anchor"
-    }
-  ],
   "replacements": [
     {
       "path": ["oracle_notes"],

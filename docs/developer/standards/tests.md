@@ -29,12 +29,12 @@ Mirror the owning source module by default:
 
 Prove shared behavior once at its actual owner, not in every caller. A source module does not require a separate suite if its contract is already proved elsewhere; an import-only smoke test is not a substitute for behavioral assertions.
 
-Split distinct responsibilities with stable `test_<module>_<qualifier>.py` names, using the qualifiers allowed by the [test configuration](../../../pyproject.toml). Relocate or consolidate tests when ownership changes rather than duplicating a suite because a module was split.
+Relocate or consolidate tests when ownership changes rather than duplicating a suite because a module was split.
 
 ### Integration and installed acceptance
 
 - Put workflow tests that exercise interactions across real boundaries in `tests/integration/`, mark them with `pytest.mark.integration`, and use workflow-oriented names.
-- Put tests that require a built distribution in `tests/e2e/` with `pytest.mark.e2e`. They are excluded by default because provisioning can access the network. The [release workflow](./releases.md#build-and-smoke-test-the-release) supplies the final wheel; financial, cache, and replay behavior belong in the ordinary suite.
+- Put tests that require a built distribution in `tests/e2e/` with `pytest.mark.e2e`. They are excluded by default because provisioning can access the network. The [release workflow](./releases.md#build-and-smoke-test-the-release) supplies the final wheel; detailed financial, publication, and replay behavior belong in the ordinary suite.
 
 ## Fixtures and expected results
 
@@ -57,20 +57,3 @@ Invent public fixtures from scratch using contract boundaries, public specificat
 Run tests for the changed contract and relevant integration workflow tests together during development. Run the complete default suite at integration boundaries. Run the wheel smoke test when packaging or installed entry points change.
 
 Measure with `--durations=10`; reduce repeated construction and scenarios before adding parallelism or excluding tests. Scaling tests assert bounded work or evidence size, not elapsed-time thresholds. At integration boundaries, report the test selector and default-suite elapsed time; explain material increases in terms of the contracts they protect.
-
-### Test-quality checks
-
-Run layout and size checks with:
-
-```bash
-uv run --locked tq check
-```
-
-The [`tq` configuration](../../../pyproject.toml) treats misplaced or orphaned suites as errors and missing module mappings as informational.
-
-Record reviewed exceptions in the target's `accepted_findings`:
-
-- `mapping-missing-test`: exact source path relative to the package directory; rationale naming the proof owner.
-- `test-file-too-large`: exact path relative to `test_root`; rationale and `max_non_blank_lines` set to the reviewed size.
-
-Remove unused acceptances and update rationales when proof ownership moves. Review cohesion, assertion quality, and runtime cost directly.

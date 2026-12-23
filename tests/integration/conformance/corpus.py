@@ -10,24 +10,23 @@ import json
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tests.integration.conformance.reader import canonical_bytes
 
 from jbt.contracts.catalog import Table, catalog, tabular_schema
-from jbt.contracts.schemas import (
+from jbt.contracts.schemas.declarations import declaration_schema
+from jbt.contracts.schemas.extraction import extraction_schema
+from jbt.contracts.schemas.project import configuration_schema, registry_schema
+from jbt.contracts.schemas.publication import (
     checks_artifact_schema,
-    configuration_schema,
-    declaration_schema,
     derivation_definitions_schema,
     descriptor_schema,
-    envelope_schema,
     execution_record_schema,
-    extraction_schema,
     manifest_schema,
-    model_artifact_schema,
-    registry_schema,
     summary_artifact_schema,
 )
+from jbt.contracts.schemas.review import outcomes_artifact_schema
 from jbt.domain.identity import (
     AcquiredAnchor,
     Occurrence,
@@ -41,8 +40,10 @@ from jbt.domain.identity import (
 )
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 
+if TYPE_CHECKING:
+    from tests.integration.conformance.reader import Row
+
 FIXTURES = Path(__file__).parent / "fixtures"
-ROUNDING = {"scale": 2, "mode": "half_even", "residual": "final_slice"}
 DATE_ROLES = ("authorized", "traded", "posted", "settled", "value")
 
 
@@ -55,12 +56,11 @@ def approved_schemas() -> dict[str, str]:
         "derivation_definitions_schema": derivation_definitions_schema(),
         "descriptor_schema": descriptor_schema(),
         "extraction_schema": extraction_schema(),
-        "envelope_schema": envelope_schema(),
         "execution_record_schema": execution_record_schema(),
         "manifest_schema": manifest_schema(),
         "registry_schema": registry_schema(),
         "checks_artifact_schema": checks_artifact_schema(),
-        "model_artifact_schema": model_artifact_schema(),
+        "outcomes_artifact_schema": outcomes_artifact_schema(),
         "summary_artifact_schema": summary_artifact_schema(),
     }
     return {
@@ -73,14 +73,10 @@ def approved_schemas() -> dict[str, str]:
 
 @dataclass(frozen=True)
 class FixtureCase:
-    case_id: str
-    tables: dict[str, list[dict[str, object]]]
+    tables: dict[str, list[Row]]
     expected_answers: dict
     evidence: dict
-    oracle_notes: tuple[str, ...]
-    domain_records: tuple[dict, ...]
     aliases: dict[str, str]
-    negative_cases: tuple[dict, ...]
 
 
 def exact(text: str | None, source_scale: int | None = None) -> dict | None:
@@ -116,7 +112,7 @@ def _ref(value: str) -> str:
 class _Bundle:
     def __init__(self, spec: dict) -> None:
         self.spec = spec
-        self.entity = spec.get("entity", "synthetic-owner")
+        self.entity = "synthetic-owner"
         self.rows: dict[str, list[dict]] = {table.name: [] for table in catalog()}
         self.aliases: dict[str, str] = {}
         self.sources: dict[str, str] = {}
@@ -246,7 +242,6 @@ class _Bundle:
                 commodity_id=_ref(commodity["id"]),
                 name=commodity.get("name", commodity["id"]),
                 commodity_kind=commodity["kind"],
-                **commodity.get("fields", {}),
             )
         for account in self.spec["accounts"]:
             if not isinstance(account, dict) or not isinstance(account.get("id"), str):
@@ -330,8 +325,7 @@ class _Bundle:
                 ),
                 "measurement_kind": position["measurement"],
                 "inventory_method": position["inventory"],
-                "purpose": position.get("purpose", "general"),
-                "terms_declaration_id": position.get("terms"),
+                "purpose": "general",
             }
             declaration = self.declaration(
                 "position:" + position["id"],
@@ -539,8 +533,6 @@ class _Bundle:
             "inventory_fee_changes",
             "component_conversions",
             "disposals",
-            "reference_changes",
-            "reference_settlements",
             "action_applications",
             "fee_allocations",
         }
@@ -610,25 +602,12 @@ class _Bundle:
         result = {key: self.resolve(item) for key, item in value.items()}
         for key, item in result.items():
             if isinstance(item, list) and (
-                key.endswith("_ids") or key in {"tags", "links", "authored_keys"}
+                key.endswith("_ids") or key in {"tags", "links"}
             ):
                 if not all(isinstance(part, str) for part in item):
                     message = "Fixture identifiers must be text"
                     raise ValueError(message)
                 result[key] = sorted(part for part in item if isinstance(part, str))
-            if key == "members" and isinstance(item, list) and item:
-                if not all(isinstance(member, dict) for member in item):
-                    message = "Fixture members must be objects"
-                    raise ValueError(message)
-                members = [member for member in item if isinstance(member, dict)]
-                if "source_record_id" in members[0]:
-                    result[key] = sorted(
-                        members,
-                        key=lambda member: (
-                            member["source_record_id"],
-                            member["event_key"],
-                        ),
-                    )
         return result
 
     def _expand_numerics(self) -> None:
@@ -699,25 +678,20 @@ class _Bundle:
                 ),
             )
         return FixtureCase(
-            self.spec["case_id"],
             physical,
             self.spec["expected_answers"],
             {
                 "blobs": self.sources,
-                "bindings": [{"source_scope_id": "synthetic-fixture"}],
                 "consumer": self.spec.get("consumer", {}),
             },
-            tuple(self.spec["oracle_notes"]),
-            tuple(self.spec["events"]),
             self.aliases,
-            tuple(self.spec.get("negative_cases", [])),
         )
 
 
-def _read_spec(filename: str) -> dict:
+def read_spec(filename: str) -> dict:
     spec = json.loads((FIXTURES / filename).read_text())
     if "extends" in spec:
-        base = _read_spec(spec.pop("extends"))
+        base = read_spec(spec.pop("extends"))
         for key, value in spec.items():
             if isinstance(value, list) and key in base:
                 base[key] = [*base[key], *value]
@@ -749,7 +723,7 @@ def _literals(value: object) -> object:
 
 
 def load_case(case_id: str) -> FixtureCase:
-    spec = _literals(_read_spec(case_id + ".json"))
+    spec = _literals(read_spec(case_id + ".json"))
     if not isinstance(spec, dict):
         message = "Fixture must be an object"
         raise TypeError(message)
@@ -775,7 +749,3 @@ def load_case(case_id: str) -> FixtureCase:
 def case_ids() -> tuple[str, ...]:
     index = json.loads((FIXTURES / "index.json").read_text())
     return tuple(index["cases"])
-
-
-def fixture_cases() -> tuple[FixtureCase, ...]:
-    return tuple(load_case(case_id) for case_id in case_ids())

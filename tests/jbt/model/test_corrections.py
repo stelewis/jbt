@@ -4,20 +4,22 @@ from datetime import date
 
 import pytest
 from tests.integration.conformance.attempt_reader import (
-    _boundary as independent_boundary,
+    review_boundary as independent_boundary,
 )
 from tests.integration.conformance.reader import ReaderError
 
-from jbt.artifacts.attempt import review_boundary, write_target
+from jbt.artifacts.review_targets import review_boundary, write_target
 from jbt.contracts.primitives import ContractError
-from jbt.domain.decisions import (
-    AssignBody,
+from jbt.domain.assignments import (
     Assignment,
     AssignmentDateRole,
     EventDateAssignment,
-    EventReviewRef,
     EventStateAssignment,
     LegCategoryAssignment,
+)
+from jbt.domain.decisions import (
+    AssignBody,
+    EventReviewRef,
     LegReviewRef,
     ReviewBasisRef,
     SplitBody,
@@ -37,19 +39,19 @@ from jbt.domain.journal import (
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
 from jbt.domain.time import TimeRole
-from jbt.model import corrections
-from jbt.model.corrections import Decision, fold, profile, targets
-from jbt.model.quantity import (
+from jbt.model import corrections, review
+from jbt.model.corrections import fold, profile
+from jbt.model.events import (
     Determination,
     Event,
     EventKind,
-    FindingCode,
-    Inputs,
     Leg,
-    Resolution,
     ResolutionStatus,
     event_dates,
 )
+from jbt.model.findings import FindingCode
+from jbt.model.resolution import Inputs, Resolution
+from jbt.model.review import Decision, targets
 
 
 def _event() -> Event:
@@ -232,9 +234,6 @@ def test_invalid_category_assignments_keep_their_specific_cause(
     assert any(
         finding.code == cause and finding.blocking
         for finding in result.resolution.findings
-    )
-    assert not any(
-        finding.code == FindingCode.DECISION for finding in result.resolution.findings
     )
     assert result.resolution.determinations[0].status == ResolutionStatus.BLOCKED
 
@@ -641,7 +640,7 @@ def test_leg_retargeting_uses_reconstructed_original_boundary() -> None:
         ],
     }
     boundary = review_boundary(review, "retarget")
-    assert independent_boundary({"model": {"review": review}}, "retarget") == [
+    assert independent_boundary(review, "retarget") == [
         write_target(target) for target in boundary
     ]
     expected = next(
@@ -676,7 +675,7 @@ def test_leg_retargeting_uses_reconstructed_original_boundary() -> None:
     with pytest.raises(ContractError, match="review_boundary_receipt"):
         review_boundary(damaged, "retarget")
     with pytest.raises(ReaderError, match="reconstructed pre-entry boundary"):
-        independent_boundary({"model": {"review": damaged}}, "retarget")
+        independent_boundary(damaged, "retarget")
 
 
 @pytest.mark.parametrize("unrelated_count", [0, 32])
@@ -776,7 +775,7 @@ def test_review_projection_and_retained_candidates_are_target_scoped(
         categories=(SemanticKey("expense"),),
     )
     projected: list[tuple[Event, GuardReference | None]] = []
-    original = corrections._event_targets  # noqa: SLF001 - deterministic work bound
+    original = review.event_targets
 
     def observe(
         event: Event, *, active: bool, reference: GuardReference | None = None
@@ -784,7 +783,8 @@ def test_review_projection_and_retained_candidates_are_target_scoped(
         projected.append((event, reference))
         return original(event, active=active, reference=reference)
 
-    monkeypatch.setattr(corrections, "_event_targets", observe)
+    monkeypatch.setattr(review, "event_targets", observe)
+    monkeypatch.setattr(corrections, "event_targets", observe)
     result = fold(inputs, Resolution(tuple(determinations), ()), tuple(decisions))
     assert [receipt.evaluation.outcome.value for receipt in result.receipts] == [
         outcome

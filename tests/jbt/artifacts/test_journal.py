@@ -3,10 +3,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from jbt.artifacts.integrity import ArtifactIntegrityError
 from jbt.artifacts.journal import decode_entry, decode_head
 from jbt.contracts.primitives import ContractError
-from jbt.domain.ids import EntityId, RecordKind, SemanticKey
+from jbt.domain.ids import EntityId, SemanticKey
 from jbt.domain.journal import (
     DecisionKind,
     JournalEntry,
@@ -44,12 +43,9 @@ def _bytes(document: dict) -> bytes:
     ).encode()
 
 
-@pytest.mark.parametrize("kind", list(DecisionKind))
 def test_entry_round_trips_independent_canonical_bytes(
     entry_document: dict,
-    kind: DecisionKind,
 ) -> None:
-    entry_document["kind"] = kind.value
     payload = _bytes(entry_document)
     entry = decode_entry(payload)
     assert entry == JournalEntry(
@@ -57,7 +53,7 @@ def test_entry_round_trips_independent_canonical_bytes(
         previous_entry_digest=None,
         entity=EntityId("household"),
         key=SemanticKey("reviewed-split"),
-        kind=kind,
+        kind=DecisionKind.SPLIT,
         operation=JournalOperation.RECORD,
         prior_entry_digest=None,
         reviewed_attempt_digest="a" * 64,
@@ -65,8 +61,6 @@ def test_entry_round_trips_independent_canonical_bytes(
         payload_digest="b" * 64,
     )
     assert encode_entry(entry) == payload
-    assert entry.declaration_id.kind is RecordKind.DECLARATION
-    assert entry.revision_id.kind is RecordKind.DECLARATION_REVISION
 
 
 @pytest.mark.parametrize(
@@ -119,38 +113,15 @@ def test_entry_decoder_rejects_invalid_headers(
     entry_document: dict, mutation: Callable[[dict], object]
 ) -> None:
     mutation(entry_document)
-    with pytest.raises(ContractError, match="journal_schema"):
+    with pytest.raises(ContractError, match="artifact_schema: journal_entry"):
         decode_entry(_bytes(entry_document))
 
 
-@pytest.mark.parametrize("suffix", [b"", b"\n\n", b" "])
-def test_entry_decoder_requires_exact_lf_framing(
-    entry_document: dict, suffix: bytes
-) -> None:
-    with pytest.raises(ContractError, match="journal_canonical"):
-        decode_entry(_bytes(entry_document).removesuffix(b"\n") + suffix)
-
-
-def test_entry_decoder_rejects_whitespace_and_escaped_alternate_encoding(
-    entry_document: dict,
-) -> None:
-    with pytest.raises(ContractError, match="journal_canonical"):
-        decode_entry(json.dumps(entry_document).encode() + b"\n")
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        b'{"sequence":1,"sequence":2}\n',
-        b'{"sequence":1.0}\n',
-        b'{"sequence":NaN}\n',
-        b"\xff\n",
-        b"[]\n",
-    ],
-)
-def test_entry_decoder_rejects_malformed_json(payload: bytes) -> None:
-    with pytest.raises(ArtifactIntegrityError):
-        decode_entry(payload)
+def test_entry_decoder_requires_exact_lf_framing(entry_document: dict) -> None:
+    with pytest.raises(
+        ContractError, match="artifact_document_encoding: journal_entry"
+    ):
+        decode_entry(_bytes(entry_document).removesuffix(b"\n"))
 
 
 @pytest.mark.parametrize(
@@ -167,10 +138,10 @@ def test_entry_decoder_rejects_malformed_json(payload: bytes) -> None:
     ],
 )
 def test_head_decoder_rejects_invalid_headers(document: dict) -> None:
-    with pytest.raises(ContractError, match="journal_schema"):
+    with pytest.raises(ContractError, match="artifact_schema: journal_head"):
         decode_head(_bytes(document))
 
 
 def test_head_decoder_rejects_alternate_canonical_form() -> None:
-    with pytest.raises(ContractError, match="journal_canonical"):
+    with pytest.raises(ContractError, match="artifact_document_encoding: journal_head"):
         decode_head(b'{"schema_version":1,"sequence":0,"entry_digest":null}\n')

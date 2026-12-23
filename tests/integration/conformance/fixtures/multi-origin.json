@@ -28,14 +28,6 @@
     "transfer_allocation_count": 2,
     "transfer_disposal_count": 0
   },
-  "negative_cases": [
-    {
-      "id": "aggregate-is-not-basis",
-      "mutation": "selection_alternative",
-      "owner": "recorded-allocation",
-      "expected": "different-principal"
-    }
-  ],
   "events": [
     {
       "id": "origins",

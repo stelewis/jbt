@@ -2,21 +2,19 @@
 
 `jbt` is a reproducible build system for financial records. It turns archived evidence and versioned human inputs into a reconciled, booked record, then renders standard ledgers and analytical tables from that record.
 
-This document defines the complete pipeline: banking, investments, liabilities, contract lifecycle events, corrections, and the substrate for multi-entity and jurisdictional analysis. [Delivery](../plans/delivery.md) sequences implementation. All stages use this financial model.
+Build, review and replay share one financial model for banking, brokerage, cost inventory and supported corporate actions. The [delivery plan](../plans/delivery.md) separates these workflows from contract and on-chain processing, consolidation and jurisdictional analysis. Future financial examples identify facts that must not be lost; they do not prescribe a production schema.
 
 ## Product contract
 
-The durable asset is the input set: original evidence, authored records, declarations, rules, and corrections. Derived artifacts are disposable. Users must be able to leave with ordinary source files, readable decisions, standard ledgers, and documented tables, without a running `jbt` service.
+Original evidence, authored records, declarations, rules and corrections are inputs, not byproducts of a build. A working output can be rebuilt. A generation selected as a verification baseline and the evidence sealed with a reviewed decision have a different role: rebuilding from today's inputs does not replace what the operator selected or reviewed. Users can read the standard ledgers and documented tables without a running `jbt` service.
 
-Checked replay uses the recorded immutable published release version and exact retained financial selection. It succeeds when typed financial tables, findings, content identity, and configured deterministic ledger/summary output match the pinned generation. Supported Python, platform, and compatible dependency differences are recorded, not automatic failures. This establishes reproducibility in the observed environment, not guaranteed equality for every future installation.
-
-The financial recovery set includes vault objects, acquisition records, exact authored selections, and pinned generations, including explicitly selected comparison data. Install the recorded release with ordinary `uv tool install 'jbt==<release>'`; no checkout, downstream lock, installation recipe, copied runtime, or user-side archive-hash proof is required. An unavailable release, unsupported environment, or differing result is a recovery limitation, not a reason to alter the baseline. Digest verification detects corruption; independent backups and restore tests protect financial availability.
+[Checked replay](../adr/0012-retained-local-execution.md) answers whether the recorded release and selected importers reproduce a pinned generation from its retained inputs. It does not restore an editable project or prove that the original financial result was correct.
 
 The pipeline is local, single-user, and offline during builds. It owns extraction, identity resolution, reconciliation, enrichment, linking, and economic inventory booking. Downstream analysis owns valuation, performance, tax calculations, and consolidated reporting. Bank connectivity, statutory period closing, and a general workflow service are outside the product.
 
 `jbt` sends no telemetry, crash uploads, financial data, update checks, or other automatic network traffic, and never invokes a package manager. External provisioning through `uv` may fetch Python, packages, or advisory data before application startup. External evidence acquisition has an explicit destination and purpose and retains fetched bytes before processing. Local analysis, diagnostics, and suggestion tools obey the same privacy boundary; optional integrations do not imply consent to upload data. Processing denies supported Python socket and DNS operations and checks recorded attempts before publication authorization or verification success, including caught denials. This is an application guard, not a native-code sandbox.
 
-A lifetime of records favors a sequential build with content-based reuse over distributed infrastructure. Prove the few shared distinctions that could invalidate the design; implement detailed representations when a real consumer needs them. Keep one owner for each contract and test meaningful semantics rather than exhaustive equivalent combinations. Measure rebuild time and peak memory with a realistic synthetic corpus; remove unnecessary work before optimizing artifact reuse, without changing financial semantics.
+A lifetime of records favors a sequential local build over distributed infrastructure. Prove the few shared distinctions that could invalidate the design; implement detailed representations when a real consumer needs them. Keep one owner for each contract and test meaningful semantics rather than exhaustive equivalent combinations. Measure rebuild time and peak memory with a realistic synthetic corpus; remove unnecessary work before optimizing artifact reuse, without changing financial semantics.
 
 ## Financial record model
 
@@ -27,14 +25,14 @@ Model the financial relationship and event before choosing its ledger representa
 | Entity | One natural or legal person per independently built financial record; a stable declared ID scopes local identifiers |
 | Account | Relationship or custody container with lifecycle, institution/counterparty references, source bindings, and statement expectations; also supports self-custodied cash and wallets |
 | Category | Stable income, expense, or equity classification for a boundary leg; no custody, inventory, or statement lifecycle |
-| Instrument | Stable identity for a currency, security, token, or contract; source-scoped dated aliases, quote conventions, multiplier, and applicable terms |
+| Instrument | Stable identity for a currency or security, independent of source-scoped dated aliases and quote conventions |
 | Position | A stably identified account/instrument relationship, distinguishing counterparties and collateral independently of instrument identity |
 | Event | An identified transaction or lifecycle occurrence with resolved participation state, related legs, source observations, and economic ordering |
 | Leg | One signed quantity effect in an instrument, with a semantic role, dates, monetary components, and provenance |
 | Lot or pool | A lot preserves acquisition lineage and successor branches across positions; a declared pool retains contribution/reduction lineage without pretending to select individual constituents |
 | Corporate action | An effective-dated transformation with parent/child instruments, affected lots, consideration, and allocation inputs |
 | Assertion or observation | A source-stated balance, price, or supported metric with time, measurement, precision, and explicit position-level or account-net scope |
-| Link | A typed relationship with named participants, including transfers, strategy chains, and evidence associations |
+| Link | A typed relationship with named participants, including transfers, action settlements and evidence associations |
 
 A leg changes a position or records a categorized boundary effect. Boundary effects distinguish external movements, opening inventory, and non-cash book results or rounding; only actual movements enter cash-flow analysis. Account paths, display symbols, and category trees label these records without identifying them. [Position semantics](../adr/0002-position-taxonomy.md) and [booking](../adr/0003-booking-and-lot-identity.md) define how the model treats ownership, obligations, costs, and reference values.
 
@@ -104,7 +102,7 @@ Secrets may assist acquisition-time binding. Builds use the retained binding and
 
 Authoritative storage consists of whole-file immutable objects and retained acquisition records, with no storage-service dependency. A browsable account/date view is generated from them. Paths and display names never identify evidence. Changing a view cannot reorganize or rewrite the authoritative objects.
 
-Vaults, extracts, model artifacts, and outputs are untracked by default. Private projects version authored inputs and the build manifest; their corrections, declarations, summaries, and references also require appropriate access controls. Committing financial output is an explicit private-project choice. Public fixtures contain synthetic data only.
+Vaults, extracts, review evidence, and outputs are untracked by default. Private projects version authored inputs and the build manifest; their corrections, declarations, summaries, and references also require appropriate access controls. Committing financial output is an explicit private-project choice. Public fixtures contain synthetic data only.
 
 Require every snapshot object locally and verify its bytes before reuse; a digest-shaped filename proves neither integrity nor origin. Tooling never garbage-collects irreplaceable inputs. Repair may reconstruct derived views or indexes from authoritative records, but must not replace the expected recovery inventory with files currently present and hide evidence of loss.
 
@@ -124,7 +122,7 @@ The extraction schema has closed, typed variants:
 | Corporate actions | Effective event, affected instruments, stated ratios, consideration, and allocation evidence |
 | Source scope | Accounts, period, source class, completeness claim, revision relationships, and institution |
 
-Leg roles distinguish principal, commission, other fees, withholding, accrued interest, cash, and rounding. Keep gross income and withholding separate, and retain original amount, converted amount, and stated exchange rate independently: source rounding can make them disagree. Contract units remain contract units; the declared multiplier is applied in calculations rather than folded into extraction.
+Leg roles distinguish principal, commission, other fees, withholding, accrued interest, cash, and rounding. Keep gross income and withholding separate, and retain original amount, converted amount, and stated exchange rate independently: source rounding can make them disagree.
 
 Reported basis, unrealized profit, and other supported source calculations retain their stated basis and provenance in typed observation records. Their values can be compared with independent determinations.
 
@@ -208,57 +206,39 @@ Rules use one schema and evaluation engine. They match the merged observation vi
 
 Field-level provenance records which source, rule, or correction supplied the final value. An explanation replays the fold to show competing matches as well as the winner. Suggestions run outside the build and become inputs only after a human accepts a rule or correction.
 
-Links carry a kind and named participant roles. They can contain more than two records: a strategy may include an opening, several rolls, and a close. Transfer, strategy, trade/settlement, and evidence links have distinct semantics. Prediction outcomes remain separate instruments joined by a declared complete-set relationship and redemption terms. Only a validated inventory-transfer relation moves lots without a disposal; strategy and complete-set membership alone change no balances.
+Links name participants and their roles: a transfer connects outgoing and incoming legs, an action settlement connects recognition to a receipt, and an evidence link identifies the original document. Link membership alone does not move inventory; the booked allocations must preserve each transferred slice.
 
 Booking runs once over the complete supported inventory history, not over a filtered report. Opening inventories include their evidence and uncertainty. Reductions require enough units, a supported matching policy, and sufficient economic order. Preserve original acquisition identity and date through transfers, partial moves, and corporate actions.
 
-Booking emits ordered steps, explicit inventory allocations with signed unit/component changes, reference transitions, monetary weights, and fee attributions. Postings remain economic legs, not one row per matched lot. A transfer of several origins records each source and destination slice; a pool reduction records aggregate consumption and contribution lineage rather than fictitious constituent matches. The fee-allocation method is versioned and recorded with its result; source allocations take precedence where explicitly stated. Original acquisitions, disposals, proceeds, fees, and broker allocations remain available for jurisdictional rematching. The [tabular inventory contract](./analysis-boundary.md#inventory-allocations-and-exact-components) owns their fields and conservation rules.
+Booking emits ordered steps, explicit inventory allocations with signed unit/component changes, monetary weights, and fee attributions. Postings remain economic legs, not one row per matched lot. A transfer of several origins records each source and destination slice; a pool reduction records aggregate consumption and contribution lineage rather than fictitious constituent matches. The fee-allocation method is versioned and recorded with its result; source allocations take precedence where explicitly stated. Original acquisitions, disposals, proceeds, fees, and broker allocations remain available for jurisdictional rematching. The [tabular inventory contract](./analysis-boundary.md#inventory-allocations-and-exact-components) owns their fields and conservation rules.
 
 Fee allocation attributes an existing amount to lots; it creates no additional cash or expense movement. The declared book policy determines whether a fee is expensed when paid or included in book cost. A performance calculation may subtract an allocated acquisition fee from a matched trade's return, but it must not create another expense for a fee already posted. Tax capitalization and deductibility remain separate downstream decisions.
 
-Instrument identity is separate from ticker, account path, and holding relationship. Aliases are source-scoped and time-bounded. Derivative symbology can generate identities only under a declared convention, including the contract specification or deliverable needed to avoid collisions. Position declarations identify actual custody/counterparty relationships; a relationship change uses an explicit movement rather than rewriting its history.
+Instrument identity is separate from ticker, account path, and holding relationship. Aliases are source-scoped and time-bounded. Position declarations identify actual custody/counterparty relationships; a relationship change uses an explicit movement rather than rewriting its history.
 
-Keep instrument identity, account relationship, position direction, and measurement policy separate. A borrowed security obligation, its sale proceeds, and collateral are distinct positions. Reference-measured contracts publish entry/reset/close transitions and attribution of actual settlement cash. Daily final settlement resets the remaining reference; collateral does not. Closing uses the remaining reference without counting earlier settlements again. An issuer-stated lifecycle event can be processed from evidence; simulating unstated events from market paths belongs outside the pipeline.
+Keep instrument identity, custody or counterparty, direction, and measurement policy separate. A borrowed security obligation, its proceeds, and collateral are not one net holding. The [deferred histories](./schema-exercises.md#deferred-financial-histories) apply these distinctions to exercise, funding, liquidation and on-chain movements. The first source and consuming workflow will determine their representation.
 
 Corporate actions apply to eligible inventory at their effective point. A later correction to the evidence causes a replay. Separate action terms from their booked applications; readers replay the recorded changes rather than reapplying ratios. Check each action's quantity, consideration, allocation, and rounding equations, retaining predecessor-specific branches and acquisition dates. Applied cash/basis totals survive even when per-unit terms are rounded. A shared action ID relates separately extracted cash consideration so it is applied once.
 
 ## Execution and publication
 
-Execute the declared stage graph sequentially. Published-release runs reuse an artifact only when its execution fingerprint matches and its stored bytes pass integrity verification. Extraction and modelling remain separate artifacts: a rule change reuses extracts, a source change re-extracts affected inputs, and a sink-only configuration change reuses the model. Editable and other development producers remain usable but perform no persistent stage-cache reads or writes, regardless of worktree cleanliness; do not hash mutable source to claim stable execution identity.
-
-Every artifact envelope records its kind, schema version, producer identity, effective configuration digest, named input references, and payload. The build manifest inventories the complete generation and its checks. Runtime timings and progress messages stay in transient diagnostics rather than deterministic payloads.
-
-An execution fingerprint includes:
-
-```text
-H(stage kind and schema,
-  published release version,
-  observed Python/platform and visible distribution names/versions,
-  relevant configuration,
-  named input edges with order and multiplicity)
-```
-
-A sorted bag of digests loses input roles and may lose multiplicity. Published package name/version identifies a production producer under the immutable, once-only release policy in [ADR 0012](../adr/0012-retained-local-execution.md). Source commit is optional provenance, not another release identity or a mutable-checkout hash. Observe execution facts once at the application boundary. Normalize every visible distribution name with standard Python package-name equivalence, preserve reported versions, sort records, and reject incomplete metadata or duplicate normalized names. Even a harmless extra distribution invalidates release cache reuse. Discovery does not import packages, load plugins, hash installed files, or contact services. Selected plugins and external executable assets remain unsupported until their owning processor slice defines the boundary.
+Execute the stage graph sequentially from captured inputs. The manifest binds the financial input selection to the generation's artifacts and checks. Runtime timings and progress messages stay out of deterministic outputs.
 
 Separate three values:
 
 | Value | Meaning |
 | --- | --- |
-| Execution fingerprint | Which computation and inputs were requested |
+| Execution fingerprint | Which producer, execution record, retained selection, schemas, and writer settings produced the tabular generation |
 | Byte digest | Integrity of a stored file |
 | Logical content digest | Equality of a typed result independent of its container encoding |
 
-Parquet writer upgrades may change bytes without changing table contents. They invalidate release cache reuse but do not automatically fail historical replay. Logical comparison must include schema, nulls, types, original decimal precision, declared row order, duplicate multiplicity, lineage, and financial provenance. Always retain byte digests for file integrity.
+Parquet writer upgrades may change bytes without changing table contents or failing historical replay. Logical comparison must include schema, nulls, types, original decimal precision, declared row order, duplicate multiplicity, lineage, and financial provenance. Always retain byte digests for file integrity.
 
-Canonical serialization specifies map ordering, number encoding, text normalization, encoding, and line endings. Normalize comparison keys deliberately; preserve original source text and never assume all visually similar Unicode strings are equal. Source timestamps are legitimate data. Volatile build timestamps, installation paths, locale, ambient timezone, hash seed, and random values are not financial inputs or cache-identity workarounds. Use explicit UTC semantics where required, locale-independent financial parsing/formatting, and canonical ordering. Require a quiescent installation during commands and quiescent source during developer experiments; neither metadata nor a checkout commit proves resistance to same-version file tampering.
+Canonical serialization specifies map ordering, number encoding, text normalization, encoding, and line endings. Normalize comparison keys deliberately; preserve original source text and never assume all visually similar Unicode strings are equal. Source timestamps are legitimate data. Volatile build timestamps, installation paths, locale, ambient timezone, hash seed, and random values are not financial inputs. Use explicit UTC semantics where required, locale-independent financial parsing/formatting, and canonical ordering. Require a quiescent installation during commands and quiescent source during developer experiments; neither metadata nor a checkout commit proves resistance to same-version file tampering.
 
-Build into a private staging location. Validate artifacts, run required checks, synchronize the complete generation, and install it immutably before atomically replacing the current reference. Readers pin one descriptor and never see mixed generations. Failure before reference replacement leaves the prior generation selected. Failure after replacement but before directory synchronization acknowledges durability is uncertain acknowledgement, not guaranteed rollback; the selected generation is complete. Diagnostics from a failed attempt are not certified output.
+Acquisition, journal mutation, and publication share a project writer lock. Readers pin a complete immutable generation; a blocked attempt can supply review evidence but not partial financial output.
 
-Single-user does not mean simultaneous invocations are impossible. Publication and journal/acquisition writes need a narrow exclusive-writer mechanism or an explicit refusal when another writer is active. This is local integrity, not a distributed scheduler.
-
-`verify --root <root> --baseline <descriptor-digest>` first validates physical integrity, exact expected inventory, supported schemas, and retained financial selection. It requires the same published release version, never development code as a release substitute, then rebuilds without persistent cache reads or writes. Compare effective declarations, derivation semantics, typed financial rows, findings, financial-content identity, and configured ledger/summary output. Exclude build rows, operational execution facts/envelopes, recovery locations, physical Parquet digests, and mechanically dependent manifest/descriptor IDs; whole-manifest equality is not replay. Report supported environment differences and located financial mismatches. Neither success nor failure changes the baseline/current reference. Repeating the same wrong computation is not independent financial validation, so golden expectations and source checks remain necessary.
-
-`build --root <root> --project project.json` accepts an optional `--comparison-baseline <descriptor-digest>`. Absence means no comparison, not the current generation. A selected comparison generation supplies data only; do not recursively replay its earlier comparison chain.
+Verification compares financial content, decision outcomes and configured deterministic outputs, not whole manifests. A summary comparison answers a narrower question: how position quantities changed since an explicitly selected prior summary. Without that selection there is no comparison.
 
 Build and booking always use the complete declared input snapshot. Account/date filters select what reports or diagnostic checks show; they cannot select a partial model for publication.
 
@@ -301,22 +281,19 @@ Use one Python package with enforced dependency direction:
 
 The output contract exposes model concepts directly. The tabular sink does not pass through a ledger-specific intermediate. Import-contract and determinism checks run with the modules they protect. PDF/OCR and external engine/model assets require explicit execution contracts when their processor slice is implemented.
 
-The extension design uses the same extraction contract and synthetic conformance tests for built-in and external importers. Python entry points in `jbt.importers` identify installed implementations; explicit source/account bindings select one unique entry point. Missing or duplicate bindings fail. A plugin receives bytes and validated context, returns typed observations, and has no mutable shared lifecycle with other plugins. Plugin loading and executable assets remain deferred; the installed cash processor does not support them.
+The extension design uses the same extraction contract and synthetic conformance tests for built-in and external importers. Python entry points in `jbt.importers` identify installed implementations; explicit source/account bindings select one unique entry point. Missing or duplicate bindings fail. A plugin receives bytes and validated context, returns typed observations, and has no mutable shared lifecycle with other plugins. Release-pinned importer execution does not authorize loading arbitrary paths or network-provisioned assets.
 
-Plugins are reviewed executable code. Source files and declaration packs cannot name arbitrary import paths or download code. The importer authoring template and testkit exercise the same contract for public and private packages; public fixtures contain synthetic data.
+Plugins are reviewed executable code. Source files and declaration packs cannot name arbitrary import paths or download code. Public fixtures contain synthetic data; a general authoring template or testkit needs a concrete importer-author workflow.
 
 ## Operator workflow
 
 | Task | Operation and durable effect |
 | --- | --- |
-| Start or adopt a record | `init` creates declared identities and an input layout; legacy adoption records its opening inventory and evidence |
-| Preserve evidence | `acquire` copies and verifies bytes, then records their binding |
-| Rebuild | `build` computes, checks, and publishes the complete generation |
-| Inspect a change | The summary compares financial quantities and findings; `lineage`/`show` resolve IDs to evidence and decisions |
-| Review or correct | `review` exposes pending decisions; `correct` accepts a rendered ID and appends a guarded journal entry |
-| Find missing statements | `coverage` shows gaps and downloads due under the recorded horizon and cadence |
-| Inspect investments | `trades` shows booked matches and strategy groups, preserving cost/proceeds components |
-| Verify or diagnose | `verify` performs a clean replay; `doctor` checks input availability, plugin pins, and private-project storage posture |
+| Start or adopt | `init` and explicit opening facts establish the record; do not infer starting cost from a quantity point. |
+| Preserve evidence | `intake` retains the bytes; `accept` confirms each source-section binding before it supplies movements. |
+| Rebuild | `build` checks the complete selected record through the stated horizon; a blocked attempt stays inspectable without replacing current. |
+| Review or correct | `review` and `show` use an explicit attempt, not today's project. `correct` or `decide` appends against that attempt and the live journal head; stale review cannot authorize a different change. |
+| Verify | `verify` checks the selected descriptor and replays its pinned inputs; a mismatch is reported without modifying the baseline. |
 
 Financial policy lives in versioned inputs. Display flags change presentation only. Optional suggestion tools propose inputs for review without participating in deterministic builds.
 
@@ -336,6 +313,6 @@ Rebuilding restates affected history. Retain the exact financial selection, prod
 
 ## Contract validation
 
-Before fixing the first schema, use representative fixtures for every source/event family in [acceptance cases](./acceptance.md) and work the cross-capability histories through identity, inventory, checks, and outputs. Prove schema invariants and independent reconstruction of hand-calculated results, plus the actual numeric/artifact boundary. This establishes the shared contract, not correctness of unbuilt parsers or processors.
+Use [acceptance cases](./acceptance.md) to select evidence for a specific workflow. Cash and brokerage builds need independent source and model equations; inventory readers must recover exact holdings and cost from booked changes without choosing lots again. Review must refuse a stale basis, and replay must refuse missing authoritative inputs. A hand-populated table cannot establish any of these producer or custody guarantees by itself.
 
 Before each processor slice, resolve its expected transformations and failure cases; completion requires the processor to produce them through the real boundaries. [Delivery](../plans/delivery.md) owns these gates. Reject hidden inputs, irreversible loss, sink-shaped identity, or generated results copied back as decisions. Extend a typed contract when new evidence requires it, keeping its rationale and expected behavior in the owning document.

@@ -7,23 +7,25 @@ import pytest
 
 from jbt.artifacts.decisions import decode_decision_body, encode_decision_body
 from jbt.contracts.primitives import ContractError
-from jbt.domain.canonical import encode_json
-from jbt.domain.decisions import (
-    AssignBody,
+from jbt.domain.assignments import (
     AssignmentDateRole,
-    Body,
-    DocumentLinkBody,
     EventDateAssignment,
     EventReviewAssignment,
-    EventReviewRef,
     EventStateAssignment,
     EventTagsAssignment,
     EventTextAssignment,
     EventTextField,
-    IdentityBody,
-    IdentityMode,
     LegCategoryAssignment,
     LegDateAssignment,
+)
+from jbt.domain.canonical import encode_json
+from jbt.domain.decisions import (
+    AssignBody,
+    Body,
+    DocumentLinkBody,
+    EventReviewRef,
+    IdentityBody,
+    IdentityMode,
     LegReviewRef,
     LifecycleLinkBody,
     ReviewBasisRef,

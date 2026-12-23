@@ -182,3 +182,8 @@ def encode_json(value: object, *, integer_strings: bool) -> bytes:
         separators=(",", ":"),
     )
     return (text + "\n").encode("utf-8")
+
+
+def json_text(value: object) -> str:
+    """Embed one canonical JSON value, without its line terminator."""
+    return encode_json(value, integer_strings=False).decode().removesuffix("\n")

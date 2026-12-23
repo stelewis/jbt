@@ -7,7 +7,7 @@ import json
 from hashlib import sha256
 from itertools import product
 
-from jbt.domain.canonical import encode_json
+from jbt.domain.canonical import encode_json, json_text
 from jbt.domain.errors import GuardError
 from jbt.domain.guards import GuardField, GuardReference, GuardTarget
 from jbt.domain.ids import EntityId, SemanticKey
@@ -50,14 +50,7 @@ def compound_target(targets: tuple[GuardTarget, ...]) -> GuardTarget:
             SemanticKey("review_merge"),
             (sha256(encode_json(addresses, integer_strings=False)).hexdigest(),),
         ),
-        (
-            GuardField(
-                "members",
-                "string",
-                False,
-                encode_json(members, integer_strings=False).decode().strip(),
-            ),
-        ),
+        (GuardField("members", "string", False, json_text(members)),),
         all(target.active for target in ordered),
     )
 

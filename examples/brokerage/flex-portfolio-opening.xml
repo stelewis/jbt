@@ -1,0 +1,14 @@
+<FlexQueryResponse queryName="Synthetic portfolio opening" type="AF">
+  <FlexStatements count="1">
+    <FlexStatement accountId="U0000042" fromDate="2026-01-01" toDate="2026-01-04">
+      <CashReport>
+        <CashReportCurrency accountId="U0000042" currency="USD" fromDate="2026-01-01" toDate="2026-01-04" startingCash="100" endingCash="100"/>
+        <CashReportCurrency accountId="U0000042" currency="EUR" fromDate="2026-01-01" toDate="2026-01-04" startingCash="-30" endingCash="-30"/>
+      </CashReport>
+      <Trades/>
+      <OpenPositions>
+        <OpenPosition accountId="U0000042" currency="EUR" assetCategory="STK" conid="70002" reportDate="2026-01-04" position="-3" side="Short" levelOfDetail="SUMMARY" costBasisMoney="-48.00"/>
+      </OpenPositions>
+    </FlexStatement>
+  </FlexStatements>
+</FlexQueryResponse>

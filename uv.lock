@@ -242,7 +242,7 @@ wheels = [
 
 [[package]]
 name = "jbt"
-version = "0.1.0a1"
+version = "0.2.0a1"
 source = { editable = "." }
 dependencies = [
     { name = "beancount" },
@@ -261,7 +261,6 @@ dev = [
     { name = "pytest" },
     { name = "pytest-mock" },
     { name = "ruff" },
-    { name = "tqlint" },
     { name = "ty" },
 ]
 
@@ -283,7 +282,6 @@ dev = [
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-mock", specifier = ">=3.15.1" },
     { name = "ruff", specifier = ">=0.16.9" },
-    { name = "tqlint", specifier = ">=0.13.0" },
     { name = "ty", specifier = ">=0.0.84" },
 ]
 
@@ -821,18 +819,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/94/96/e07752635b98536177fa1f37671c8f3cdde2e724c6bcf6034b2cfb571565/tomlkit-0.15.1.tar.gz", hash = "sha256:e25bbf38843005246210a12982776f27f99cb9be67160e14434d0c0d21ee1e97", size = 180129, upload-time = "2026-07-17T01:48:04.562Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/13/bc/8c13eb66537dce1d2bd3a57132902f38d0e7f5bb46fa9f4daed9fe9d76ee/tomlkit-0.15.1-py3-none-any.whl", hash = "sha256:177a05aece5a8ca5266fd3c448abb47b8d352f09d477d3ca8332db4d89b24304", size = 49449, upload-time = "2026-07-17T01:48:05.728Z" },
-]
-
-[[package]]
-name = "tqlint"
-version = "0.13.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/70/f8/64a6a7f381e5b3cc537d3f002f04c0b197ca65c204f4ce3f46c2fc1effa8/tqlint-0.13.0.tar.gz", hash = "sha256:80fc5e8d201e129ff8163c677d21c75fc096d4be9e556ce4944239788c9ccbde", size = 41135, upload-time = "2026-10-27T05:22:28.895Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/47/44fbbe596b04e4e87dd290f49db6914d9f15e2153dea83928acabb46412c/tqlint-0.13.0-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:e18bf2b3b8afb59ad62c3823c5edbbf5850b7eefcbcfd2a98b3a317f55e4762d", size = 664740, upload-time = "2026-10-27T05:22:22.879Z" },
-    { url = "https://files.pythonhosted.org/packages/50/97/347ac361ffd62937738a6059db1112f880cc941f56da2825e1ff0de21c58/tqlint-0.13.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:16287db202f8ad126dd01706e3e86b6b1293251d39b7428b39ca6292dfccb239", size = 631852, upload-time = "2026-10-27T05:22:24.466Z" },
-    { url = "https://files.pythonhosted.org/packages/01/2d/5424d6b4b8a128eb7928ca8f855ac813552a2b90d6bb8d7609c88d80fabb/tqlint-0.13.0-py3-none-manylinux_2_31_x86_64.whl", hash = "sha256:7b643fa2bce371517c564b62cfbab4f4e15133f76565aff6bc4aa7aed7c5481c", size = 702231, upload-time = "2026-10-27T05:22:25.851Z" },
-    { url = "https://files.pythonhosted.org/packages/09/8c/aff4b2c279711c184461d55a91524a60856a7cc2710fbffb161f5904a348/tqlint-0.13.0-py3-none-win_amd64.whl", hash = "sha256:12fb4fb687e44f8670b5c461ade11ee2e83cfb49e7945cfd9e2a518422ad6d3e", size = 601723, upload-time = "2026-10-27T05:22:27.872Z" },
 ]
 
 [[package]]

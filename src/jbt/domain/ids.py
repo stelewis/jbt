@@ -62,7 +62,6 @@ class RecordKind(StrEnum):
     COMMODITY = "commodity"
     COMMODITY_SYMBOL = "commodity_symbol"
     POSITION = "position"
-    STATEMENT = "statement"
     EVENT = "event"
     LEG = "leg"
     STEP = "step"
@@ -79,13 +78,7 @@ class RecordKind(StrEnum):
     SOURCE_RECORD = "source_record"
     DECLARATION = "declaration"
     DECLARATION_REVISION = "declaration_revision"
-    ASSERTION = "assertion"
     ASSERTION_SCOPE = "assertion_scope"
-    PRICE = "price"
-    OBSERVATION = "observation"
-    LINK = "link"
-    CHECK = "check"
-    FINDING = "finding"
     COVERAGE_BASIS = "coverage_basis"
 
 

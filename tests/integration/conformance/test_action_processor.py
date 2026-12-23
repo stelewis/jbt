@@ -7,7 +7,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 import pytest
-from tests.integration.conformance.corpus import exact, load_case
+from tests.integration.conformance.corpus import exact, read_spec
 from tests.integration.conformance.reader import replay_rows
 from tests.integration.conformance.test_booking_processor import (
     _authored_project,
@@ -22,10 +22,11 @@ from tests.integration.conformance.test_booking_processor import (
     _value,
 )
 from tests.jbt.artifacts.snapshot_inputs import validate_projection
-from tests.jbt.model.test_quantity import history, source
+from tests.jbt.model.test_resolution import history, source
 
-from jbt.artifacts.beancount import BeancountProjectionError
-from jbt.contracts.validation import validate_source_sequence_directions
+from jbt.artifacts.beancount.policy import BeancountProjectionError
+from jbt.contracts.tables.sequences import validate_source_sequence_directions
+from jbt.contracts.values import text
 from jbt.domain.canonical import encode_json
 from jbt.domain.identity import (
     AcquiredAnchor,
@@ -36,17 +37,17 @@ from jbt.domain.identity import (
     source_record_digest,
 )
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
-from jbt.runtime.build import _derivations
-from jbt.runtime.checks import retained_source_checks
-from jbt.runtime.decisions import ActionSettlementRequest, OrderRequest
+from jbt.runtime.derivations import derivation_catalog
 from jbt.runtime.outputs import ledger
-from jbt.runtime.project import read_project
-from jbt.runtime.resolution import ExtractInput
+from jbt.runtime.project import ExtractInput, read_project
+from jbt.runtime.review.requests import ActionSettlementRequest, OrderRequest
+from jbt.runtime.source_checks import retained_source_checks
 
 if TYPE_CHECKING:
     from tests.integration.conformance.reader import ReplayResult
 
     from jbt.domain.canonical import JsonValue
+    from jbt.runtime.interpretation import Interpretation
     from jbt.runtime.project import Project
 
 pytestmark = pytest.mark.integration
@@ -226,11 +227,15 @@ def _new_commodity(
     )
 
 
-def _verify(project: Project, model: dict) -> tuple[dict, ReplayResult]:
-    assert not [item for item in model["findings"] if item["blocking"]]
-    tables = model["tables"]
+def _blocking_codes(model: Interpretation) -> list[str]:
+    return [item.code.value for item in model.book.resolution.findings if item.blocking]
+
+
+def _verify(project: Project, model: Interpretation) -> tuple[dict, ReplayResult]:
+    assert not _blocking_codes(model)
+    tables = model.tables
     validate_projection(project, tables)
-    _derivations(project, model["derivations"])
+    derivation_catalog(project, model.derivations)
     return tables, replay_rows(tables, entity=project.entity.value)
 
 
@@ -357,7 +362,7 @@ def test_mixed_merger_books_its_cash_and_replays_the_observed_settlement_once() 
     )
     project, model = _run(value, extracts)
     tables, replay = _verify(project, model)
-    expected = load_case("mixed-merger").expected_answers
+    expected = read_spec("mixed-merger.json")["expected_answers"]
     assert _inventory_totals(replay, "successor") == (
         5,
         Fraction(expected["inventory"]["AR"]["principal"]),
@@ -377,9 +382,7 @@ def test_mixed_merger_books_its_cash_and_replays_the_observed_settlement_once() 
     request = ActionSettlementRequest(action, deposit.value)
     duplicate = _reviewed_decision(model, request)
     _, duplicate_model = _run(value, extracts, (duplicate,))
-    assert "action_settlement" in {
-        item["code"] for item in duplicate_model["findings"] if item["blocking"]
-    }
+    assert "action_settlement" in _blocking_codes(duplicate_model)
 
     declaration["payload"]["settlement"] = None
     source_project, extracts = history(
@@ -397,14 +400,15 @@ def test_mixed_merger_books_its_cash_and_replays_the_observed_settlement_once() 
         item for item in value["declarations"] if item["key"] != "payment"
     ]
     _, unreviewed = _run(value, extracts)
-    assert not [item for item in unreviewed["findings"] if item["blocking"]]
+    assert not _blocking_codes(unreviewed)
     (observed,) = [
         row
-        for row in unreviewed["tables"]["postings"]
+        for row in unreviewed.tables["postings"]
         if row["position_id"] == "cash" and _value(row, "amount") == 40
     ]
     decision = _reviewed_decision(
-        unreviewed, ActionSettlementRequest(action, observed["posting_id"])
+        unreviewed,
+        ActionSettlementRequest(action, text(observed["posting_id"], "posting")),
     )
     project, model = _run(value, extracts, (decision,))
     tables, replay = _verify(project, model)
@@ -424,11 +428,7 @@ def test_mixed_merger_books_its_cash_and_replays_the_observed_settlement_once() 
 
     declaration["payload"]["effects"][0]["basis_total"] = exact("75")
     _, changed = _run(value, extracts, (decision,))
-    assert any(
-        item["code"] == "correction_guard_failed"
-        for item in changed["findings"]
-        if item["blocking"]
-    )
+    assert "correction_guard_failed" in _blocking_codes(changed)
 
 
 @pytest.mark.parametrize(
@@ -463,9 +463,7 @@ def test_reverse_split_requires_evidence_and_rounds_released_basis(
     _action(value, "reverse", "reverse_split", "2026-02-01", *terms)
     project, model = _run(value, extracts)
     if fractional_cash is None:
-        assert {item["code"] for item in model["findings"] if item["blocking"]} == {
-            "action_terms"
-        }
+        assert set(_blocking_codes(model)) == {"action_terms"}
         return
     tables, replay = _verify(project, model)
     assert _inventory_totals(replay, "shares") == (retained[0], Fraction(retained[1]))
@@ -474,7 +472,7 @@ def test_reverse_split_requires_evidence_and_rounds_released_basis(
 
 
 @pytest.fixture(scope="module")
-def unordered_action() -> tuple[dict, tuple[bytes, ...], Project, dict, str]:
+def unordered_action() -> tuple[dict, tuple[bytes, ...], Project, Interpretation, str]:
     value, extracts, _ = _authored_project("expensed", "FIFO", retain_source=False)
     _trade(value, "prior-buy", "2026-01-02", "10", "-100")
     _trade(value, "same-day-buy", "2026-01-30", "5", "-25")
@@ -485,12 +483,11 @@ def unordered_action() -> tuple[dict, tuple[bytes, ...], Project, dict, str]:
 
 @pytest.mark.parametrize("first", ["split", "buy"])
 def test_same_day_action_requires_reviewed_order(
-    first: str, unordered_action: tuple[dict, tuple[bytes, ...], Project, dict, str]
+    first: str,
+    unordered_action: tuple[dict, tuple[bytes, ...], Project, Interpretation, str],
 ) -> None:
     value, extracts, project, blocked, action = unordered_action
-    assert {item["code"] for item in blocked["findings"] if item["blocking"]} == {
-        "missing_order"
-    }
+    assert set(_blocking_codes(blocked)) == {"missing_order"}
     buy = event_id(
         project.entity,
         Occurrence(AuthoredAnchor(SemanticKey("same-day-buy")), SemanticKey("fact")),
@@ -508,7 +505,7 @@ def test_same_day_action_requires_reviewed_order(
     project, model = _run(value, extracts, (decision,))
     _, replay = _verify(project, model)
     other = "split" if first == "buy" else "buy"
-    expected = load_case(f"ordering-{first}-{other}").expected_answers
+    expected = read_spec(f"ordering-{first}-{other}.json")["expected_answers"]
     assert _inventory_totals(replay, "shares") == (
         Fraction(expected[f"same_day_{first}_then_{other}"]),
         125,
@@ -516,11 +513,17 @@ def test_same_day_action_requires_reviewed_order(
 
 
 @pytest.mark.parametrize(
-    ("name", "ordinal", "movement"),
-    [("split-then-buy", "9", 10), ("buy-then-split", "1", 15)],
+    ("ordinal", "movement", "ordered_operations", "expected_units"),
+    [
+        ("9", 10, ("action", "acquisition"), 25),
+        ("1", 15, ("acquisition", "action"), 30),
+    ],
 )
 def test_source_order_compares_companion_units_and_same_day_buy(
-    name: str, ordinal: str, movement: int
+    ordinal: str,
+    movement: int,
+    ordered_operations: tuple[str, str],
+    expected_units: int,
 ) -> None:
     value, extracts = history(
         (
@@ -568,16 +571,11 @@ def test_source_order_compares_companion_units_and_same_day_buy(
         if row["constraint_kind"] == "source_sequence"
     ]
     steps = {row["step_id"]: row["operation_kind"] for row in tables["book_steps"]}
-    assert (steps[edge["before_step_id"]], steps[edge["after_step_id"]]) == (
-        ("action", "acquisition")
-        if name == "split-then-buy"
-        else ("acquisition", "action")
-    )
-    expected = load_case(f"breadth/{name}").expected_answers
-    assert _inventory_totals(replay, "shares") == (
-        Fraction(expected["same_day_units"]),
-        Fraction(expected["same_day_principal"]),
-    )
+    assert (
+        steps[edge["before_step_id"]],
+        steps[edge["after_step_id"]],
+    ) == ordered_operations
+    assert _inventory_totals(replay, "shares") == (expected_units, 150)
 
 
 @pytest.mark.parametrize(
@@ -628,10 +626,8 @@ def test_spinoff_requires_eligible_holdings_and_complete_per_origin_basis(
     _action(value, "spinoff", "spinoff", "2026-02-10", *effects)
     project, model = _run(value, extracts)
     if finding is not None:
-        assert {item["code"] for item in model["findings"] if item["blocking"]} == {
-            finding
-        }
-        assert all(row["parent_lot_id"] is None for row in model["tables"]["lots"])
+        assert set(_blocking_codes(model)) == {finding}
+        assert all(row["parent_lot_id"] is None for row in model.tables["lots"])
         return
     tables, replay = _verify(project, model)
     assert _inventory_totals(replay, "shares") == (10, 88)
@@ -779,7 +775,7 @@ def test_corporate_variants_match_independent_replay_oracle() -> None:
     )
     project, model = _run(value, extracts)
     tables, replay = _verify(project, model)
-    expected = load_case("corporate-variants").expected_answers
+    expected = read_spec("corporate-variants.json")["expected_answers"]
     for position, alias in [("shares", "AQ"), ("successor", "AR")]:
         answer = expected["inventory"][alias]
         assert _inventory_totals(replay, position) == (
@@ -894,7 +890,7 @@ def test_quantity_reductions_prove_availability_after_reverse_split(
     for index, units in enumerate(withdrawals):
         _withdraw(value, f"withdraw-{index}", units)
     _, model = _run(value, extracts)
-    assert {item["code"] for item in model["findings"] if item["blocking"]} == {finding}
+    assert set(_blocking_codes(model)) == {finding}
 
 
 def test_authored_actions_reject_dangling_evidence_and_out_of_date_aliases() -> None:
@@ -913,11 +909,11 @@ def test_authored_actions_reject_dangling_evidence_and_out_of_date_aliases() -> 
         _effect("dated-symbol", "symbol", symbol_id="share-symbol"),
     )
     _, model = _run(value, extracts)
-    assert sorted(item["code"] for item in model["findings"] if item["blocking"]) == [
+    assert sorted(_blocking_codes(model)) == [
         "action_evidence",
         "action_terms",
     ]
-    assert not model["tables"]["corporate_actions"]
+    assert not model.tables["corporate_actions"]
 
 
 @pytest.mark.parametrize(
@@ -1042,10 +1038,10 @@ def test_extracted_action_terms_do_not_supply_source_movement(
     if evidence in {"terms", "direct"} or (evidence == "companion" and stated == "9"):
         project, model = _run(value, extracts)
     else:
-        project = read_project(encode_json(value, integer_strings=False))
+        project = read_project(value)
         model = None
     inputs = tuple(
-        ExtractInput(selection, content)
+        ExtractInput.from_bytes(selection, content)
         for selection, content in zip(project.sources, extracts, strict=True)
     )
     (check,) = [
@@ -1057,10 +1053,7 @@ def test_extracted_action_terms_do_not_supply_source_movement(
     if model is None:
         return
     if stated == "9":
-        assert any(
-            item["code"] == "action_units" and item["blocking"]
-            for item in model["findings"]
-        )
+        assert "action_units" in _blocking_codes(model)
     else:
         tables, replay = _verify(project, model)
         assert _inventory_totals(replay, "shares") == (20, 100)

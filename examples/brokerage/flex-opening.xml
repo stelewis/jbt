@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FlexQueryResponse queryName="Example" type="AF">
+  <FlexStatements count="1">
+    <FlexStatement accountId="U0000042" fromDate="2026-01-01" toDate="2026-01-04">
+      <CashReport>
+        <CashReportCurrency accountId="U0000042" currency="USD" fromDate="2026-01-01" toDate="2026-01-04" startingCash="100.00" endingCash="100.00" endingSettledCash="100.00" levelOfDetail="Currency"/>
+      </CashReport>
+      <Trades/>
+      <OpenPositions>
+        <OpenPosition accountId="U0000042" currency="USD" assetCategory="STK" conid="70001" symbol="EXAMPLE" reportDate="2026-01-04" position="2" side="Long" levelOfDetail="SUMMARY" costBasisMoney="22.00"/>
+      </OpenPositions>
+    </FlexStatement>
+  </FlexStatements>
+</FlexQueryResponse>

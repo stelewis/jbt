@@ -3,24 +3,24 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
-from tests.jbt.runtime.test_checks import transfer_tables
+from tests.jbt.runtime.test_table_checks import transfer_tables
 
-from jbt.artifacts.integrity import decode_document
-from jbt.checks.quantity import Check, CheckKind, CheckStatus
+from jbt.artifacts.documents import PriorSummary
+from jbt.checks.results import Check, CheckKind, CheckStatus
 from jbt.contracts.primitives import ContractError
-from jbt.contracts.schemas import (
-    summary_artifact_schema,
-    validate_document,
-)
-from jbt.domain.canonical import encode_json
+from jbt.contracts.schemas.engine import validate_document
+from jbt.contracts.schemas.publication import summary_artifact_schema
+from jbt.contracts.values import document, objects
 from jbt.domain.ids import SemanticKey
 from jbt.domain.numbers import ExactDecimal
-from jbt.model.booking import book
-from jbt.model.quantity import resolve
-from jbt.runtime.checks import projected_account_checks
-from jbt.runtime.outputs import check_document, ledger, summary
-from jbt.runtime.project import Project, document, objects, read_project
-from jbt.runtime.resolution import ExtractInput, prepare, project_resolution
+from jbt.model.booking.engine import book
+from jbt.model.enrichment import resolve
+from jbt.runtime.gating import check_findings
+from jbt.runtime.outputs import ledger, summary
+from jbt.runtime.project import ExtractInput, Project, read_project
+from jbt.runtime.projection import project_resolution
+from jbt.runtime.resolution import prepare
+from jbt.runtime.table_checks import projected_account_checks
 
 type Inputs = Callable[[dict], tuple[Project, tuple[ExtractInput, ...]]]
 
@@ -61,7 +61,7 @@ def test_summary_exposes_transit_across_month_end_without_external_flows(
     project_document: dict, *, complete: bool
 ) -> None:
     project_document["configuration"]["as_of"] = "2026-02-28"
-    project = read_project(encode_json(project_document, integer_strings=False))
+    project = read_project(project_document)
     tables = transfer_tables()
     tables["fee_allocations"] = []
     tables["accounts"] = [
@@ -83,12 +83,7 @@ def test_summary_exposes_transit_across_month_end_without_external_flows(
         tables["postings"] = [
             p for p in tables["postings"] if p["txn_id"] == "departure"
         ]
-    result = document(
-        decode_document(
-            summary(project, tables, checks=[], baseline=None, baseline_digest=None),
-            "summary",
-        )
-    )
+    result = document(summary(project, tables, checks=[], baseline=None))
     validate_document(result, summary_artifact_schema())
     transit = objects(result["transit_balances"], "transit")
     assert [row["month"] for row in transit] == ["2026-01", "2026-02"]
@@ -101,7 +96,10 @@ def test_summary_exposes_transit_across_month_end_without_external_flows(
     assert document(result["review"])["uncategorized_events"] == 0
 
 
-def test_findings_preserve_unknown_separately_from_zero() -> None:
+def test_findings_preserve_unknown_separately_from_zero(
+    project_document: dict, make_inputs: Inputs
+) -> None:
+    project, _ = make_inputs(project_document)
     check = Check(
         SemanticKey("source"),
         CheckKind.SOURCE,
@@ -112,15 +110,13 @@ def test_findings_preserve_unknown_separately_from_zero() -> None:
         SemanticKey("bank"),
         (SemanticKey("evidence"),),
     )
-    result = check_document(check, entity_id="owner", commodity_id="USD")
+    result, known = check_findings(project, (check, replace(check, observed=0)))
     assert result["observed"] == {
         "kind": "unavailable",
         "reason": "insufficient_evidence",
     }
     assert result["status"] == "not_evaluable"
-    assert check_document(
-        replace(check, observed=0), entity_id="owner", commodity_id="USD"
-    )["observed"] == {"kind": "integer", "value": 0}
+    assert known["observed"] == {"kind": "integer", "value": 0}
 
 
 def test_summary_and_real_ledger_show_independent_cash_equation(
@@ -132,12 +128,7 @@ def test_summary_and_real_ledger_show_independent_cash_equation(
     tables = project_resolution(
         prepared, book(prepared.booking, resolve(prepared.inputs))
     )
-    rendered = document(
-        decode_document(
-            summary(project, tables, checks=[], baseline=None, baseline_digest=None),
-            "summary",
-        )
-    )
+    rendered = document(summary(project, tables, checks=[], baseline=None))
     month = next(
         row
         for row in objects(rendered["monthly_quantities"], "months")
@@ -152,7 +143,7 @@ def test_summary_and_real_ledger_show_independent_cash_equation(
     assert "2026-01-01 balance Assets:Bank 100 ~ 0 USD" in output
 
 
-def test_summary_comparison_is_explicit_and_deterministic(
+def test_summary_compares_only_immediate_position_amounts_in_matching_units(
     project_document: dict,
     make_inputs: Inputs,
 ) -> None:
@@ -161,24 +152,32 @@ def test_summary_comparison_is_explicit_and_deterministic(
     tables = project_resolution(
         prepared, book(prepared.booking, resolve(prepared.inputs))
     )
-    first = summary(
-        project,
-        tables,
-        checks=[],
-        baseline=tables,
-        baseline_digest="a" * 64,
-    )
-    assert first == summary(
-        project,
-        tables,
-        checks=[],
-        baseline=tables,
-        baseline_digest="a" * 64,
-    )
-    comparison = document(decode_document(first, "summary"))
-    change = objects(comparison["changes"], "changes")[0]
-    assert document(change["change"])["coefficient"] == "0"
-    assert document(change["before"])["coefficient"] == "115"
+    first = summary(project, tables, checks=[], baseline=None)
+    (prior,) = objects(first["changes"], "changes")
+    assert first["comparison_baseline"] is prior["before"] is prior["change"] is None
+    prior["after"] = {"coefficient": "100", "scale": 0, "source_scale": None}
+    first["changes"] = [prior, {**prior, "position_id": "closed"}]
+
+    def compare(prior_report: dict) -> dict:
+        return summary(
+            project,
+            tables,
+            checks=[],
+            baseline=PriorSummary.from_document("a" * 64, prior_report),
+        )
+
+    compared = compare(first)
+    rows = {r["position_id"]: r for r in objects(compared["changes"], "changes")}
+    assert document(rows[prior["position_id"]]["change"])["coefficient"] == "15"
+    assert rows["closed"]["after"] is None
+    assert document(rows["closed"]["change"])["coefficient"] == "-100"
+    assert "closed" not in {
+        r["position_id"] for r in objects(compare(compared)["changes"], "changes")
+    }
+    with pytest.raises(ContractError, match="incompatible_summary_entity"):
+        compare({**first, "entity_id": "different"})
+    with pytest.raises(ContractError, match="incompatible_summary_position"):
+        compare({**first, "changes": [{**prior, "commodity_id": "different"}]})
 
 
 def test_summary_carries_quantity_through_a_month_without_movements(
@@ -192,15 +191,11 @@ def test_summary_carries_quantity_through_a_month_without_movements(
         prepared, book(prepared.booking, resolve(prepared.inputs))
     )
     result = document(
-        decode_document(
-            summary(
-                project,
-                tables,
-                checks=[],
-                baseline=None,
-                baseline_digest=None,
-            ),
-            "summary",
+        summary(
+            project,
+            tables,
+            checks=[],
+            baseline=None,
         )
     )
     months = objects(result["monthly_quantities"], "months")
@@ -232,4 +227,4 @@ def test_summary_does_not_inherit_explicitly_unknown_posting_date(
         ContractError,
         match=f"summary_posting_date_required: {boundary['posting_id']}",
     ):
-        summary(project, tables, checks=[], baseline=None, baseline_digest=None)
+        summary(project, tables, checks=[], baseline=None)

@@ -1,0 +1,23 @@
+<FlexQueryResponse queryName="Synthetic portfolio activity" type="AF">
+  <FlexStatements count="1">
+    <FlexStatement accountId="U0000042" fromDate="2026-01-05" toDate="2026-01-12">
+      <CashReport>
+        <CashReportCurrency accountId="U0000042" currency="BASE_SUMMARY" fromDate="2026-01-05" toDate="2026-01-12" startingCash="66.70" endingCash="90.05"/>
+        <CashReportCurrency accountId="U0000042" currency="USD" fromDate="2026-01-05" toDate="2026-01-12" startingCash="100" endingCash="135" depositWithdrawals="35" deposits="40" withdrawals="-5"/>
+        <CashReportCurrency accountId="U0000042" currency="EUR" fromDate="2026-01-05" toDate="2026-01-12" startingCash="-30" endingCash="-40.50" dividends="12" withholdingTax="-2.50"/>
+      </CashReport>
+      <CashTransactions>
+        <CashTransaction accountId="U0000042" currency="USD" transactionID="9203" dateTime="20260106;103000" amount="40" type="Deposits &amp; Withdrawals" levelOfDetail="DETAIL" description="Synthetic deposit"/>
+        <CashTransaction accountId="U0000042" currency="USD" transactionID="9911" dateTime="2026-01-07" amount="-5" type="Deposits &amp; Withdrawals" levelOfDetail="DETAIL" description="Synthetic withdrawal"/>
+        <CashTransaction accountId="U0000042" currency="EUR" transactionID="9912" dateTime="20260112" amount="12" type="Dividends" levelOfDetail="DETAIL" description="Synthetic gross dividend" conid="70009" symbol="CASHONLY"/>
+        <CashTransaction accountId="U0000042" currency="EUR" transactionID="9913" dateTime="20260112" amount="-2.50" type="Withholding Tax" levelOfDetail="DETAIL" description="Synthetic withholding" conid="70009" symbol="CASHONLY"/>
+      </CashTransactions>
+      <Trades>
+        <Trade accountId="U0000042" currency="EUR" assetCategory="STK" conid="70002" symbol="SYN" tradeID="9203" tradeDate="2026-01-09" levelOfDetail="EXECUTION" transactionType="ExchTrade" buySell="BUY" openCloseIndicator="C" quantity="1" proceeds="-19" netCash="-20" ibCommission="-1" ibCommissionCurrency="EUR" taxes="0"/>
+      </Trades>
+      <OpenPositions>
+        <OpenPosition accountId="U0000042" currency="EUR" assetCategory="STK" conid="70002" reportDate="2026-01-12" position="-2" side="Short" levelOfDetail="SUMMARY" costBasisMoney="-32.00"/>
+      </OpenPositions>
+    </FlexStatement>
+  </FlexStatements>
+</FlexQueryResponse>

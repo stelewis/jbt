@@ -11,7 +11,7 @@ The [deferred-scope register](../developer/deferred-scope.md) records unsupporte
 
 ## Design now, implement in stages
 
-Design shared identities and invariants against the intended capability set, then implement processors in slices. Prove the few shared distinctions that could invalidate the next consumer; implement detailed representations when that consumer needs them. Do not implement future review views, body variants, codecs, or exhaustive validation matrices in advance.
+Use worked examples to preserve financial requirements and unresolved choices. Introduce a shared representation when a producing workflow or its next consumer needs the distinction.
 
 ## Gate for each processor slice
 
@@ -36,15 +36,15 @@ Keep the importer interface experimental until upgrades can be qualified against
 
 ## 3. Implement inventory and corporate actions
 
-**Complete.** The model books individual and pooled inventory, cost transfers, and corporate actions on an evidence-ordered timeline. Backdated changes re-evaluate dependent booking decisions. The [implemented architecture](../developer/architecture.md#resolve-evidence-and-book) describes the boundaries and the [deferred-scope register](../developer/deferred-scope.md) records limits.
+The [inventory guide](../user/inventory.md) covers the working paths for cost booking and documented corporate actions. Model support does not imply provider evidence: the [IBKR](../user/ibkr-flex.md) and [Fidelity](../user/fidelity-history.md) profiles define what each feed supplies. The [deferred-scope register](../developer/deferred-scope.md) owns the remaining boundaries.
 
 ## 4. Complete contract and on-chain event families
 
-Implement source-stated exercise, assignment, expiry, funding, settlement, and liquidation events using the position and contract terms already in the model. Include margin liabilities, collateral, short obligations, and settlement references without netting away their separate effects.
+Start from the [worked contract and on-chain histories](../design/schema-exercises.md#deferred-financial-histories). Implement source-stated exercise, assignment, expiry, funding, settlement, and liquidation with the first consuming formats and workflows. Add contract terms where a processor needs them. Include margin liabilities, collateral, short obligations, and settlement references without netting away their separate effects.
 
 Implement the on-chain families in the acceptance inventory: separately paid network fees, failed transfers, wrapping/bridging, rebases, forks, pool-token changes, and evidence revisions. Preserve source-described instrument identity and keep jurisdictional characterization downstream.
 
-**Exit:** contract settlement is counted once, collateral remains independently reconcilable, and lifecycle events conserve their declared components. All intended family cases have executable results. Calculations requiring unstated market paths remain explicit downstream requirements.
+**Exit:** for supported workflows, contract settlement is counted once, collateral remains independently reconcilable, and lifecycle events conserve their declared components. Calculations requiring unstated market paths remain downstream.
 
 ## 5. Build reference analysis and consolidation
 

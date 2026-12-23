@@ -1,6 +1,7 @@
 """Single catalog for physical writers and logical boundary validation."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
@@ -10,6 +11,8 @@ from jbt.contracts.primitives import require
 
 type ColumnKind = Literal["string", "integer", "boolean", "date", "list"]
 type TextSemantics = Literal["identifier", "descriptive"]
+type Row = dict
+type Tables = Mapping[str, list[Row]]
 
 
 @dataclass(frozen=True)
@@ -47,106 +50,99 @@ def tabular_schema() -> dict:
     return json.loads(_schema_json())
 
 
+def table_specs() -> dict[str, dict]:
+    """Return the expanded table definitions by name."""
+    return {table["name"]: table for table in tabular_schema()["tables"]}
+
+
 @cache
 def _schema_json() -> str:
-    raw = json.loads(
-        files("jbt.contracts").joinpath("resources/catalog.json").read_text()
-    )
-    result = {
-        "schema_version": raw["schema_version"],
-        "numeric_limits": raw["numeric_limits"],
-        "semantic_checks": json.loads(
-            files("jbt.contracts").joinpath("resources/checks.json").read_text()
-        )["checks"],
-        "tables": [],
-    }
+    raw = _resource("catalog.json")
     primary_keys = {spec["name"]: spec["primary_key"] for spec in raw["tables"]}
-    for spec in raw["tables"]:
-        logical = {"entity_id": "string", **spec["fields"]}
-        semantics = {
-            field: meaning
-            for meaning, fields in raw["text_semantics"]["tables"][spec["name"]].items()
-            for field in fields
+    return json.dumps(
+        {
+            "schema_version": raw["schema_version"],
+            "numeric_limits": raw["numeric_limits"],
+            "semantic_checks": _resource("checks.json")["checks"],
+            "tables": [_table(raw, spec, primary_keys) for spec in raw["tables"]],
         }
-        semantics["entity_id"] = raw["text_semantics"]["entity_id"]
-        for bundle in spec.get("bundles", []):
-            logical.update(raw["bundles"][bundle])
-            semantics.update(
-                {
-                    field: meaning
-                    for meaning, fields in raw["text_semantics"]["bundles"][
-                        bundle
-                    ].items()
-                    for field in fields
-                }
+    )
+
+
+def _resource(name: str) -> dict:
+    return json.loads(files("jbt.contracts").joinpath(f"resources/{name}").read_text())
+
+
+def _table(raw: dict, spec: dict, primary_keys: dict[str, list[str]]) -> dict:
+    name = spec["name"]
+    logical = {"entity_id": "string", **spec["fields"]}
+    classified = [raw["text_semantics"]["tables"][name]]
+    for bundle in spec.get("bundles", []):
+        logical.update(raw["bundles"][bundle])
+        classified.append(raw["text_semantics"]["bundles"][bundle])
+    semantics = {
+        field: meaning
+        for group in classified
+        for meaning, fields in group.items()
+        for field in fields
+    }
+    semantics["entity_id"] = raw["text_semantics"]["entity_id"]
+    columns, groups = [], []
+    for field, encoding in logical.items():
+        nullable = encoding.endswith("?")
+        kind = encoding.removesuffix("?")
+        if kind == "decimal":
+            groups.append({"name": field, "nullable": nullable})
+            coefficient = raw["text_semantics"]["decimal_coefficient"]
+            columns += _decimal_columns(field, coefficient, nullable=nullable)
+            continue
+        column = {"name": field, "kind": kind, "nullable": nullable}
+        if kind in {"string", "list"}:
+            column["text_semantics"] = semantics[field]
+            require(
+                semantics[field] in {"identifier", "descriptive"},
+                "column_text_semantics",
+                f"{name}.{field}",
             )
-        columns, groups = [], []
-        for name, encoding in logical.items():
-            nullable = encoding.endswith("?")
-            kind = encoding.removesuffix("?")
-            if kind == "decimal":
-                groups.append({"name": name, "nullable": nullable})
-                columns.extend(
-                    [
-                        {
-                            "name": f"{name}_coefficient",
-                            "kind": "string",
-                            "nullable": nullable,
-                            "text_semantics": raw["text_semantics"][
-                                "decimal_coefficient"
-                            ],
-                        },
-                        {
-                            "name": f"{name}_scale",
-                            "kind": "integer",
-                            "nullable": nullable,
-                        },
-                        {
-                            "name": f"{name}_source_scale",
-                            "kind": "integer",
-                            "nullable": True,
-                        },
-                    ]
-                )
-                continue
-            column = {"name": name, "kind": kind, "nullable": nullable}
-            if kind in {"string", "list"}:
-                column["text_semantics"] = semantics[name]
-                require(
-                    semantics[name] in {"identifier", "descriptive"},
-                    "column_text_semantics",
-                    f"{spec['name']}.{name}",
-                )
-            enum = raw["enums"].get(f"{spec['name']}.{name}")
-            if name.endswith("_mode") and name.startswith("date_"):
-                enum = ["inherit", "value", "unknown"]
-            if name == "timestamp_precision":
-                enum = ["date", "minute", "second", "fractional_second"]
-            if enum:
-                column["enum"] = enum
-            columns.append(column)
-        refs = [
+        enum = raw["enums"].get(f"{name}.{field}")
+        if field.startswith("date_") and field.endswith("_mode"):
+            enum = ["inherit", "value", "unknown"]
+        if field == "timestamp_precision":
+            enum = ["date", "minute", "second", "fractional_second"]
+        if enum:
+            column["enum"] = enum
+        columns.append(column)
+    return {
+        "name": name,
+        "columns": columns,
+        "logical_fields": logical,
+        "numeric_groups": groups,
+        "primary_key": ["entity_id", *spec["primary_key"]],
+        "sort_key": ["entity_id", *spec.get("sort_key", spec["primary_key"])],
+        "unique": [["entity_id", *key] for key in spec.get("unique", [])],
+        "foreign_keys": [
             {
                 "columns": ["entity_id", field],
                 "table": target,
                 "target_columns": ["entity_id", *primary_keys[target]],
             }
-            for field, target in raw["foreign_keys"].get(spec["name"], {}).items()
-        ]
-        primary = ["entity_id", *spec["primary_key"]]
-        result["tables"].append(
-            {
-                "name": spec["name"],
-                "columns": columns,
-                "logical_fields": logical,
-                "numeric_groups": groups,
-                "primary_key": primary,
-                "sort_key": ["entity_id", *spec.get("sort_key", spec["primary_key"])],
-                "unique": [["entity_id", *key] for key in spec.get("unique", [])],
-                "foreign_keys": refs,
-            }
-        )
-    return json.dumps(result)
+            for field, target in raw["foreign_keys"].get(name, {}).items()
+        ],
+    }
+
+
+def _decimal_columns(field: str, semantics: str, *, nullable: bool) -> list[dict]:
+    """Expand one exact decimal into its coefficient and scale columns."""
+    return [
+        {
+            "name": f"{field}_coefficient",
+            "kind": "string",
+            "nullable": nullable,
+            "text_semantics": semantics,
+        },
+        {"name": f"{field}_scale", "kind": "integer", "nullable": nullable},
+        {"name": f"{field}_source_scale", "kind": "integer", "nullable": True},
+    ]
 
 
 @cache
@@ -156,12 +152,7 @@ def catalog() -> tuple[Table, ...]:
         Table(
             spec["name"],
             tuple(
-                Column(
-                    c["name"],
-                    c["kind"],
-                    c["nullable"],
-                    c["text_semantics"] if c["kind"] in {"string", "list"} else None,
-                )
+                Column(c["name"], c["kind"], c["nullable"], c.get("text_semantics"))
                 for c in spec["columns"]
             ),
             tuple(spec["primary_key"]),

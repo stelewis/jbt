@@ -1,53 +1,53 @@
 """Read one pinned generation through packaged publication contracts."""
 
-import re
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from jsonschema import ValidationError
 
 from jbt.artifacts.canonical import table_digest
+from jbt.artifacts.documents import (
+    OUTCOMES_PATH,
+    PriorSummary,
+    decode_artifact_document,
+    decode_canonical_document,
+)
 from jbt.artifacts.integrity import (
+    MAXIMUM_PAYLOAD_BYTES,
     ArtifactIntegrityError,
     IntegrityCode,
-    byte_digest,
-    decode_document,
     read_payload,
     require_digest,
     require_inventory,
 )
 from jbt.artifacts.parquet import arrow_schema
-from jbt.artifacts.snapshot import (
-    _check_interpretation,
-    _financial_digest,
-    _schema_resources,
-    _validate_artifact_envelopes,
-    _validate_derivation_definitions,
+from jbt.artifacts.publication import (
+    decode_output,
+    financial_digest,
+    publication_schemas,
+    validate_bound_resources,
 )
+from jbt.artifacts.wire import decode_typed_document
 from jbt.contracts.catalog import catalog, tabular_schema
-from jbt.contracts.primitives import ContractError
-from jbt.contracts.publication import (
-    validate_configuration,
-    validate_descriptor,
-    validate_manifest,
-    validate_registries,
+from jbt.contracts.manifest import (
+    validate_descriptor_inventory,
+    validate_manifest_inventory,
+    validate_manifest_references,
 )
-from jbt.contracts.schemas import validate_document
-from jbt.contracts.validation import (
-    validate_source_sequence_directions,
-    validate_tables,
+from jbt.contracts.primitives import ContractError, require
+from jbt.contracts.schemas.publication import (
+    descriptor_schema,
+    manifest_schema,
+    summary_artifact_schema,
 )
+from jbt.contracts.validation import validate_tables
 from jbt.domain.canonical import encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
-
-MAXIMUM_PAYLOAD_BYTES = 64 * 1024 * 1024
-MAXIMUM_INTEGER_LENGTH = 20
 
 
 @dataclass(frozen=True)
@@ -57,105 +57,29 @@ class PinnedSnapshot:
     descriptor_digest: str
     tables: dict[str, list[dict[str, object]]]
     manifest: dict
-    configuration: dict
+    configuration: Mapping[str, object]
     outputs: dict[str, bytes]
-
-
-def _wire_value(  # noqa: C901, PLR0912 - schema alternatives and boolean nodes
-    value: object, node: object, schema: dict
-) -> object:
-    if node is False:
-        msg = "wire value rejected by schema"
-        raise ValueError(msg)
-    if node is True:
-        return value
-    if not isinstance(node, dict):
-        msg = "invalid schema node"
-        raise TypeError(msg)
-    reference = node.get("$ref")
-    if reference is not None:
-        if not isinstance(reference, str) or not reference.startswith("#/"):
-            msg = "only local schema references are allowed"
-            raise ValueError(msg)
-        target = schema
-        for part in reference[2:].split("/"):
-            target = target[part.replace("~1", "/").replace("~0", "~")]
-        return _wire_value(value, target, schema)
-    variants = node.get("oneOf", node.get("anyOf"))
-    if variants is not None:
-        for variant in variants:
-            try:
-                decoded = _wire_value(value, variant, schema)
-                validate_document(
-                    decoded,
-                    variant,
-                    reference_scope=schema,
-                )
-            except ValidationError, ValueError, KeyError:
-                continue
-            return decoded
-        msg = "wire value matches no schema variant"
-        raise ValueError(msg)
-    if node.get("type") == "integer" or type(node.get("const")) is int:
-        if (
-            not isinstance(value, str)
-            or re.fullmatch(r"0|-?[1-9][0-9]*", value) is None
-            or len(value) > MAXIMUM_INTEGER_LENGTH
-        ):
-            msg = "invalid wire integer"
-            raise ValueError(msg)
-        return int(value)
-    if isinstance(value, dict):
-        properties = node.get("properties", {})
-        return {
-            key: _wire_value(item, properties.get(key, {}), schema)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        if "prefixItems" in node:
-            return [
-                _wire_value(
-                    item,
-                    node["prefixItems"][index]
-                    if index < len(node["prefixItems"])
-                    else node.get("items", {}),
-                    schema,
-                )
-                for index, item in enumerate(value)
-            ]
-        return [_wire_value(item, node.get("items", {}), schema) for item in value]
-    return value
-
-
-def decode_typed_document(
-    payload: bytes, schema: dict, *, integer_strings: bool = True
-) -> dict:
-    """Decode schema-typed wire integers and require canonical complete JSON."""
-    raw = decode_document(payload, "<document>")
-    decoded = _wire_value(raw, schema, schema) if integer_strings else raw
-    try:
-        validate_document(decoded, schema)
-    except ValidationError as error:
-        code = "artifact_schema"
-        raise ContractError(code, "<document>") from error
-    if payload != encode_json(decoded, integer_strings=integer_strings):
-        msg = "noncanonical artifact document"
-        raise ValueError(msg)
-    if not isinstance(decoded, dict):
-        msg = "artifact document must be an object"
-        raise TypeError(msg)
-    return decoded
+    outcomes: Mapping[str, object] | None
 
 
 def _read_tables(
-    root: Path, descriptor: dict, manifest: dict
+    root: Path,
+    descriptor: dict,
+    manifest: dict,
+    names: frozenset[str] | None = None,
 ) -> dict[str, list[dict[str, object]]]:
     digests = {item["path"]: item["byte_digest"] for item in descriptor["payloads"]}
     entries = {item["name"]: item for item in manifest["tables"]}
     schemas = {table["name"]: table for table in tabular_schema()["tables"]}
     rows: dict[str, list[dict[str, object]]] = {}
     for table in catalog():
+        if names is not None and table.name not in names:
+            continue
         filename = f"{table.name}.parquet"
+        entry = entries.get(table.name)
+        if table.name != "build" and (entry is None or entry["path"] != filename):
+            code = "table_inventory"
+            raise ContractError(code, filename)
         payload = read_payload(
             root, filename, digests[filename], maximum_bytes=MAXIMUM_PAYLOAD_BYTES
         )
@@ -171,17 +95,21 @@ def _read_tables(
             }
             for row in data
         ]
-        if table.name != "build":
-            entry = entries[table.name]
-            if entry["row_count"] != len(data) or entry[
-                "logical_digest"
-            ] != table_digest(
-                schemas[table.name]["columns"],
-                rows[table.name],
-                schema_version=1,
-            ):
-                code = "table_logical_digest"
-                raise ContractError(code, filename)
+        if (
+            table.name != "build"
+            and entry is not None
+            and (
+                entry["row_count"] != len(data)
+                or entry["logical_digest"]
+                != table_digest(
+                    schemas[table.name]["columns"],
+                    rows[table.name],
+                    schema_version=1,
+                )
+            )
+        ):
+            code = "table_logical_digest"
+            raise ContractError(code, filename)
     return rows
 
 
@@ -203,51 +131,22 @@ def _verify_schemas(
             raise ContractError(code, path)
 
 
-def _read_configuration_and_registries(
-    manifest: dict,
-    rows: dict[str, list[dict[str, object]]],
-    payloads: dict[str, bytes],
-    schemas: Mapping[str, dict],
-) -> dict:
-    configuration_ref = manifest["configuration"]
-    configuration = decode_typed_document(
-        payloads[configuration_ref["path"]],
-        schemas["configuration_schema"],
-        integer_strings=False,
-    )
-    validate_configuration(configuration, rows)
-    if configuration["outputs"] != manifest["outputs"]:
-        code = "configuration_outputs"
-        raise ContractError(code, configuration_ref["path"])
-    registries: list[dict] = []
-    for entry in manifest["registries"]:
-        path = entry["path"]
-        registry = decode_typed_document(
-            payloads[path], schemas["registry_schema"], integer_strings=False
-        )
-        validate_registries(registry)
-        registries.append(registry)
-        if entry["schema_id"] != "registry_schema" or entry[
-            "content_digest"
-        ] != byte_digest(encode_json(registry, integer_strings=True)):
-            code = "registry_logical_digest"
-            raise ContractError(code, path)
-    validate_source_sequence_directions(rows, registries)
-    return configuration
-
-
 def _read_artifacts(
     manifest: dict, payloads: dict[str, bytes], schemas: Mapping[str, dict]
-) -> None:
+) -> dict[str, Mapping[str, object]]:
+    documents = {}
     for entry in manifest["artifacts"]:
         path = entry["path"]
-        _check_interpretation(entry, payloads[path], schemas)
+        parsed = decode_output(entry, payloads[path], schemas)
+        if parsed is not None:
+            documents[path] = parsed
+    return documents
 
 
 def _verify_financial_digest(
     manifest: dict,
     rows: dict[str, list[dict[str, object]]],
-    payloads: dict[str, bytes],
+    documents: Mapping[str, Mapping[str, object]],
     schemas: Mapping[str, dict],
 ) -> None:
     entities: list[tuple[str, str]] = []
@@ -257,12 +156,42 @@ def _verify_financial_digest(
             code = "build_identity"
             raise ContractError(code, "build.parquet")
         entities.append((entity_id, as_of))
-    digest = _financial_digest(
-        schemas, manifest["tables"], entities, manifest, payloads
+    digest = financial_digest(
+        schemas, manifest["tables"], entities, manifest, documents
     )
     if digest != manifest["logical_content_digest"]:
         code = "financial_logical_digest"
         raise ContractError(code, "manifest.json")
+
+
+def _read_descriptor(root: Path, descriptor_digest: str) -> dict:
+    return decode_typed_document(
+        read_payload(
+            root,
+            "descriptor.json",
+            descriptor_digest,
+            maximum_bytes=MAXIMUM_PAYLOAD_BYTES,
+        ),
+        descriptor_schema,
+        path="descriptor.json",
+    )
+
+
+def _read_inventory(root: Path, descriptor_digest: str) -> tuple[dict, dict]:
+    descriptor = _read_descriptor(root, descriptor_digest)
+    manifest_path = descriptor["manifest_path"]
+    manifest = decode_typed_document(
+        read_payload(
+            root,
+            manifest_path,
+            descriptor["manifest_digest"],
+            maximum_bytes=MAXIMUM_PAYLOAD_BYTES,
+        ),
+        manifest_schema,
+        path=manifest_path,
+    )
+    validate_descriptor_inventory(descriptor, manifest)
+    return descriptor, manifest
 
 
 def read_snapshot(
@@ -272,27 +201,9 @@ def read_snapshot(
     extra_schemas: Mapping[str, dict] | None = None,
 ) -> PinnedSnapshot:
     """Verify exact pinned inventory, typed tables, and logical publication."""
-    expected_schemas = _schema_resources(extra_schemas or {})
-    descriptor = decode_typed_document(
-        read_payload(
-            root,
-            "descriptor.json",
-            descriptor_digest,
-            maximum_bytes=MAXIMUM_PAYLOAD_BYTES,
-        ),
-        expected_schemas["descriptor_schema"],
-    )
+    expected_schemas = publication_schemas(extra_schemas or {})
+    descriptor, manifest = _read_inventory(root, descriptor_digest)
     manifest_path = descriptor["manifest_path"]
-    manifest = decode_typed_document(
-        read_payload(
-            root,
-            manifest_path,
-            descriptor["manifest_digest"],
-            maximum_bytes=MAXIMUM_PAYLOAD_BYTES,
-        ),
-        expected_schemas["manifest_schema"],
-    )
-    validate_descriptor(descriptor, manifest)
     declared = {entry["path"]: entry for entry in descriptor["payloads"]}
     require_inventory(
         root,
@@ -309,7 +220,8 @@ def read_snapshot(
     _verify_schemas(payloads, manifest, expected_schemas)
     rows = _read_tables(root, descriptor, manifest)
     validate_tables(rows)
-    validate_manifest(manifest, rows)
+    validate_manifest_inventory(manifest, rows)
+    validate_manifest_references(manifest, rows)
     build_digest = descriptor["manifest_digest"]
     schemas = {entry["schema_id"]: entry for entry in manifest["schemas"]}
     if any(
@@ -319,28 +231,83 @@ def read_snapshot(
     ):
         code = "build_manifest_pin"
         raise ContractError(code, "build.parquet")
-    configuration = _read_configuration_and_registries(
-        manifest, rows, payloads, expected_schemas
+
+    def load_resource(reference: dict) -> dict[str, object]:
+        path = reference["path"]
+        return decode_canonical_document(payloads[path], path)
+
+    documents = validate_bound_resources(manifest, rows, load_resource)
+    configuration = documents[manifest["configuration"]["path"]]
+    artifacts = _read_artifacts(manifest, payloads, expected_schemas)
+    documents.update(artifacts)
+    _verify_financial_digest(manifest, rows, documents, expected_schemas)
+    return PinnedSnapshot(
+        descriptor_digest,
+        rows,
+        manifest,
+        configuration,
+        payloads,
+        artifacts.get(OUTCOMES_PATH),
     )
-    _validate_derivation_definitions(manifest, payloads, expected_schemas)
-    _read_artifacts(manifest, payloads, expected_schemas)
-    _validate_artifact_envelopes(manifest, payloads)
-    _verify_financial_digest(manifest, rows, payloads, expected_schemas)
-    return PinnedSnapshot(descriptor_digest, rows, manifest, configuration, payloads)
 
 
-def read_pinned(
-    project_root: Path,
-    descriptor_digest: str,
-    *,
-    extra_schemas: Mapping[str, dict] | None = None,
-) -> PinnedSnapshot:
-    """Read a named immutable generation without selecting mutable current."""
+def _generation_path(project_root: Path, descriptor_digest: str) -> Path:
     require_digest(descriptor_digest)
     if project_root.is_symlink() or (project_root / "generations").is_symlink():
         raise ArtifactIntegrityError(IntegrityCode.SYMLINK, "<generations>")
+    return project_root / "generations" / descriptor_digest
+
+
+def retained_input_digest(manifest: dict) -> str:
+    """Select the single replay input from a validated generation manifest."""
+    pins = [
+        item["digest"]
+        for item in manifest["inputs"]
+        if item["role"] == "retained-input-snapshot" and item["kind"] == "inputs"
+    ]
+    require(len(pins) == 1, "input_selection_required", "manifest.inputs")
+    return pins[0]
+
+
+def read_review_tables(
+    project_root: Path,
+    descriptor_digest: str,
+    input_digest: str,
+    names: frozenset[str],
+) -> dict[str, list[dict[str, object]]]:
+    """Read just the authenticated relations needed for a review operation."""
+    root = _generation_path(project_root, descriptor_digest)
+    descriptor, manifest = _read_inventory(root, descriptor_digest)
+    require(
+        retained_input_digest(manifest) == input_digest,
+        "review_generation_input_lineage",
+        "review",
+    )
+    return _read_tables(root, descriptor, manifest, names)
+
+
+def read_pinned_summary(project_root: Path, descriptor_digest: str) -> PriorSummary:
+    """Authenticate only the prior summary selected for position comparison."""
+    root = _generation_path(project_root, descriptor_digest)
+    descriptor = _read_descriptor(root, descriptor_digest)
+    pins = [
+        item["byte_digest"]
+        for item in descriptor["payloads"]
+        if item["path"] == "summary.json"
+    ]
+    require(len(pins) == 1, "summary_pin_required", "descriptor.json")
+    summary = decode_artifact_document(
+        read_payload(
+            root, "summary.json", pins[0], maximum_bytes=MAXIMUM_PAYLOAD_BYTES
+        ),
+        "summary.json",
+        summary_artifact_schema,
+    )
+    return PriorSummary.from_document(descriptor_digest, summary)
+
+
+def read_pinned(project_root: Path, descriptor_digest: str) -> PinnedSnapshot:
+    """Read a named immutable generation without selecting mutable current."""
     return read_snapshot(
-        project_root / "generations" / descriptor_digest,
-        descriptor_digest,
-        extra_schemas=extra_schemas,
+        _generation_path(project_root, descriptor_digest), descriptor_digest
     )

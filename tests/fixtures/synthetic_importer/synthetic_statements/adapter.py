@@ -129,7 +129,7 @@ def _posted_status(context: ExtractionContext, subject: dict) -> dict:
 
 
 class StatementImporter:
-    contract_version = 1
+    contract_version = 3
     profile = "synthetic-statements"
     profile_version = 1
     maximum_bytes = 16_384
@@ -192,7 +192,7 @@ class StatementImporter:
             )
         )
         return {
-            "schema_version": 1,
+            "schema_version": self.contract_version,
             "source_scope_id": context.source_scope_id,
             "source_blob_digest": context.source_blob_digest,
             "importer_id": context.importer_id,
@@ -209,10 +209,14 @@ class StatementImporter:
                     {
                         "section_id": SECTION,
                         "source_class": "statement",
+                        "input_kind": "bank_statement",
                         "institution": "Synthetic Institution",
                         "source_account_identifier": "SYNTHETIC-ACCOUNT",
                         "stated_currency": "USD",
-                        "account_context": [],
+                        "cash_currencies": ["USD"],
+                        "account_context": [
+                            {"field_name": "account_kind", "text_value": "checking"}
+                        ],
                         "revisions": [
                             {
                                 "relationship": "replaces",

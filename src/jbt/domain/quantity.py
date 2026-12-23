@@ -56,6 +56,26 @@ def negate(value: ExactDecimal) -> ExactDecimal:
     return ExactDecimal(str(-int(value.coefficient)), value.scale, None)
 
 
+def absolute(value: ExactDecimal) -> ExactDecimal:
+    """Return the unsigned magnitude, keeping positive values unchanged."""
+    return negate(value) if value.coefficient.startswith("-") else value
+
+
+def is_positive(value: ExactDecimal) -> bool:
+    """Read the sign of canonical stored units."""
+    return int(value.coefficient) > 0
+
+
+def is_negative(value: ExactDecimal) -> bool:
+    """Read the sign of canonical stored units."""
+    return value.coefficient.startswith("-")
+
+
+def exceeds(left: ExactDecimal, right: ExactDecimal) -> bool:
+    """Compare exact magnitudes without rounding."""
+    return left.rational().subtract(right.rational()).numerator > 0
+
+
 def equal(left: ExactDecimal, right: ExactDecimal) -> bool:
     """Compare numeric values independently of their stated decimal scales."""
     return left.rational().subtract(right.rational()).numerator == 0

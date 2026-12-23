@@ -24,8 +24,6 @@
         "fees_complete": true,
         "broker_lot_id": "LOT-PAST",
         "book_commodity_id": "@USD",
-        "reference": null,
-        "reference_commodity_id": null,
         "evidence": [
           {
             "kind": "source_record",
@@ -105,32 +103,6 @@
       "-50"
     ]
   },
-  "negative_cases": [
-    {
-      "id": "category-as-account",
-      "mutation": "category_as_account",
-      "owner": "entity-foreign-key",
-      "expected": "foreign-key"
-    },
-    {
-      "id": "boundary-account",
-      "mutation": "boundary_account",
-      "owner": "posting-shape",
-      "expected": "boundary-fields"
-    },
-    {
-      "id": "wrong-position-account",
-      "mutation": "wrong_position_account",
-      "owner": "posting-binding",
-      "expected": "position-account"
-    },
-    {
-      "id": "net-hides-gross",
-      "mutation": "gross_same_net",
-      "owner": "assertion-scope",
-      "expected": "gross-mismatch"
-    }
-  ],
   "rows": {
     "statements": [
       {

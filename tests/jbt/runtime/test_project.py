@@ -1,14 +1,15 @@
 import pytest
 
 from jbt.contracts.primitives import ContractError
-from jbt.domain.canonical import encode_json
-from jbt.runtime.project import objects, read_project
+from jbt.domain.rules import Operator
+from jbt.runtime.declarations import RuleDeclaration
+from jbt.runtime.project import read_project
 
 
 def test_decode_existing_declarations_without_cash_input_language(
     project_document: dict,
 ) -> None:
-    project = read_project(encode_json(project_document, integer_strings=False))
+    project = read_project(project_document)
     assert project.entity.value == "invented-owner"
     assert project.sources[0].accession_id == project_document["sources"][0]
     assert (
@@ -25,7 +26,7 @@ def test_reject_unknown_project_contract(
 ) -> None:
     project_document[field] = value
     with pytest.raises(ContractError, match="project_schema"):
-        read_project(encode_json(project_document, integer_strings=False))
+        read_project(project_document)
 
 
 def test_decode_literal_contains_rule(
@@ -37,9 +38,9 @@ def test_decode_literal_contains_rule(
         if d["payload"]["kind"] == "rule"
     )
     rule["matches"][0]["operator"] = "contains"
-    project = read_project(encode_json(project_document, integer_strings=False))
-    rule_document = next(d for d in project.declarations if d.kind == "rule").decode()
-    assert objects(rule_document["matches"], "matches")[0]["operator"] == "contains"
+    project = read_project(project_document)
+    declared = project.of(RuleDeclaration)[0]
+    assert declared.matches[0].operator == Operator.CONTAINS
 
 
 @pytest.mark.parametrize(
@@ -68,17 +69,17 @@ def test_source_rule_types_come_from_manifest_registration(
     )
     rule["matches"] = [{"field": field, "operator": operator, "value": value}]
     with pytest.raises(ContractError, match=code):
-        read_project(encode_json(project_document, integer_strings=False))
+        read_project(project_document)
 
 
 def test_declaration_revisions_change_with_values(project_document: dict) -> None:
-    first = read_project(encode_json(project_document, integer_strings=False))
+    first = read_project(project_document)
     next(
         d["payload"]
         for d in project_document["declarations"]
         if d["payload"]["kind"] == "account"
     )["institution"] = "Renamed invented bank"
-    second = read_project(encode_json(project_document, integer_strings=False))
+    second = read_project(project_document)
     before = next(d for d in first.declarations if d.kind == "account")
     after = next(d for d in second.declarations if d.kind == "account")
     assert before.key == after.key
@@ -97,4 +98,4 @@ def test_opening_precision_fails_at_project_boundary(project_document: dict) -> 
         "source_scale": 1,
     }
     with pytest.raises(ContractError, match="decimal_source_scale"):
-        read_project(encode_json(project_document, integer_strings=False))
+        read_project(project_document)

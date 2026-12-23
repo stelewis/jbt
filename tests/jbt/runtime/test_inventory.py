@@ -10,7 +10,7 @@ import pytest
 from tests.integration.conformance.reader import check_assertions
 from tests.jbt.artifacts.snapshot_inputs import validate_projection
 from tests.jbt.model.test_links import _decision, _transfer
-from tests.jbt.model.test_quantity import history, run, source
+from tests.jbt.model.test_resolution import history, run, source
 
 from jbt.domain.canonical import encode_json
 from jbt.domain.decisions import (
@@ -26,12 +26,15 @@ from jbt.domain.inventory import MeasurementKind
 from jbt.domain.journal import JournalEntry, JournalOperation, encode_entry
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import LegKind
-from jbt.model.booking import book
-from jbt.model.corrections import Decision, fold, targets
+from jbt.model.booking.engine import book
+from jbt.model.corrections import fold
+from jbt.model.enrichment import resolve
+from jbt.model.findings import FindingCode
 from jbt.model.links import fold as link_fold
-from jbt.model.quantity import FindingCode, resolve
+from jbt.model.review import Decision, targets
 from jbt.runtime.inventory import commutativity_results
-from jbt.runtime.resolution import prepare, project_resolution
+from jbt.runtime.projection import project_resolution
+from jbt.runtime.resolution import prepare
 
 BASELINE = Path(__file__).with_name("fixtures_synthetic") / "cash-booking-before.json"
 CASES = ("bank", "card", "categorized", "split", "fx", "transfer")

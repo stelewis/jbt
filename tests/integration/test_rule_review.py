@@ -2,10 +2,10 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
-from tests.jbt.model.test_quantity import history, source
+from tests.jbt.model.test_resolution import history, source
 
-from jbt.artifacts.attempt import read_target
-from jbt.contracts.schemas import model_artifact_schema, validate_document
+from jbt.artifacts.attempt import AttemptFailure, AttemptReport
+from jbt.contracts.values import document, objects, text
 from jbt.domain.canonical import encode_json
 from jbt.domain.decisions import LegReviewRef, ReviewBasisRef, SplitBody, SplitChild
 from jbt.domain.ids import RecordId, RecordKind, SemanticKey
@@ -19,11 +19,11 @@ from jbt.domain.journal import (
     select_journal,
 )
 from jbt.domain.numbers import ExactDecimal
-from jbt.model.corrections import Decision
-from jbt.runtime import decisions
-from jbt.runtime.build import _model_payload
-from jbt.runtime.project import document, objects, read_project
-from jbt.runtime.resolution import ExtractInput
+from jbt.model.review import Decision
+from jbt.runtime.interpretation import interpret, rule_evidence
+from jbt.runtime.project import ExtractInput, read_project
+from jbt.runtime.review import retained as retained_review
+from jbt.runtime.review import view
 
 pytestmark = pytest.mark.integration
 
@@ -143,35 +143,37 @@ def test_typed_bank_rules_project_one_fold_into_report_provenance_and_show(
                 },
             }
         )
-    project = read_project(encode_json(value, integer_strings=False))
+    project = read_project(value)
     inputs = tuple(
-        ExtractInput(selection, encoded)
+        ExtractInput.from_bytes(selection, encoded)
         for selection, encoded in zip(project.sources, retained, strict=True)
     )
-    model = json.loads(
-        _model_payload(
-            project, inputs, (), JournalSelection(JournalHead(0, None), (), (), ()), ()
-        )
+    model = interpret(
+        project, inputs, (), JournalSelection(JournalHead(0, None), (), (), (), ()), ()
     )
-    validate_document(model, model_artifact_schema())
     matched = [
-        evaluation for evaluation in model["review"]["rules"] if evaluation["matched"]
+        evaluation
+        for evaluation in rule_evidence(model.book.resolution)
+        if evaluation["matched"]
     ]
     assert [evaluation["rule_key"] for evaluation in matched] == ["first", "second"]
-    txn_id = matched[0]["txn_id"]
+    txn_id = text(matched[0]["txn_id"], "transaction")
     transaction = next(
-        row for row in model["tables"]["transactions"] if row["txn_id"] == txn_id
+        row for row in model.tables["transactions"] if row["txn_id"] == txn_id
     )
     assert (transaction["payee"], transaction["tags"]) == ("Enriched", ["a", "b"])
-    assert [result["outcome"] for result in matched[1]["assignments"]] == [
+    assert [
+        result["outcome"]
+        for result in objects(matched[1]["assignments"], "assignments")
+    ] == [
         "shadowed",
         "shadowed",
         "applied",
     ]
-    revisions = {item.key: item.revision for item in project.declarations}
+    revisions = {item.key: item.revision.value for item in project.declarations}
     tags = [
         row
-        for row in model["tables"]["provenance"]
+        for row in model.tables["provenance"]
         if row["record_kind"] == "transactions"
         and row["record_id"] == json.dumps([txn_id], separators=(",", ":"))
         and row["field_name"] == "tags"
@@ -182,14 +184,26 @@ def test_typed_bank_rules_project_one_fold_into_report_provenance_and_show(
     }
     assert all(row["value_origin"] == "rule" for row in tags)
     monkeypatch.setattr(
-        decisions,
-        "report",
-        lambda *_args: {
-            "model": model,
-        },
+        retained_review,
+        "read_report",
+        lambda *_args: AttemptReport(
+            "a" * 64,
+            "b" * 64,
+            None,
+            (),
+            [],
+            "c" * 64,
+            None,
+            AttemptFailure("blocked", "review"),
+        ),
     )
-    monkeypatch.setattr(decisions, "_review_journal", lambda *_args: [])
-    shown = decisions.show(tmp_path, attempt="a" * 64, identifier=txn_id)
+    monkeypatch.setattr(
+        retained_review,
+        "read_evidence",
+        lambda *_args: model.review_document(provisional=True),
+    )
+    monkeypatch.setattr(view, "selected_journal", lambda *_args: {"headers": []})
+    shown = view.show(tmp_path, attempt="a" * 64, identifier=txn_id)
     assert document(shown["review"])["rules"] == matched
     assert {"source.status", "source.synthetic.amount", "source.synthetic.date"} <= {
         row["field_name"] for row in objects(shown["observations"], "observations")
@@ -200,13 +214,12 @@ def test_typed_bank_rules_project_one_fold_into_report_provenance_and_show(
         "first",
         "second",
     }
-    parent = matched[0]["posting_id"]
-    target = read_target(
-        next(
-            target
-            for target in model["review"]["tail"]
-            if target["table"] == "review_legs" and target["key"] == [parent]
-        )
+    parent = text(matched[0]["posting_id"], "posting")
+    target = next(
+        target
+        for target in model.tail
+        if target.reference.table.value == "review_legs"
+        and target.reference.key == (parent,)
     )
     entry = JournalEntry(
         1,
@@ -229,31 +242,27 @@ def test_typed_bank_rules_project_one_fold_into_report_provenance_and_show(
             SplitChild(SemanticKey("second"), ExactDecimal.parse("3")),
         ),
     )
-    model = json.loads(
-        _model_payload(
-            project,
-            inputs,
-            (Decision(entry, body, target),),
-            select_journal(
-                (entry,),
-                head=JournalHead(1, entry_digest(entry)),
-                retained_heads=(),
-            ),
-            (),
-        )
+    model = interpret(
+        project,
+        inputs,
+        (Decision(entry, body, target),),
+        select_journal(
+            (entry,),
+            head=JournalHead(1, entry_digest(entry)),
+        ),
+        (),
     )
-    validate_document(model, model_artifact_schema())
     children = [
         row
-        for row in model["tables"]["postings"]
+        for row in model.tables["postings"]
         if row["txn_id"] == txn_id and row["leg_kind"] == "boundary"
     ]
     assert {row["amount_coefficient"] for row in children} == {"2", "3"}
-    child_ids = sorted(row["posting_id"] for row in children)
+    child_ids = sorted(text(row["posting_id"], "posting") for row in children)
     for child in children:
         assert child["category_id"] == "expense"
-        shown = decisions.show(
-            tmp_path, attempt="a" * 64, identifier=child["posting_id"]
+        shown = view.show(
+            tmp_path, attempt="a" * 64, identifier=text(child["posting_id"], "posting")
         )
         evaluations = objects(document(shown["review"])["rules"], "rules")
         assert [evaluation["rule_key"] for evaluation in evaluations] == [

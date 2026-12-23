@@ -6,19 +6,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 import pytest
+from tests.integration.conformance.corpus import load_case
 
 from jbt.contracts.primitives import ContractError
-from jbt.contracts.validation import (
-    _action_applications,
-    _action_effects,
-    _economic_identities,
-    _evidence,
-    _intervals,
-    _positions_and_lineage,
-    _statements,
-    validate_link_members,
-    validate_tables,
+from jbt.contracts.tables.actions import (
+    validate_action_applications,
+    validate_action_effects,
 )
+from jbt.contracts.tables.assertions import validate_statements
+from jbt.contracts.tables.evidence import validate_evidence
+from jbt.contracts.tables.identities import validate_identities
+from jbt.contracts.tables.links import validate_link_members
+from jbt.contracts.tables.positions import validate_positions
+from jbt.contracts.tables.snapshot import Snapshot
+from jbt.contracts.tables.temporal import validate_intervals
+from jbt.contracts.validation import validate_tables
 from jbt.domain.identity import AcquiredAnchor, AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, SemanticKey
 
@@ -39,8 +41,6 @@ TABLE_NAMES = [
     "disposals",
     "fee_allocations",
     "inventory_fee_changes",
-    "reference_changes",
-    "reference_settlements",
     "assertion_scopes",
     "balance_assertions",
     "balances",
@@ -64,38 +64,6 @@ TABLE_NAMES = [
     "provenance",
     "build",
 ]
-
-
-@pytest.mark.parametrize("decision_kind", ["transfer", "link"])
-def test_link_stage_decisions_can_evidence_corrections(decision_kind: str) -> None:
-    tables = {
-        "observations": [],
-        "provenance": [
-            {
-                "entity_id": "owner",
-                "record_kind": "postings",
-                "record_id": '["source-leg"]',
-                "field_name": "position_id",
-                "value_origin": "correction",
-                "evidence_kind": "declaration",
-                "evidence_id": "reviewed",
-            }
-        ],
-    }
-    indexes = {
-        "postings": {("owner", "source-leg"): {}},
-        "declarations": {("owner", "reviewed"): {"declaration_kind": decision_kind}},
-    }
-    specs = {
-        "postings": {
-            "primary_key": ["entity_id", "posting_id"],
-            "logical_fields": ["position_id"],
-        }
-    }
-    _evidence(tables, indexes, specs)
-    indexes["declarations"][("owner", "reviewed")]["declaration_kind"] = "category"
-    with pytest.raises(ContractError, match="correction_evidence"):
-        _evidence(tables, indexes, specs)
 
 
 @pytest.fixture
@@ -186,46 +154,6 @@ def snapshot() -> dict:
 
 def test_complete_empty_tables_and_required_nulls_are_valid(snapshot: dict) -> None:
     validate_tables(snapshot)
-
-
-@pytest.mark.parametrize(
-    ("importer_id", "declaration_id", "has_source", "error"),
-    [
-        ("external-statements", None, True, None),
-        ("external-statements", None, False, "acquired_statement_evidence"),
-        (None, None, True, "authored_statement"),
-        (None, "authored-period", False, None),
-    ],
-)
-def test_statements_require_evidence_for_their_acquired_or_authored_origin(
-    importer_id: str | None,
-    declaration_id: str | None,
-    *,
-    has_source: bool,
-    error: str | None,
-) -> None:
-    tables = {
-        "statements": [
-            {
-                "entity_id": "owner",
-                "statement_id": "period",
-                "source_class": "statement",
-                "period_start": "2026-01-01",
-                "period_end": "2026-01-31",
-                "importer_id": importer_id,
-                "declaration_id": declaration_id,
-            }
-        ],
-        "statement_coverage": [],
-        "source_records": [{"entity_id": "owner", "statement_id": "period"}]
-        if has_source
-        else [],
-    }
-    if error is None:
-        _statements(tables)
-    else:
-        with pytest.raises(ContractError, match=error):
-            _statements(tables)
 
 
 def test_descriptive_physical_rows_are_exact(snapshot: dict) -> None:
@@ -347,109 +275,6 @@ def test_posted_date_and_time_cannot_disagree(snapshot: dict) -> None:
     timestamp["timestamp_offset_minutes"] = 0
     with pytest.raises(ContractError, match="date_only_time"):
         validate_tables(snapshot)
-
-
-def test_authored_economic_identity_uses_stable_key_not_revision_id() -> None:
-    entity = EntityId("e")
-    canonical = event_id(
-        entity,
-        Occurrence(
-            AuthoredAnchor(SemanticKey("reviewed-key")),
-            SemanticKey("economic-component"),
-        ),
-    )
-    row = {
-        "entity_id": "e",
-        "record_kind": "transaction",
-        "record_id": canonical.value,
-        "anchor_kind": "declaration",
-        "anchor_id": "reviewed-key",
-        "event_key": "economic-component",
-        "identity_state": "active",
-        "decision_declaration_id": None,
-    }
-    tables = {
-        "economic_identities": [row],
-        "declarations": [{"entity_id": "e", "declaration_key": "reviewed-key"}],
-    }
-    indexes = {"transactions": {("e", canonical.value): {"event_state": "recognized"}}}
-    _economic_identities(tables, indexes)
-    wrong = {**row, "record_id": "f" * 64}
-    indexes["transactions"][("e", wrong["record_id"])] = {"event_state": "recognized"}
-    with pytest.raises(ContractError, match="economic_identity_canonical"):
-        _economic_identities({**tables, "economic_identities": [wrong]}, indexes)
-
-
-@pytest.mark.parametrize(
-    ("case_id", "table", "kind", "field"),
-    [
-        ("cash", "positions", "position", "position_id"),
-        ("pools", "inventory_pools", "pool", "pool_id"),
-    ],
-)
-def test_authored_position_and_pool_ids_match_payload_not_declaration_key(
-    case_id: str, table: str, kind: str, field: str
-) -> None:
-    from tests.integration.conformance.corpus import load_case  # noqa: PLC0415
-
-    case = load_case(case_id)
-    row = deepcopy(case.tables[table][0])
-    declaration = deepcopy(
-        next(
-            item
-            for item in case.tables["declarations"]
-            if item["declaration_id"] == row["declaration_id"]
-        )
-    )
-    declaration["declaration_key"] = "unrelated-authored-key"
-    row[field] = f"explicit-{kind}-id"
-    payload_json = declaration["payload_json"]
-    assert isinstance(payload_json, str)
-    payload = json.loads(payload_json)
-    payload[field] = row[field]
-    declaration["payload_json"] = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    )
-    positions = (
-        [row]
-        if table == "positions"
-        else [
-            deepcopy(
-                next(
-                    item
-                    for item in case.tables["positions"]
-                    if item["position_id"] == row["position_id"]
-                )
-            )
-        ]
-    )
-    declarations = [declaration]
-    if table == "inventory_pools":
-        declarations.append(
-            next(
-                item
-                for item in case.tables["declarations"]
-                if item["declaration_id"] == positions[0]["declaration_id"]
-            )
-        )
-    tables = {
-        "positions": positions,
-        "inventory_pools": [row] if table == "inventory_pools" else [],
-        "lots": [],
-        "opening_lots": [],
-    }
-    indexes = {
-        "declarations": {
-            (item["entity_id"], item["declaration_id"]): item for item in declarations
-        },
-        "positions": {
-            (item["entity_id"], item["position_id"]): item for item in positions
-        },
-    }
-    _positions_and_lineage(tables, indexes)
-    row[field] = "different-authored-id"
-    with pytest.raises(ContractError, match=f"{kind}_identity"):
-        _positions_and_lineage(tables, indexes)
 
 
 @pytest.fixture
@@ -580,15 +405,21 @@ def test_one_occurrence_component_cannot_support_two_events(
         validate_tables(keyed_snapshot)
 
 
-def test_declaration_interval_allows_unbounded_start_with_finite_end() -> None:
-    row = {"valid_from": None, "valid_to": "2026-02-01"}
-    tables = {"declarations": [row], "accounts": []}
-    _intervals(tables)
-    row["valid_from"] = "2026-01-01"
-    _intervals(tables)
-    row["valid_from"] = "2026-02-01"
-    with pytest.raises(ContractError, match="validity_interval"):
-        _intervals(tables)
+def test_basis_application_cannot_target_a_whole_allocation() -> None:
+    application = {
+        "entity_id": "e",
+        "effect_id": "basis",
+        "target_kind": "inventory_allocation",
+        "target_id": "multi-output",
+    }
+    indexes = {
+        "corporate_action_effects": {
+            ("e", "basis"): {"effect_kind": "basis"},
+        }
+    }
+    snapshot = Snapshot({"action_applications": [application]}, indexes)
+    with pytest.raises(ContractError, match="action_application_target"):
+        validate_action_applications(snapshot, {})
 
 
 def test_redenomination_requires_explicit_different_commodity_units_effect() -> None:
@@ -616,51 +447,133 @@ def test_redenomination_requires_explicit_different_commodity_units_effect() -> 
         "basis_commodity_id": None,
         "symbol_id": None,
     }
-    tables = {
-        "corporate_actions": [action],
-        "corporate_action_effects": [effect],
-        "commodity_symbols": [],
-    }
-    _action_effects(tables)
+
+    def validate(*effects: dict) -> None:
+        tables = {
+            "corporate_actions": [action],
+            "corporate_action_effects": list(effects),
+        }
+        validate_action_effects(Snapshot(tables, {}))
+
+    validate(effect)
     for changed in (
         {"resulting_commodity_id": "old"},
         {"input_commodity_id": "other"},
     ):
         with pytest.raises(ContractError, match="redenomination_units_effect"):
-            _action_effects(
-                {**tables, "corporate_action_effects": [{**effect, **changed}]}
-            )
+            validate({**effect, **changed})
     with pytest.raises(ContractError, match="effect_ratio"):
-        _action_effects(
-            {
-                **tables,
-                "corporate_action_effects": [
-                    {**effect, "ratio_denominator_coefficient": "0"}
-                ],
-            }
-        )
+        validate({**effect, "ratio_denominator_coefficient": "0"})
     with pytest.raises(ContractError, match="redenomination_units_effect"):
-        _action_effects({**tables, "corporate_action_effects": []})
-
-
-def test_basis_application_cannot_target_a_whole_allocation() -> None:
-    application = {
-        "entity_id": "e",
-        "effect_id": "basis",
-        "target_kind": "inventory_allocation",
-        "target_id": "multi-output",
-    }
-    indexes = {
-        "corporate_action_effects": {
-            ("e", "basis"): {"effect_kind": "basis"},
-        }
-    }
-    with pytest.raises(ContractError, match="action_application_target"):
-        _action_applications({"action_applications": [application]}, indexes, {})
+        validate()
 
 
 @pytest.mark.parametrize(
-    ("kind", "members", "terms"),
+    ("importer_id", "declaration_id", "has_source", "error"),
+    [
+        ("external-statements", None, True, None),
+        ("external-statements", None, False, "acquired_statement_evidence"),
+        (None, None, True, "authored_statement"),
+        (None, "authored-period", False, None),
+    ],
+)
+def test_statements_require_evidence_for_their_acquired_or_authored_origin(
+    importer_id: str | None,
+    declaration_id: str | None,
+    *,
+    has_source: bool,
+    error: str | None,
+) -> None:
+    tables = {
+        "statements": [
+            {
+                "entity_id": "owner",
+                "statement_id": "period",
+                "source_class": "statement",
+                "period_start": "2026-01-01",
+                "period_end": "2026-01-31",
+                "importer_id": importer_id,
+                "declaration_id": declaration_id,
+            }
+        ],
+        "statement_coverage": [],
+        "source_records": [{"entity_id": "owner", "statement_id": "period"}]
+        if has_source
+        else [],
+    }
+    if error is None:
+        validate_statements(Snapshot(tables, {}))
+    else:
+        with pytest.raises(ContractError, match=error):
+            validate_statements(Snapshot(tables, {}))
+
+
+@pytest.mark.parametrize("decision_kind", ["transfer", "link"])
+def test_link_stage_decisions_can_evidence_corrections(decision_kind: str) -> None:
+    tables = {
+        "observations": [],
+        "provenance": [
+            {
+                "entity_id": "owner",
+                "record_kind": "postings",
+                "record_id": '["source-leg"]',
+                "field_name": "position_id",
+                "value_origin": "correction",
+                "evidence_kind": "declaration",
+                "evidence_id": "reviewed",
+            }
+        ],
+    }
+    indexes = {
+        "postings": {("owner", "source-leg"): {}},
+        "declarations": {("owner", "reviewed"): {"declaration_kind": decision_kind}},
+    }
+    specs = {
+        "postings": {
+            "primary_key": ["entity_id", "posting_id"],
+            "logical_fields": ["position_id"],
+        }
+    }
+    validate_evidence(Snapshot(tables, indexes), specs)
+    indexes["declarations"][("owner", "reviewed")]["declaration_kind"] = "category"
+    with pytest.raises(ContractError, match="correction_evidence"):
+        validate_evidence(Snapshot(tables, indexes), specs)
+
+
+def test_authored_economic_identity_uses_stable_key_not_revision_id() -> None:
+    canonical = event_id(
+        EntityId("e"),
+        Occurrence(
+            AuthoredAnchor(SemanticKey("reviewed-key")),
+            SemanticKey("economic-component"),
+        ),
+    )
+    row = {
+        "entity_id": "e",
+        "record_kind": "transaction",
+        "record_id": canonical.value,
+        "anchor_kind": "declaration",
+        "anchor_id": "reviewed-key",
+        "event_key": "economic-component",
+        "identity_state": "active",
+        "decision_declaration_id": None,
+    }
+    declarations = [{"entity_id": "e", "declaration_key": "reviewed-key"}]
+    indexes = {"transactions": {("e", canonical.value): {"event_state": "recognized"}}}
+
+    def validate(identity: dict) -> None:
+        tables = {"economic_identities": [identity], "declarations": declarations}
+        validate_identities(Snapshot(tables, indexes))
+
+    validate(row)
+    wrong = {**row, "record_id": "f" * 64}
+    indexes["transactions"][("e", wrong["record_id"])] = {"event_state": "recognized"}
+    with pytest.raises(ContractError, match="economic_identity_canonical"):
+        validate(wrong)
+
+
+@pytest.mark.parametrize(
+    ("kind", "members"),
     [
         (
             "transfer",
@@ -668,15 +581,6 @@ def test_basis_application_cannot_target_a_whole_allocation() -> None:
                 {"role": "outgoing", "kind": "posting", "id": "a"},
                 {"role": "incoming", "kind": "posting", "id": "b"},
             ],
-            None,
-        ),
-        (
-            "complete_set",
-            [
-                {"role": "outcome", "kind": "commodity", "id": "a"},
-                {"role": "outcome", "kind": "commodity", "id": "b"},
-            ],
-            "terms",
         ),
         (
             "lifecycle",
@@ -684,11 +588,91 @@ def test_basis_application_cannot_target_a_whole_allocation() -> None:
                 {"role": "predecessor", "kind": "transaction", "id": "failed"},
                 {"role": "fee", "kind": "posting", "id": "fee"},
             ],
-            None,
         ),
     ],
 )
-def test_closed_link_roles(kind: str, members: list[dict], terms: str | None) -> None:
-    validate_link_members(kind, members, terms)
+def test_closed_link_roles(kind: str, members: list[dict]) -> None:
+    validate_link_members(kind, members)
     with pytest.raises(ContractError):
-        validate_link_members(kind, members[:1], terms)
+        validate_link_members(kind, members[:1])
+
+
+@pytest.mark.parametrize(
+    ("case_id", "table", "kind", "field"),
+    [
+        ("cash", "positions", "position", "position_id"),
+        ("pools", "inventory_pools", "pool", "pool_id"),
+    ],
+)
+def test_authored_position_and_pool_ids_match_payload_not_declaration_key(
+    case_id: str, table: str, kind: str, field: str
+) -> None:
+    case = load_case(case_id)
+    row = deepcopy(case.tables[table][0])
+    declaration = deepcopy(
+        next(
+            item
+            for item in case.tables["declarations"]
+            if item["declaration_id"] == row["declaration_id"]
+        )
+    )
+    declaration["declaration_key"] = "unrelated-authored-key"
+    row[field] = f"explicit-{kind}-id"
+    payload_json = declaration["payload_json"]
+    assert isinstance(payload_json, str)
+    payload = json.loads(payload_json)
+    payload[field] = row[field]
+    declaration["payload_json"] = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    positions = (
+        [row]
+        if table == "positions"
+        else [
+            deepcopy(
+                next(
+                    item
+                    for item in case.tables["positions"]
+                    if item["position_id"] == row["position_id"]
+                )
+            )
+        ]
+    )
+    declarations = [declaration]
+    if table == "inventory_pools":
+        declarations.append(
+            next(
+                item
+                for item in case.tables["declarations"]
+                if item["declaration_id"] == positions[0]["declaration_id"]
+            )
+        )
+    tables = {
+        "positions": positions,
+        "inventory_pools": [row] if table == "inventory_pools" else [],
+        "lots": [],
+        "opening_lots": [],
+    }
+    indexes = {
+        "declarations": {
+            (item["entity_id"], item["declaration_id"]): item for item in declarations
+        },
+        "positions": {
+            (item["entity_id"], item["position_id"]): item for item in positions
+        },
+    }
+    validate_positions(Snapshot(tables, indexes))
+    row[field] = "different-authored-id"
+    with pytest.raises(ContractError, match=f"{kind}_identity"):
+        validate_positions(Snapshot(tables, indexes))
+
+
+def test_declaration_interval_allows_unbounded_start_with_finite_end() -> None:
+    row = {"valid_from": None, "valid_to": "2026-02-01"}
+    snapshot = Snapshot({"declarations": [row], "accounts": []}, {})
+    validate_intervals(snapshot)
+    row["valid_from"] = "2026-01-01"
+    validate_intervals(snapshot)
+    row["valid_from"] = "2026-02-01"
+    with pytest.raises(ContractError, match="validity_interval"):
+        validate_intervals(snapshot)

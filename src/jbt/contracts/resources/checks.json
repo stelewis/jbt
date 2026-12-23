@@ -168,23 +168,6 @@
       "implementation": "validate_tables"
     },
     {
-      "name": "reference_continuity",
-      "owner": "publication",
-      "tables": [
-        "reference_changes"
-      ],
-      "implementation": "validate_tables"
-    },
-    {
-      "name": "reference_settlement_attribution",
-      "owner": "publication",
-      "tables": [
-        "reference_settlements",
-        "postings"
-      ],
-      "implementation": "validate_tables"
-    },
-    {
       "name": "assertion_scope_and_grain",
       "owner": "publication",
       "tables": [
@@ -262,14 +245,6 @@
     },
     {
       "name": "typed_assignment_permissions",
-      "owner": "publication",
-      "tables": [
-        "declarations"
-      ],
-      "implementation": "validate_declaration"
-    },
-    {
-      "name": "contract_terms_combinations",
       "owner": "publication",
       "tables": [
         "declarations"
@@ -407,16 +382,6 @@
         "corporate_action_effects",
         "action_applications",
         "inventory_changes"
-      ],
-      "implementation": null
-    },
-    {
-      "name": "contract_settlement_formula",
-      "owner": "domain",
-      "tables": [
-        "declarations",
-        "reference_changes",
-        "reference_settlements"
       ],
       "implementation": null
     },

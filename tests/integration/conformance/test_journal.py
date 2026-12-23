@@ -99,13 +99,11 @@ def _observe(
     entries: list[bytes],
     *,
     selected: int | None = None,
-    retained_heads: tuple[bytes, ...] = (),
 ) -> JournalObservation:
     return read_journal(
         entries,
         _head(entries if selected is None else entries[:selected]),
         bodies=_bodies(),
-        retained_heads=retained_heads,
     )
 
 
@@ -194,7 +192,6 @@ def test_historical_head_selects_prefix_and_exposes_unapplied_suffix() -> None:
     result = _observe(
         entries,
         selected=2,
-        retained_heads=(_head([]), _head(entries[:1]), _head(entries[:2])),
     )
     assert _positions(result) == [(1, 1), (2, 2)]
     assert [entry.sequence for entry in result.selected] == [1, 2]
@@ -209,26 +206,13 @@ def test_unselected_retraction_does_not_disable_selected_decision() -> None:
     assert _observe(entries, selected=0).selected == ()
 
 
-def test_matching_retained_heads_and_empty_journal() -> None:
-    entries = _history()
-    assert _positions(
-        _observe(entries, retained_heads=tuple(_head(entries[:n]) for n in range(7)))
-    ) == [(1, 4), (6, 6)]
+def test_empty_journal() -> None:
     empty = _observe([])
     assert empty.selected == empty.active == empty.unselected == ()
     assert empty.head.entry_digest is None
 
 
-def test_valid_shorter_chain_and_head_cannot_rollback_retained_commit() -> None:
-    entries = _history()
-    assert _positions(_observe(entries[:2])) == [(1, 1), (2, 2)]
-    with pytest.raises(ReaderError, match="rollback"):
-        _observe(entries[:2], retained_heads=(_head(entries),))
-    with pytest.raises(ReaderError, match="rollback"):
-        _observe(entries, selected=2, retained_heads=(_head(entries[:3]),))
-
-
-@pytest.mark.parametrize("head_kind", ["missing", "wrong", "retained-wrong"])
+@pytest.mark.parametrize("head_kind", ["missing", "wrong"])
 def test_head_must_name_exact_retained_entry(head_kind: str) -> None:
     entries = _history()
     value = json.loads(_head(entries))
@@ -240,9 +224,8 @@ def test_head_must_name_exact_retained_entry(head_kind: str) -> None:
     with pytest.raises(ReaderError, match="head"):
         read_journal(
             entries,
-            _head(entries) if head_kind == "retained-wrong" else bad,
+            bad,
             bodies=_bodies(),
-            retained_heads=(bad,) if head_kind == "retained-wrong" else (),
         )
 
 
@@ -582,7 +565,6 @@ def test_public_producer_selected_order_matches_independent_oracle(
     result = select_journal(
         producer_entries,
         head=JournalHead(independent.head.sequence, independent.head.entry_digest),
-        retained_heads=(),
     )
     assert [
         (decision.logical_position, decision.entry.sequence)

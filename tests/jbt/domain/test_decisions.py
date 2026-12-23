@@ -3,31 +3,32 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from jbt.domain.decisions import (
-    AssignBody,
+from jbt.domain.assignments import (
     AssignmentDateRole,
-    DecisionError,
-    DocumentLinkBody,
     EventDateAssignment,
     EventReviewAssignment,
-    EventReviewRef,
     EventStateAssignment,
     EventTagsAssignment,
     EventTextAssignment,
     EventTextField,
     LegCategoryAssignment,
     LegDateAssignment,
+    assignment_field,
+)
+from jbt.domain.decisions import (
+    AssignBody,
+    DocumentLinkBody,
+    EventReviewRef,
     LegReviewRef,
     LifecycleLinkBody,
     ReviewBasisRef,
     SplitBody,
     SplitChild,
     TransferBody,
-    assignment_field,
     decision_kind,
     structural_references,
 )
-from jbt.domain.errors import IdentityError
+from jbt.domain.errors import DecisionError, IdentityError
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 from jbt.domain.journal import DecisionKind
 from jbt.domain.numbers import ExactDecimal

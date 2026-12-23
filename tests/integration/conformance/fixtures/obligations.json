@@ -29,20 +29,6 @@
     "new_borrowing_net": "0",
     "missing_allocation": null
   },
-  "negative_cases": [
-    {
-      "id": "gross-payment-as-interest",
-      "mutation": "gross_as_interest",
-      "owner": "cash-flow-policy",
-      "expected": "principal-not-expense"
-    },
-    {
-      "id": "collapse-counterparties",
-      "mutation": "same_relationship",
-      "owner": "position-identity",
-      "expected": "distinct-counterparties"
-    }
-  ],
   "events": [
     {
       "id": "mortgage-opening",

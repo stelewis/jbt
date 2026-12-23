@@ -3,32 +3,37 @@ from typing import TYPE_CHECKING
 import pytest
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
-from jbt.contracts import schemas
+from jbt.contracts.schemas import engine
+from jbt.contracts.schemas.declarations import declaration_schema
+from jbt.contracts.schemas.engine import (
+    check_schema,
+    validate_document,
+    validate_extraction_shape,
+)
+from jbt.contracts.schemas.extraction import extraction_schema
+from jbt.contracts.schemas.fragments import isolated
+from jbt.contracts.schemas.journal import (
+    decision_body_schema,
+    journal_entry_schema,
+    journal_head_schema,
+)
+from jbt.contracts.schemas.project import configuration_schema, registry_schema
+from jbt.contracts.schemas.publication import (
+    checks_artifact_schema,
+    derivation_definitions_schema,
+    descriptor_schema,
+    execution_record_schema,
+    manifest_schema,
+    summary_artifact_schema,
+)
+from jbt.contracts.schemas.review import (
+    outcomes_artifact_schema,
+    review_artifact_schema,
+    review_report_schema,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-from jbt.contracts.schemas import (
-    _isolated_schema,
-    broker_match_schema,
-    checks_artifact_schema,
-    configuration_schema,
-    decision_body_schema,
-    declaration_schema,
-    derivation_definitions_schema,
-    descriptor_schema,
-    envelope_schema,
-    execution_record_schema,
-    extraction_schema,
-    journal_entry_schema,
-    journal_head_schema,
-    manifest_schema,
-    model_artifact_schema,
-    registry_schema,
-    review_report_schema,
-    summary_artifact_schema,
-    validate_document,
-)
 
 
 @pytest.mark.parametrize(
@@ -40,22 +45,21 @@ from jbt.contracts.schemas import (
         journal_head_schema,
         registry_schema,
         configuration_schema,
-        broker_match_schema,
         extraction_schema,
         manifest_schema,
         descriptor_schema,
-        envelope_schema,
         execution_record_schema,
         derivation_definitions_schema,
         checks_artifact_schema,
-        model_artifact_schema,
+        outcomes_artifact_schema,
+        review_artifact_schema,
         review_report_schema,
         summary_artifact_schema,
     ],
 )
 def test_documents_are_valid_draft_202012_schemas(factory: Callable[[], dict]) -> None:
     schema = factory()
-    Draft202012Validator.check_schema(schema)
+    check_schema(schema)
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     fresh = factory()
     assert fresh is not schema
@@ -68,7 +72,7 @@ def test_documents_are_valid_draft_202012_schemas(factory: Callable[[], dict]) -
 def test_schema_construction_is_cached_without_sharing_mutable_documents() -> None:
     calls = []
 
-    @_isolated_schema
+    @isolated
     def factory() -> dict:
         calls.append(True)
         return {"properties": {"value": {"enum": ["original"]}}}
@@ -79,196 +83,16 @@ def test_schema_construction_is_cached_without_sharing_mutable_documents() -> No
     assert calls == [True]
 
 
-@pytest.fixture
-def execution_record() -> dict:
-    return {
-        "schema_version": 1,
-        "producer": {
-            "kind": "release",
-            "name": "jbt",
-            "version": "0.1.0a1",
-            "source_commit": "synthetic-commit",
-        },
-        "runtime": {
-            "implementation": "cpython",
-            "version": "3.14",
-            "platform": "synthetic",
-            "architecture": "synthetic",
-        },
-        "distributions": [{"name": "jbt", "version": "0.1.0a1"}],
-        "importers": [],
-    }
-
-
-def test_execution_record_distinguishes_release_and_development(
-    execution_record: dict,
+def test_invalid_tagged_extract_keeps_schema_branch_diagnostics(
+    extraction_documents: tuple[dict, ...],
 ) -> None:
-    schema = execution_record_schema()
-    validate_document(execution_record, schema)
-    execution_record["producer"]["source_commit"] = None
-    validate_document(execution_record, schema)
-    execution_record["producer"].update(kind="development", source_commit=None)
-    validate_document(execution_record, schema)
-    execution_record["producer"].update(source_commit="synthetic-commit")
-    validate_document(execution_record, schema)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        lambda r: r.update(schema_version="1"),
-        lambda r: r.update(schema_version=True),
-        lambda r: r.update(is_dirty=False),
-        lambda r: r["producer"].update(build_id=None),
-        lambda r: r["producer"].update(name="other"),
-        lambda r: r["producer"].update(kind="local"),
-        lambda r: r["producer"].update(version=1),
-        lambda r: r["producer"].update(is_dirty=None),
-        lambda r: r["producer"].update(content_digest="a" * 64),
-        lambda r: r["producer"].pop("source_commit"),
-        lambda r: r["runtime"].update(path="python.tar"),
-        lambda r: r["runtime"].pop("architecture"),
-        lambda r: r["distributions"][0].update(path="jbt.whl"),
-        lambda r: r["distributions"][0].update(version=1),
-    ],
-)
-def test_execution_record_rejects_old_or_open_shapes(
-    execution_record: dict, mutation: Callable[[dict], object]
-) -> None:
-    mutation(execution_record)
-    with pytest.raises(ValidationError):
-        validate_document(execution_record, execution_record_schema())
-
-
-def test_declaration_variants_are_exhaustive_and_closed() -> None:
-    schema = declaration_schema()
-    assert {variant["$ref"].split("/")[-1] for variant in schema["oneOf"]} == {
-        "account",
-        "category",
-        "commodity",
-        "counterparty",
-        "position",
-        "assertion_scope",
-        "action_scope",
-        "opening_lot",
-        "booking",
-        "pool",
-        "fee_attribution",
-        "contract_terms",
-        "corporate_action",
-        "identity",
-        "statement_revision",
-        "order",
-        "lot_selection",
-        "rule",
-        "assign",
-        "split",
-        "link",
-        "transfer",
-        "authored_fact",
-    }
-    payload = {
-        "schema_version": 1,
-        "kind": "counterparty",
-        "counterparty_id": "c",
-        "name": "Synthetic",
-    }
-    validate_document(payload, schema)
-    for extra in ("extras", "python_import", "url"):
-        with pytest.raises(ValidationError):
-            validate_document({**payload, extra: {}}, schema)
-
-
-def test_manifest_schema_and_cached_validator_are_mutation_isolated() -> None:
-    caller_schema = manifest_schema()
-    original_description = caller_schema["$defs"]["Check"]["description"]
-    with pytest.raises(ValidationError):
-        validate_document({}, caller_schema)
-
-    caller_schema["required"].clear()
-    caller_schema["properties"].clear()
-    caller_schema["$defs"]["Check"]["description"] = "caller-owned mutation"
-    validate_document({}, caller_schema)
-
-    fresh = manifest_schema()
-    assert "checks" in fresh["required"]
-    assert "checks" in fresh["properties"]
-    assert fresh["$defs"]["Check"]["description"] == original_description
-    with pytest.raises(ValidationError):
-        validate_document({}, fresh)
-
-
-def test_redenomination_is_admitted_by_closed_action_payloads() -> None:
-    declaration = declaration_schema()["$defs"]["corporate_action"]
-    extraction = next(
-        record["properties"]["payload"]
-        for record in extraction_schema()["properties"]["records"]["items"]["oneOf"]
-        if record["properties"]["kind"] == {"const": "corporate_action"}
-    )
-    for action in (declaration, extraction):
-        assert "redenomination" in action["properties"]["action_kind"]["enum"]
-        assert "effects" in action["required"]
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        {"table": "postings", "key": []},
-        {"table": "postings", "key": ["p", "other"]},
-        {"table": "postings", "key": [1]},
-        {"table": "unknown", "key": ["p"]},
-    ],
-)
-def test_record_refs_reject_unknown_tables_arity_and_types(target: dict) -> None:
-    schema = declaration_schema()
-    reference_schema = {**schema, "oneOf": [{"$ref": "#/$defs/RecordRef"}]}
-    with pytest.raises(ValidationError):
-        validate_document(target, reference_schema)
-
-
-def test_broker_match_preserves_exact_quantity_and_required_null() -> None:
-    match = {
-        "schema_version": 1,
-        "acquisition_source_record_id": "a",
-        "disposal_source_record_id": "d",
-        "quantity": {
-            "coefficient": "842",
-            "scale": 1,
-            "source_scale": 2,
-        },
-        "commodity_id": "Q",
-        "broker_lot_id": None,
-    }
-    validate_document(match, broker_match_schema())
-    del match["broker_lot_id"]
-    with pytest.raises(ValidationError):
-        validate_document(match, broker_match_schema())
-
-
-def test_extraction_preserves_unsupported_content_without_fake_financial_records() -> (
-    None
-):
-    extract = {
-        "schema_version": 1,
-        "source_scope_id": "scope",
-        "source_blob_digest": "sha256:synthetic",
-        "importer_id": "synthetic-v1",
-        "source_scope": {"sections": []},
-        "status_mappings": [],
-        "records": [],
-        "unsupported_content": [
-            {
-                "source_section": "account",
-                "record_locator": "page:1",
-                "event_family": "unimplemented",
-                "reason": "unsupported_contract",
-            }
-        ],
-    }
-    validate_document(extract, extraction_schema())
-    extract["records"] = [{"kind": "invented"}]
-    with pytest.raises(ValidationError):
-        validate_document(extract, extraction_schema())
+    extract = extraction_documents[0]
+    del extract["records"][0]["payload"]
+    with pytest.raises(ValidationError) as failure:
+        validate_extraction_shape(extract)
+    assert failure.value.validator == "oneOf"
+    assert list(failure.value.absolute_path) == ["records", 0]
+    assert any(error.validator == "required" for error in failure.value.context)
 
 
 def test_remote_schema_resolution_is_refused() -> None:
@@ -331,8 +155,8 @@ def test_scoped_schema_mutations_do_not_change_cached_validation() -> None:
 def test_scoped_validation_caches_fragment_checks_without_sharing_mutations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    schemas._validator.cache_clear()  # noqa: SLF001
-    schemas._check_schema.cache_clear()  # noqa: SLF001
+    engine._validator.cache_clear()  # noqa: SLF001
+    engine._check_schema.cache_clear()  # noqa: SLF001
     original = Draft202012Validator.check_schema
     checked = []
 
@@ -354,6 +178,73 @@ def test_scoped_validation_caches_fragment_checks_without_sharing_mutations(
         validate_document(1, fragment, reference_scope=scope)
     validate_document(3, {"$ref": "#/$defs/value"}, reference_scope=scope)
     assert len(checked) == 3
+
+
+def test_declaration_variants_are_exhaustive_and_closed() -> None:
+    schema = declaration_schema()
+    assert {variant["$ref"].split("/")[-1] for variant in schema["oneOf"]} == {
+        "account",
+        "account_adoption",
+        "category",
+        "commodity",
+        "counterparty",
+        "position",
+        "assertion_scope",
+        "action_scope",
+        "opening_lot",
+        "booking",
+        "pool",
+        "fee_attribution",
+        "corporate_action",
+        "identity",
+        "statement_revision",
+        "order",
+        "lot_selection",
+        "rule",
+        "assign",
+        "split",
+        "link",
+        "transfer",
+        "authored_fact",
+    }
+    payload = {
+        "schema_version": 1,
+        "kind": "counterparty",
+        "counterparty_id": "c",
+        "name": "Synthetic",
+    }
+    validate_document(payload, schema)
+    for extra in ("extras", "python_import", "url"):
+        with pytest.raises(ValidationError):
+            validate_document({**payload, extra: {}}, schema)
+
+
+def test_redenomination_is_admitted_by_closed_action_payloads() -> None:
+    declaration = declaration_schema()["$defs"]["corporate_action"]
+    extraction = next(
+        record["properties"]["payload"]
+        for record in extraction_schema()["properties"]["records"]["items"]["oneOf"]
+        if record["properties"]["kind"] == {"const": "corporate_action"}
+    )
+    for action in (declaration, extraction):
+        assert "redenomination" in action["properties"]["action_kind"]["enum"]
+        assert "effects" in action["required"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"table": "postings", "key": []},
+        {"table": "postings", "key": ["p", "other"]},
+        {"table": "postings", "key": [1]},
+        {"table": "unknown", "key": ["p"]},
+    ],
+)
+def test_record_refs_reject_unknown_tables_arity_and_types(target: dict) -> None:
+    schema = declaration_schema()
+    reference_schema = {**schema, "oneOf": [{"$ref": "#/$defs/RecordRef"}]}
+    with pytest.raises(ValidationError):
+        validate_document(target, reference_schema)
 
 
 @pytest.mark.parametrize("identifier", ["", "e\u0301", "\n", "\x00", "\ud800"])
@@ -384,6 +275,32 @@ def test_table_derived_schemas_classify_descriptive_values_and_identifiers() -> 
     assert transaction["properties"]["tags"] == {"$ref": "#/$defs/TL"}
 
 
+def test_extraction_preserves_unsupported_content_without_fake_financial_records() -> (
+    None
+):
+    extract = {
+        "schema_version": 3,
+        "source_scope_id": "scope",
+        "source_blob_digest": "sha256:synthetic",
+        "importer_id": "synthetic-v1",
+        "source_scope": {"sections": []},
+        "status_mappings": [],
+        "records": [],
+        "unsupported_content": [
+            {
+                "source_section": "account",
+                "record_locator": "page:1",
+                "event_family": "unimplemented",
+                "reason": "unsupported_contract",
+            }
+        ],
+    }
+    validate_document(extract, extraction_schema())
+    extract["records"] = [{"kind": "invented"}]
+    with pytest.raises(ValidationError):
+        validate_document(extract, extraction_schema())
+
+
 @pytest.fixture
 def journal_entry() -> dict:
     return {
@@ -401,13 +318,7 @@ def journal_entry() -> dict:
     }
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "assign",
-        "split",
-    ],
-)
+@pytest.mark.parametrize("kind", ["assign", "split"])
 def test_journal_entry_variants_share_closed_custody_metadata(
     journal_entry: dict, kind: str
 ) -> None:
@@ -552,3 +463,80 @@ def test_transfer_and_link_schema_is_closed(fields: dict) -> None:
     validate_document(document, decision_body_schema())
     with pytest.raises(ValidationError):
         validate_document({**document, "inferred": True}, decision_body_schema())
+
+
+@pytest.fixture
+def execution_record() -> dict:
+    return {
+        "schema_version": 1,
+        "producer": {
+            "kind": "release",
+            "name": "jbt",
+            "version": "0.1.0a1",
+            "source_commit": "synthetic-commit",
+        },
+        "runtime": {
+            "implementation": "cpython",
+            "version": "3.14",
+            "platform": "synthetic",
+            "architecture": "synthetic",
+        },
+        "importers": [],
+    }
+
+
+def test_execution_record_distinguishes_release_and_development(
+    execution_record: dict,
+) -> None:
+    schema = execution_record_schema()
+    validate_document(execution_record, schema)
+    execution_record["producer"]["source_commit"] = None
+    validate_document(execution_record, schema)
+    execution_record["producer"].update(kind="development", source_commit=None)
+    validate_document(execution_record, schema)
+    execution_record["producer"].update(source_commit="synthetic-commit")
+    validate_document(execution_record, schema)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda r: r.update(schema_version="1"),
+        lambda r: r.update(schema_version=True),
+        lambda r: r.update(is_dirty=False),
+        lambda r: r["producer"].update(build_id=None),
+        lambda r: r["producer"].update(name="other"),
+        lambda r: r["producer"].update(kind="local"),
+        lambda r: r["producer"].update(version=1),
+        lambda r: r["producer"].update(is_dirty=None),
+        lambda r: r["producer"].update(content_digest="a" * 64),
+        lambda r: r["producer"].pop("source_commit"),
+        lambda r: r["runtime"].update(path="python.tar"),
+        lambda r: r["runtime"].pop("architecture"),
+    ],
+)
+def test_execution_record_rejects_old_or_open_shapes(
+    execution_record: dict, mutation: Callable[[dict], object]
+) -> None:
+    mutation(execution_record)
+    with pytest.raises(ValidationError):
+        validate_document(execution_record, execution_record_schema())
+
+
+def test_manifest_schema_and_cached_validator_are_mutation_isolated() -> None:
+    caller_schema = manifest_schema()
+    original_description = caller_schema["$defs"]["Check"]["description"]
+    with pytest.raises(ValidationError):
+        validate_document({}, caller_schema)
+
+    caller_schema["required"].clear()
+    caller_schema["properties"].clear()
+    caller_schema["$defs"]["Check"]["description"] = "caller-owned mutation"
+    validate_document({}, caller_schema)
+
+    fresh = manifest_schema()
+    assert "checks" in fresh["required"]
+    assert "checks" in fresh["properties"]
+    assert fresh["$defs"]["Check"]["description"] == original_description
+    with pytest.raises(ValidationError):
+        validate_document({}, fresh)

@@ -3,19 +3,17 @@ import json
 import subprocess
 import sys
 from copy import deepcopy
-from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import date
 from fractions import Fraction
 from shutil import copytree
 from typing import TYPE_CHECKING, cast
 
 import pytest
 from tests.integration.conformance.corpus import (
+    FixtureCase,
     approved_schemas,
     case_ids,
-)
-from tests.integration.conformance.corpus import (
-    load_case as load_specimen,
+    load_case,
 )
 from tests.integration.conformance.reader import (
     ReaderError,
@@ -36,14 +34,14 @@ from tests.integration.conformance.reader import (
     validate_json,
     validate_rows,
 )
-from tests.jbt.artifacts.snapshot_inputs import SnapshotInput, assemble_snapshot
+from tests.jbt.artifacts.snapshot_inputs import SnapshotInput, prepare_snapshot
 
-from jbt.artifacts.execution import ExecutionFacts, Producer
 from jbt.artifacts.parquet import Compression, WriterSettings, write_table
 from jbt.artifacts.reader import read_snapshot as read_production_snapshot
-from jbt.artifacts.snapshot import BuildInput, OutputPayload
+from jbt.artifacts.snapshot import BuildInput, ExecutionFacts, OutputPayload, Producer
 from jbt.contracts.catalog import catalog, tabular_schema
 from jbt.contracts.primitives import ContractError
+from jbt.contracts.schemas.extraction import EXTRACTION_VERSION
 
 INDEX_CASE_IDS = case_ids()
 SOURCE_SEQUENCE_DIRECTIONS = {
@@ -54,21 +52,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from tests.integration.conformance.reader import ReplayResult, Row, Snapshot
-
-
-@dataclass(frozen=True)
-class Case:
-    tables: dict[str, list[Row]]
-    expected_answers: Row
-    aliases: dict[str, str]
-    evidence: Row
-
-
-def load_case(name: str) -> Case:
-    specimen = load_specimen(name)
-    return Case(
-        specimen.tables, specimen.expected_answers, specimen.aliases, specimen.evidence
-    )
 
 
 def test_independent_wire_decoder_respects_tuple_schema_and_boolean_items() -> None:
@@ -136,7 +119,7 @@ def test_independent_rows_replay_hand_calculated_corpus(case_id: str) -> None:
         source_sequence_directions=SOURCE_SEQUENCE_DIRECTIONS,
     )
     result = replay_rows(case.tables, entity=entity)
-    _assert_snapshot_oracles(case, case.tables, result, entity=entity)
+    _assert_replayed_positions(case, result, entity=entity)
 
 
 def test_inventory_changes_are_atomic_within_a_split_step() -> None:
@@ -241,6 +224,17 @@ def test_backward_dependencies_are_rejected_not_resorted() -> None:
     ]
     with pytest.raises(ReaderError, match="backward"):
         replay_rows(case.tables, entity=entity)
+
+
+def test_missing_same_day_split_order_is_not_inferred() -> None:
+    case = load_case("ordering-split-buy")
+    case.tables["book_step_dependencies"] = [
+        row
+        for row in case.tables["book_step_dependencies"]
+        if row["constraint_kind"] != "decision"
+    ]
+    with pytest.raises(ReaderError, match="missing decisive same-day order"):
+        replay_rows(case.tables, entity=case.tables["build"][0]["entity_id"])
 
 
 def test_posting_unknown_override_prevents_transaction_inheritance() -> None:
@@ -428,28 +422,6 @@ def test_utc_midnight_point_excludes_same_day_civil_transactions() -> None:
     assert [answer.status for answer in result] == ["not_evaluable", "pass"]
 
 
-def test_reference_resets_replay_without_calculating_another_settlement() -> None:
-    case = load_case("reference")
-    entity = case.tables["build"][0]["entity_id"]
-    result = replay_rows(case.tables, entity=entity)
-    assert result.settlements[(entity, case.aliases["USD"])] == Fraction(
-        case.expected_answers["settlement_total"]
-    )
-    assert result.quantity_positions[(entity, case.aliases["margin"])] == Fraction(
-        case.expected_answers["collateral"]
-    )
-    assert result.references == {}
-    reset = replay_rows(case.tables, entity=entity, effective_date=date(2026, 1, 3))
-    assert reset.references[(entity, case.aliases["future"], case.aliases["FL"])] == 103
-    assert reset.settlements[(entity, case.aliases["USD"])] == 30
-    close = next(
-        row for row in case.tables["reference_changes"] if row["change_kind"] == "close"
-    )
-    close["reference_before_coefficient"] = "100"
-    with pytest.raises(ReaderError, match="stale reference"):
-        replay_rows(case.tables, entity=entity)
-
-
 def test_gross_assertions_cannot_be_replaced_by_an_equal_net() -> None:
     case = load_case("brokerage")
     entity = case.tables["build"][0]["entity_id"]
@@ -528,7 +500,7 @@ def test_independent_declaration_revision_checks_exact_meaning(
         if mutation == "payload":
             payload["schema_version"] = "1"
         else:
-            payload["purpose"] = "collateral"
+            payload["purpose"] = "in_transit"
         declaration["payload_json"] = json.dumps(
             payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
         )
@@ -1073,24 +1045,6 @@ def test_independent_basis_effect_targets_exact_change(
         validate_rows(case.tables, tabular_schema())
 
 
-def test_independent_reader_rejects_transferred_reference_repricing() -> None:
-    case = load_case("reference-variants")
-    validate_rows(case.tables, tabular_schema())
-    tables = deepcopy(case.tables)
-    for alias, field in (
-        ("variant-transfer-in", "reference_after"),
-        ("variant-three-B-close", "reference_before"),
-    ):
-        change = next(
-            row
-            for row in tables["reference_changes"]
-            if row["reference_change_id"] == case.aliases[alias]
-        )
-        change[field + "_coefficient"] = "102"
-    with pytest.raises(ReaderError, match="transferred reference changed"):
-        validate_rows(tables, tabular_schema())
-
-
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
@@ -1242,7 +1196,7 @@ def _snapshot(  # noqa: PLR0913
     output_payloads: tuple[OutputPayload, ...] = (),
     extra_schemas: dict[str, dict] | None = None,
 ) -> str:
-    case = load_specimen(case_id)
+    case = load_case(case_id)
     tables = staged_tables if staged_tables is not None else case.tables
     row = tables["build"][0]
     configuration = canonical_bytes(
@@ -1394,8 +1348,7 @@ def _snapshot(  # noqa: PLR0913
         )
         if not empty
     ]
-    result = assemble_snapshot(
-        root,
+    result = prepare_snapshot(
         SnapshotInput(
             tables={
                 name: [] if empty else rows
@@ -1431,7 +1384,7 @@ def _snapshot(  # noqa: PLR0913
             dictionary=False,
             statistics=True,
         ),
-    )
+    ).write(root)
     return result.descriptor_digest
 
 
@@ -1439,7 +1392,7 @@ def test_duplicate_extract_artifacts_are_not_duplicate_financial_evidence(
     tmp_path: Path,
 ) -> None:
     document = {
-        "schema_version": 1,
+        "schema_version": EXTRACTION_VERSION,
         "source_scope_id": "selected-scope",
         "source_blob_digest": "sha256:synthetic",
         "importer_id": "ofx",
@@ -1453,14 +1406,12 @@ def test_duplicate_extract_artifacts_are_not_duplicate_financial_evidence(
         "extract",
         "extract-1.json",
         payload,
-        hashlib.sha256(payload).hexdigest(),
         "extraction_schema",
     )
     original = OutputPayload(
         "extract",
         "extract-0.json",
         payload,
-        hashlib.sha256(payload).hexdigest(),
         "extraction_schema",
     )
     digests = []
@@ -1496,9 +1447,9 @@ def test_execution_observations_preserve_independent_financial_identity(
     artifact_root: Path,
 ) -> None:
     digests = []
-    for name, runtime_version, distributions in (
-        ("baseline", "3.14.0", []),
-        ("observed", "3.14.1", [{"name": "extra", "version": "2"}]),
+    for name, runtime_version in (
+        ("baseline", "3.14.0"),
+        ("observed", "3.14.1"),
     ):
         root = artifact_root / name
         root.mkdir()
@@ -1517,7 +1468,6 @@ def test_execution_observations_preserve_independent_financial_identity(
                     "platform": "synthetic",
                     "architecture": "synthetic",
                 },
-                "distributions": distributions,
                 "importers": [],
             },
             integer_strings=False,
@@ -1529,7 +1479,6 @@ def test_execution_observations_preserve_independent_financial_identity(
                     "execution",
                     "execution.json",
                     content,
-                    hashlib.sha256(content).hexdigest(),
                     "execution_record_schema",
                 ),
             ),
@@ -1553,11 +1502,7 @@ def test_independent_reader_accepts_opaque_inventory(artifact_root: Path) -> Non
     digest = _snapshot(
         artifact_root,
         empty=True,
-        output_payloads=(
-            OutputPayload(
-                "summary", "summary.json", payload, hashlib.sha256(payload).hexdigest()
-            ),
-        ),
+        output_payloads=(OutputPayload("summary", "summary.json", payload),),
     )
     snapshot = read_snapshot(
         artifact_root,
@@ -1597,7 +1542,6 @@ def test_extra_schema_requires_independent_pin_and_does_not_change_financial_con
                     "project",
                     "project.json",
                     payload,
-                    hashlib.sha256(payload).hexdigest(),
                     "project_schema",
                 ),
             ),
@@ -1625,7 +1569,7 @@ def test_extra_schema_requires_independent_pin_and_does_not_change_financial_con
     assert snapshots[0].financial_digest == snapshots[1].financial_digest
 
 
-@pytest.mark.parametrize("case_id", ["compound-capitalized", "pools", "reference"])
+@pytest.mark.parametrize("case_id", ["compound-capitalized", "pools"])
 def test_serialized_snapshot_replays_representative_financial_shapes(
     artifact_root: Path, case_id: str
 ) -> None:
@@ -1640,44 +1584,27 @@ def test_serialized_snapshot_replays_representative_financial_shapes(
     case = load_case(case_id)
     entity = snapshot.tables["build"][0]["entity_id"]
     result = replay_rows(snapshot.tables, entity=entity)
-    _assert_snapshot_oracles(case, snapshot.tables, result, entity=entity)
-    if case_id == "reference":
-        assert result.references == {}
-        assert result.settlements[(entity, case.aliases["USD"])] == Fraction(
-            case.expected_answers["settlement_total"]
-        )
+    _assert_replayed_positions(case, result, entity=entity)
 
 
-def _assert_snapshot_oracles(
-    case: Case, tables: dict[str, list[Row]], result: ReplayResult, *, entity: str
+def _assert_replayed_positions(
+    case: FixtureCase, result: ReplayResult, *, entity: str
 ) -> None:
-    verified = _assert_position_oracles(case, result, entity=entity)
-    verified += _assert_inventory_oracles(case, result)
-    verified += _assert_special_oracles(case, tables, result, entity=entity)
-    verified += _assert_time_loan_oracles(case, tables)
-    assert verified, "no independent oracle applied to indexed fixture"
+    if not {"positions", "inventory", "pools"} & case.expected_answers.keys():
+        assert not result.quantity_positions
+        assert not result.inventory
+    for alias, expected in case.expected_answers.get("positions", {}).items():
+        position = case.aliases[alias]
+        states = [
+            state for key, state in result.inventory.items() if key[1] == position
+        ]
+        actual = (
+            sum(state.units for state in states)
+            if states
+            else result.quantity_positions.get((entity, position), Fraction())
+        )
+        assert actual == Fraction(expected), alias
 
-
-def _assert_position_oracles(case: Case, result: ReplayResult, *, entity: str) -> int:
-    verified = 0
-    for family in ("positions", "quantities"):
-        for alias, expected in case.expected_answers.get(family, {}).items():
-            position = case.aliases[alias]
-            states = [
-                state for key, state in result.inventory.items() if key[1] == position
-            ]
-            actual = (
-                sum(state.units for state in states)
-                if states
-                else result.quantity_positions.get((entity, position), Fraction())
-            )
-            assert actual == Fraction(expected), (family, alias)
-            verified += 1
-    return verified
-
-
-def _assert_inventory_oracles(case: Case, result: ReplayResult) -> int:
-    verified = 0
     for family in ("inventory", "pools"):
         for alias, expected in case.expected_answers.get(family, {}).items():
             states = [
@@ -1695,376 +1622,6 @@ def _assert_inventory_oracles(case: Case, result: ReplayResult) -> int:
                     assert sum(value for value in values if value is not None) == (
                         Fraction(amount)
                     ), (alias, component)
-                verified += 1
-    return verified
-
-
-def _assert_special_oracles(
-    case: Case, tables: dict[str, list[Row]], result: ReplayResult, *, entity: str
-) -> int:
-    verified = 0
-    if "outcomes_before_resolution" in case.expected_answers:
-        before = replay_rows(tables, entity=entity, effective_date=date(2026, 4, 1))
-        for label, replay in (
-            ("outcomes_before_resolution", before),
-            ("outcomes_after_resolution", result),
-        ):
-            for commodity, expected in case.expected_answers[label].items():
-                position = case.aliases["outcome-" + commodity.removeprefix("O")]
-                assert replay.quantity_positions[(entity, position)] == Fraction(
-                    expected
-                )
-                verified += 1
-    if "settlement_total" in case.expected_answers:
-        assert sum(result.settlements.values()) == Fraction(
-            case.expected_answers["settlement_total"]
-        )
-        verified += 1
-    if "same_day_units" in case.expected_answers:
-        assert sum(
-            state.units
-            for key, state in result.inventory.items()
-            if key[1] == case.aliases["AQ"]
-        ) == Fraction(case.expected_answers["same_day_units"])
-        verified += 1
-    if "same_day_split_then_buy" in case.expected_answers:
-        same_day = replay_rows(tables, entity=entity, effective_date=date(2026, 1, 30))
-        assert sum(
-            state.units
-            for key, state in same_day.inventory.items()
-            if key[1] == case.aliases["AQ"]
-        ) == Fraction(case.expected_answers["same_day_split_then_buy"])
-        verified += 1
-    if "empty_count" in case.expected_answers:
-        counts = {row["assertion_set_id"]: 0 for row in tables["balance_assertions"]}
-        for row in tables["balances"]:
-            counts[row["assertion_set_id"]] += 1
-        assert sorted(counts.values()) == sorted(
-            (
-                case.expected_answers["empty_count"],
-                case.expected_answers["selected_count"],
-            )
-        )
-        verified += 1
-    if "split_survivors" in case.expected_answers:
-        assert (
-            sum(
-                row["identity_state"] == "active"
-                for row in tables["economic_identities"]
-            )
-            == case.expected_answers["split_survivors"]
-        )
-        verified += 1
-    return (
-        verified
-        + _assert_trade_chain(case, tables)
-        + _assert_three_lot(case, tables)
-        + _assert_corporate_variants(case, tables)
-        + _assert_original_fees(case, tables)
-        + _assert_source_sequence(case, tables)
-    )
-
-
-def _assert_trade_chain(case: Case, tables: dict[str, list[Row]]) -> int:
-    if "chain_members" not in case.expected_answers:
-        return 0
-    members = [row for row in tables["links"] if row["link_kind"] == "trade_chain"]
-    assert len(members) == int(case.expected_answers["chain_members"])
-    assert len({row["member_id"] for row in members}) == len(members)
-    assert sum(row["member_role"] == "roll" for row in members) == int(
-        case.expected_answers["roll_members"]
-    )
-    allocations = {row["allocation_id"] for row in tables["disposals"]}
-    released = sum(
-        -Fraction(
-            int(row["principal_delta_coefficient"]),
-            10 ** row["principal_delta_scale"],
-        )
-        for row in tables["inventory_changes"]
-        if row["allocation_id"] in allocations and row["change_role"] == "source"
-    )
-    assert released == Fraction(case.expected_answers["realized_principal"])
-    return 1
-
-
-def _assert_three_lot(case: Case, tables: dict[str, list[Row]]) -> int:
-    if "selected_origins" not in case.expected_answers:
-        return 0
-    slices = [
-        row
-        for row in tables["inventory_changes"]
-        if row["posting_id"] == case.aliases["sale-q"]
-    ]
-    assert len(slices) == case.expected_answers["selected_origins"]
-    assert len({row["allocation_id"] for row in slices}) == len(slices)
-    assert {
-        row["lot_id"]: (
-            Fraction(
-                int(row["units_delta_coefficient"]), 10 ** row["units_delta_scale"]
-            ),
-            Fraction(
-                int(row["principal_delta_coefficient"]),
-                10 ** row["principal_delta_scale"],
-            ),
-        )
-        for row in slices
-    } == {
-        case.aliases[alias]: values
-        for alias, values in {
-            "L1": (Fraction(-1), Fraction(-10)),
-            "L2": (Fraction(-1), Fraction(-20)),
-            "L3": (Fraction(-2), Fraction(-60)),
-        }.items()
-    }
-    allocation_ids = {row["allocation_id"] for row in slices}
-    disposals = [
-        row for row in tables["disposals"] if row["allocation_id"] in allocation_ids
-    ]
-    assert len(disposals) == len(slices)
-    proceeds = sum(
-        (
-            Fraction(
-                int(row["proceeds_total_coefficient"]),
-                10 ** row["proceeds_total_scale"],
-            )
-            for row in disposals
-        ),
-        Fraction(),
-    )
-    released = -sum(
-        (
-            Fraction(
-                int(row["principal_delta_coefficient"]),
-                10 ** row["principal_delta_scale"],
-            )
-            for row in slices
-        ),
-        Fraction(),
-    )
-    assert released == Fraction(case.expected_answers["released_principal"])
-    assert proceeds == Fraction(case.expected_answers["proceeds"])
-    assert proceeds - released == Fraction(case.expected_answers["gain"])
-    return 1
-
-
-def _assert_corporate_variants(case: Case, tables: dict[str, list[Row]]) -> int:
-    if "pre_action_gain" not in case.expected_answers:
-        return 0
-
-    def amount(row: Row, field: str) -> Fraction:
-        return Fraction(int(row[field + "_coefficient"]), 10 ** row[field + "_scale"])
-
-    changes = {row["change_id"]: row for row in tables["inventory_changes"]}
-    effects = {row["effect_id"]: row for row in tables["corporate_action_effects"]}
-    applications = {row["effect_id"]: row for row in tables["action_applications"]}
-    reverse = effects[case.aliases["reverse-units"]]
-    assert amount(reverse, "ratio_numerator") == 1
-    assert amount(reverse, "ratio_denominator") == 5
-    assert amount(changes[case.aliases["reverse-target"]], "units_delta") == Fraction(
-        "1.6"
-    )
-    for effect, target, principal in (
-        ("spinoff-parent-basis", "spinoff-parent", 60),
-        ("spinoff-child-basis", "spinoff-child", 20),
-        ("capital-basis-effect", "capital-target", 40),
-    ):
-        application = applications[case.aliases[effect]]
-        assert application["target_kind"] == "inventory_change"
-        assert application["target_id"] == case.aliases[target]
-        assert amount(changes[application["target_id"]], "principal_delta") == principal
-    disposal = tables["disposals"][0]
-    sale = next(
-        row
-        for row in tables["inventory_changes"]
-        if row["allocation_id"] == disposal["allocation_id"]
-    )
-    assert amount(disposal, "proceeds_total") + amount(
-        sale, "principal_delta"
-    ) == Fraction(case.expected_answers["pre_action_gain"])
-    assert -amount(changes[case.aliases["capital-source"]], "principal_delta") - amount(
-        changes[case.aliases["capital-target"]], "principal_delta"
-    ) == Fraction(case.expected_answers["return_of_capital"])
-    lots = {row["lot_id"]: row for row in tables["lots"]}
-    assert (
-        lots[case.aliases["child"]]["acquisition_date"]
-        == (case.expected_answers["original_acquisition_date"])
-    )
-    assert lots[case.aliases["reinvested"]]["acquisition_date"] == "2026-03-11"
-    reinvestment = changes[case.aliases["reinvest-target"]]
-    assert amount(reinvestment, "units_delta") == Fraction("0.5")
-    assert amount(reinvestment, "principal_delta") == 10
-    denomination = effects[case.aliases["redenomination-units"]]
-    assert denomination["input_commodity_id"] == case.aliases["OLD"]
-    assert denomination["resulting_commodity_id"] == case.aliases["NEW"]
-    assert amount(denomination, "ratio_numerator") == 1
-    assert amount(denomination, "ratio_denominator") == 2
-    assert case.aliases["OLD"] != case.aliases["NEW"]
-    assert {row["commodity_id"] for row in tables["commodity_symbols"]} == {
-        case.aliases["Q"]
-    }
-    assert {row["symbol"] for row in tables["commodity_symbols"]} == {
-        "Q",
-        "Q-NEW",
-        "Q-é",
-    }
-    return 1
-
-
-def _assert_original_fees(case: Case, tables: dict[str, list[Row]]) -> int:
-    if "original_fees" not in case.expected_answers:
-        return 0
-    for currency, expected in case.expected_answers["original_fees"].items():
-        source = case.aliases["variant-" + currency.lower() + "-fee"]
-        allocations = [
-            row for row in tables["fee_allocations"] if row["fee_posting_id"] == source
-        ]
-        assert len(allocations) == 2
-        assert {row["target_id"] for row in allocations} == {
-            case.aliases["variant-one"],
-            case.aliases["variant-three"],
-        }
-        assert all(
-            row["commodity_id"] == case.aliases[currency]
-            and row["treatment"] == "attribution_only"
-            and row["book_amount_coefficient"] is None
-            for row in allocations
-        )
-        attributed = -sum(
-            (
-                Fraction(int(row["amount_coefficient"]), 10 ** row["amount_scale"])
-                for row in allocations
-            ),
-            Fraction(),
-        )
-        assert attributed == Fraction(expected)
-        changes = [
-            row
-            for row in tables["inventory_fee_changes"]
-            if row["fee_allocation_id"]
-            in {allocation["fee_allocation_id"] for allocation in allocations}
-        ]
-        assert len(changes) == len(allocations)
-        assert all(row["book_amount_delta_coefficient"] is None for row in changes)
-    return 1
-
-
-def _assert_source_sequence(case: Case, tables: dict[str, list[Row]]) -> int:
-    if "credit-sequence" not in case.aliases:
-        return 0
-    observations = {row["observation_id"]: row for row in tables["observations"]}
-    sources = {row["source_record_id"]: row for row in tables["source_records"]}
-    for alias, expected in (("credit", 10), ("debit", 11)):
-        sequence = observations[case.aliases[alias + "-sequence"]]
-        domain = observations[case.aliases[alias + "-domain"]]
-        assert sequence["decimal_value_scale"] == 0
-        assert int(sequence["decimal_value_coefficient"]) == expected
-        assert domain["text_value"] == "statement-events"
-        assert (
-            sources[sequence["source_record_id"]]["source_scope_id"]
-            == (sources[domain["source_record_id"]]["source_scope_id"])
-            == "synthetic-fixture"
-        )
-    assert any(
-        row["constraint_kind"] == "source_sequence"
-        and row["before_step_id"] == case.aliases["step:credit"]
-        and row["after_step_id"] == case.aliases["step:debit"]
-        for row in tables["book_step_dependencies"]
-    )
-    return 1
-
-
-def _assert_time_loan_oracles(case: Case, tables: dict[str, list[Row]]) -> int:
-    if "fold_utc" not in case.expected_answers:
-        return 0
-    choice = case.evidence["consumer"]["fold_resolution"]
-    assert choice == {
-        "tzdb_version": "2026a",
-        "candidate_offsets": [-240, -300],
-        "decision": "later",
-        "offset_minutes": -300,
-        "shift_minutes": 0,
-    }
-    for alias, expected in (
-        ("fold-deposit", "fold_utc"),
-        ("late-local-credit", "late_local_utc"),
-    ):
-        observed = next(
-            row
-            for row in tables["event_times"]
-            if row["record_id"] == case.aliases[alias] and row["date_role"] == "posted"
-        )
-        offset = observed["timestamp_offset_minutes"]
-        if alias == "fold-deposit":
-            assert offset == choice["offset_minutes"]
-        instant = datetime.fromisoformat(
-            observed["timestamp_date"] + "T" + observed["timestamp_local"]
-        ).replace(tzinfo=timezone(timedelta(minutes=offset)))
-        assert (
-            instant.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            == (case.expected_answers[expected])
-        )
-    account = next(
-        row for row in tables["accounts"] if row["account_id"] == case.aliases["P"]
-    )
-    declaration = next(
-        row for row in tables["declarations"] if row["declaration_key"] == "P"
-    )
-    periods = json.loads(declaration["payload_json"])["expected_periods"]
-    statements = {row["statement_id"]: row for row in tables["statements"]}
-    assert (
-        statements[case.aliases["irregular-first"]]["period_end"]
-        == (case.expected_answers["first_period_end"])
-    )
-    assert periods[-1] == {
-        key: case.expected_answers["empty_period"][key]
-        for key in ("start", "end", "due")
-    }
-    empty_statement = statements[case.aliases["irregular-empty"]]
-    assert (
-        empty_statement["period_start"],
-        empty_statement["period_end"],
-    ) == (
-        case.expected_answers["empty_period"]["start"],
-        case.expected_answers["empty_period"]["end"],
-    )
-    transactions = {row["txn_id"]: row for row in tables["transactions"]}
-    assert sum(
-        1
-        for row in tables["postings"]
-        if row["account_id"] == case.aliases["P"]
-        and empty_statement["period_start"]
-        <= transactions[row["txn_id"]]["date_posted"]
-        <= empty_statement["period_end"]
-    ) == int(case.expected_answers["empty_period"]["movements"])
-    assert account["closed_date"] == case.expected_answers["closed_date"]
-    assert tables["build"][0]["as_of"] == case.expected_answers["as_of"]
-    postings = {row["posting_id"]: row for row in tables["postings"]}
-    gross = postings[case.aliases["mortgage-cash"]]
-    assert -Fraction(
-        int(gross["amount_coefficient"]), 10 ** gross["amount_scale"]
-    ) == Fraction(case.expected_answers["known_gross_payment"])
-    for alias, expected in (
-        ("mortgage-principal", "known_principal_repaid"),
-        ("mortgage-interest", "known_interest_expense"),
-    ):
-        row = postings[case.aliases[alias]]
-        assert Fraction(
-            int(row["amount_coefficient"]), 10 ** row["amount_scale"]
-        ) == Fraction(case.expected_answers[expected])
-    pending_rows = [
-        row
-        for row in tables["postings"]
-        if row["txn_id"] == case.aliases["unallocated-loan-observation"]
-    ]
-    assert len(pending_rows) == 1
-    pending = pending_rows[0]
-    assert pending["step_id"] is None
-    assert Fraction(
-        int(pending["amount_coefficient"]), 10 ** pending["amount_scale"]
-    ) == -Fraction(case.expected_answers["unallocated_gross"])
-    assert case.expected_answers["unallocated_principal"] is None
-    assert case.expected_answers["unallocated_interest"] is None
-    return 1
 
 
 def test_read_exact_pinned_snapshot_with_producer_imports_denied(
@@ -2602,6 +2159,5 @@ def test_exact_text_snapshot_retains_bytes_and_independent_financial_answers(
             )
             == expected
         )
-    _assert_snapshot_oracles(case, snapshot.tables, result, entity=entity)
     baseline = load_case("keyed-overlap")
     assert case.aliases["debit"] == baseline.aliases["debit"]

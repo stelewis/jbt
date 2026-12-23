@@ -1,17 +1,14 @@
 import json
 from copy import deepcopy
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 import pytest
 
 from jbt.contracts.declarations import (
     decode_declaration,
-    field_registry,
     validate_declaration,
 )
+from jbt.contracts.primitives import ContractError
+from jbt.contracts.rules import field_registry
 
 
 @pytest.mark.parametrize(
@@ -44,94 +41,36 @@ def test_journal_declarations_decode_through_the_same_header_boundary(
         validate_declaration({**payload, "link_kind": "document"})
 
 
-@pytest.fixture
-def terms() -> dict:
-    return {
-        "schema_version": 1,
-        "kind": "contract_terms",
-        "commodity_id": "Q",
-        "payoff": {
-            "kind": "linear_difference",
-            "reference_commodity_id": "USD",
-            "settlement_commodity_id": "USD",
-            "multiplier": {"coefficient": "10", "scale": 0, "source_scale": None},
-        },
-        "settlement": {
-            "mode": "cash",
-            "variation": "final",
-            "reference_reset": "on_final_variation",
-            "rounding": {"scale": 2, "mode": "half_even", "residual": "final_slice"},
-        },
-        "collateral": {"mode": "none"},
-        "expiry": None,
-        "deliverables": [],
-        "evidence": [{"kind": "source_record", "id": "source"}],
-    }
-
-
-def test_terms_roundtrip_preserves_exact_multiplier(terms: dict) -> None:
-    validate_declaration(terms)
-    encoded = json.dumps(terms, sort_keys=True, separators=(",", ":"))
-    assert decode_declaration(encoded) == terms
+@pytest.mark.parametrize("kind", [[], {}, None, "unknown"])
+def test_unrecognised_kind_is_a_named_rejection(kind: object) -> None:
+    with pytest.raises(ContractError, match="declaration_kind"):
+        validate_declaration({"schema_version": 1, "kind": kind})
 
 
 def test_retained_declaration_validation_isolated_from_caller_mutation(
-    terms: dict,
+    project_document: dict,
 ) -> None:
-    encoded = json.dumps(terms, sort_keys=True, separators=(",", ":"))
+    account = project_document["declarations"][0]["payload"]
+    encoded = json.dumps(account, sort_keys=True, separators=(",", ":"))
     decoded = decode_declaration(encoded)
-    decoded["payoff"]["multiplier"]["coefficient"] = "-1"
-    assert decode_declaration(encoded) == terms
-    with pytest.raises(ValueError, match="positive_multiplier"):
+    decoded["coverage_basis_ids"].clear()
+    assert decode_declaration(encoded) == account
+    with pytest.raises(ValueError, match="coverage_basis_required"):
         decode_declaration(json.dumps(decoded, sort_keys=True, separators=(",", ":")))
 
 
-@pytest.mark.parametrize(
-    ("mutation", "code"),
-    [
-        (lambda t: t.update(schema_version=2), "schema_version"),
-        (lambda t: t.update(extras={}), "declaration_schema"),
-        (lambda t: t.pop("expiry"), "declaration_schema"),
-        (lambda t: t["payoff"].update(multiplier=1.5), "declaration_schema"),
-        (
-            lambda t: t["payoff"]["multiplier"].update(coefficient="-1"),
-            "positive_multiplier",
-        ),
-        (
-            lambda t: t["payoff"]["multiplier"].update(coefficient="00"),
-            "declaration_schema",
-        ),
-        (lambda t: t["settlement"].update(reference_reset="none"), "variation_reset"),
-        (lambda t: t["settlement"].update(mode="physical"), "physical_deliverables"),
-        (lambda t: t.update(commodity_id=None), "terms_commodity"),
-    ],
-)
-def test_terms_reject_invalid_contract_combinations(
-    terms: dict,
-    mutation: Callable[[dict], object],
-    code: str,
+def test_canonical_payload_rejects_duplicates_and_whitespace(
+    project_document: dict,
 ) -> None:
-    mutation(terms)
-    with pytest.raises(ValueError, match=code):
-        validate_declaration(terms)
-
-
-def test_canonical_payload_rejects_duplicates_and_whitespace(terms: dict) -> None:
-    text = json.dumps(terms, sort_keys=True, separators=(",", ":"))
+    text = json.dumps(
+        project_document["declarations"][0]["payload"],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     with pytest.raises(ValueError, match="canonical_payload_json"):
         decode_declaration(text + " ")
     with pytest.raises(ValueError, match="json_duplicate_key"):
         decode_declaration('{"kind":"counterparty","kind":"account"}')
-
-
-def test_registry_explicitly_prohibits_identity_and_inventory_assignments() -> None:
-    registry = {row["field_name"]: row for row in field_registry()}
-    assert registry["transactions.tags"]["rule_mode"] == "union"
-    assert registry["transactions.payee"]["correction_allowed"]
-    assert registry["transactions.event_state"]["rule_mode"] == "prohibited"
-    assert not registry["postings.amount"]["correction_allowed"]
-    assert not registry["inventory_changes.units_delta"]["correction_allowed"]
-    assert not registry["transactions.txn_id"]["correction_allowed"]
 
 
 def test_account_cycle_policy_is_closed_and_lifecycle_is_independent(
@@ -322,3 +261,13 @@ def test_pool_eligibility_never_invents_constituents() -> None:
     payload["eligibility"]["lot_ids"] = ["lot"]
     with pytest.raises(ValueError, match="pool_eligibility"):
         validate_declaration(payload)
+
+
+def test_registry_explicitly_prohibits_identity_and_inventory_assignments() -> None:
+    registry = {row["field_name"]: row for row in field_registry()}
+    assert registry["transactions.tags"]["rule_mode"] == "union"
+    assert registry["transactions.payee"]["correction_allowed"]
+    assert registry["transactions.event_state"]["rule_mode"] == "prohibited"
+    assert not registry["postings.amount"]["correction_allowed"]
+    assert not registry["inventory_changes.units_delta"]["correction_allowed"]
+    assert not registry["transactions.txn_id"]["correction_allowed"]

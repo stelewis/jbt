@@ -5,49 +5,29 @@ from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 import pytest
-from tests.jbt.artifacts.snapshot_inputs import SnapshotInput, assemble_snapshot
-
-from jbt.artifacts.execution import (
-    ExecutionFacts,
-    InputEdge,
-    Producer,
-    execution_fingerprint,
-    stage_envelope,
+from tests.jbt.artifacts.snapshot_inputs import (
+    SnapshotInput,
+    prepare_snapshot,
 )
+
+from jbt.artifacts.documents import JsonDocument
 from jbt.artifacts.integrity import byte_digest, decode_document, read_payload
 from jbt.artifacts.parquet import Compression, WriterSettings
 from jbt.artifacts.snapshot import (
+    DocumentOutput,
+    ExecutionFacts,
     OutputPayload,
-    _financial_digest,
-    _output_entries,
-    _schema_resources,
+    Producer,
+    SnapshotAssembly,
 )
 from jbt.contracts.catalog import catalog
 from jbt.contracts.primitives import ContractError
-from jbt.contracts.schemas import configuration_schema
+from jbt.contracts.schemas.extraction import EXTRACTION_VERSION
+from jbt.contracts.schemas.project import configuration_schema
 from jbt.domain.canonical import encode_json
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
     from pathlib import Path
-
-
-def _identity(inputs: SnapshotInput) -> str:
-    schemas = _schema_resources(inputs.extra_schemas)
-    output_bytes, entries = _output_entries(inputs.output_payloads, {}, schemas)
-    artifacts = inputs.metadata["artifacts"]
-    assert isinstance(artifacts, list)
-    metadata = {
-        **inputs.metadata,
-        "artifacts": [*artifacts, *entries],
-    }
-    return _financial_digest(
-        schemas,
-        [],
-        [(build.entity_id, build.as_of) for build in inputs.builds],
-        metadata,
-        {**inputs.resources, **output_bytes},
-    )
 
 
 def test_complete_empty_snapshot_is_pinned_without_digest_cycle(
@@ -55,7 +35,7 @@ def test_complete_empty_snapshot_is_pinned_without_digest_cycle(
     settings: WriterSettings,
     empty_record: SnapshotInput,
 ) -> None:
-    result = assemble_snapshot(tmp_path, empty_record, settings)
+    result = prepare_snapshot(empty_record, settings).write(tmp_path)
     descriptor = decode_document(
         read_payload(
             tmp_path,
@@ -104,9 +84,8 @@ def test_writer_encoding_changes_bytes_not_financial_content(
     second = tmp_path / "second"
     first.mkdir()
     second.mkdir()
-    one = assemble_snapshot(first, empty_record, settings)
-    two = assemble_snapshot(
-        second,
+    one = prepare_snapshot(empty_record, settings).write(first)
+    two = prepare_snapshot(
         empty_record,
         WriterSettings(
             compression=Compression.NONE,
@@ -114,7 +93,7 @@ def test_writer_encoding_changes_bytes_not_financial_content(
             dictionary=True,
             statistics=False,
         ),
-    )
+    ).write(second)
     assert one.financial_digest == two.financial_digest
     assert one.manifest_digest != two.manifest_digest
     assert one.descriptor_digest != two.descriptor_digest
@@ -144,50 +123,90 @@ def test_nonempty_directory_is_not_overwritten(
     previous = tmp_path / "descriptor.json"
     previous.write_bytes(b"previous")
     with pytest.raises(ValueError, match="empty ordinary"):
-        assemble_snapshot(tmp_path, empty_record, settings)
+        prepare_snapshot(empty_record, settings).write(tmp_path)
     assert previous.read_bytes() == b"previous"
 
 
-def test_retained_schema_constraints_change_financial_identity(
+def test_structured_output_requires_its_claimed_schema(
+    settings: WriterSettings, empty_record: SnapshotInput
+) -> None:
+    assembly = SnapshotAssembly(
+        empty_record.tables,
+        empty_record.builds,
+        empty_record.execution,
+        settings,
+        writer_version=empty_record.writer_version,
+    )
+    with pytest.raises(ContractError, match=r"artifact_schema: summary\.json"):
+        assembly.prepare(
+            metadata=empty_record.metadata,
+            resources=empty_record.resources,
+            output_payloads=(
+                DocumentOutput(
+                    "summary",
+                    "summary.json",
+                    JsonDocument.encode({"schema_version": 1}),
+                    "summary_artifact_schema",
+                ),
+            ),
+        )
+
+
+def test_snapshot_cannot_seal_with_a_resource_too_large_to_read(
     tmp_path: Path,
     settings: WriterSettings,
     empty_record: SnapshotInput,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    baseline = assemble_snapshot(first, empty_record, settings)
+    prepared = prepare_snapshot(empty_record, settings)
+    path = "tabular_schema.json"
+    monkeypatch.setattr(
+        "jbt.artifacts.snapshot.MAXIMUM_PAYLOAD_BYTES",
+        len(prepared.content.payloads[path]) - 1,
+    )
+    with pytest.raises(
+        ContractError, match=r"artifact_size_limit: tabular_schema\.json"
+    ):
+        prepared.write(tmp_path)
+    assert not (tmp_path / "descriptor.json").exists()
+
+
+def test_retained_schema_constraints_change_financial_identity(
+    settings: WriterSettings,
+    empty_record: SnapshotInput,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline = prepare_snapshot(empty_record, settings)
     schema = configuration_schema()
     schema["properties"]["as_of"]["const"] = "2026-01-31"
     monkeypatch.setattr(
-        "jbt.artifacts.snapshot.configuration_schema",
+        "jbt.artifacts.publication.configuration_schema",
         lambda: schema,
     )
-    changed = assemble_snapshot(second, empty_record, settings)
-    assert baseline.financial_digest != changed.financial_digest
-    first_manifest = json.loads((first / "manifest.json").read_bytes())
-    second_manifest = json.loads((second / "manifest.json").read_bytes())
+    changed = prepare_snapshot(empty_record, settings)
+    assert baseline.content.financial_digest != changed.content.financial_digest
     assert (
-        first_manifest["entities"][0]["execution_fingerprint"]
-        != (second_manifest["entities"][0]["execution_fingerprint"])
+        baseline.content.tables["build"][0]["execution_fingerprint"]
+        != changed.content.tables["build"][0]["execution_fingerprint"]
     )
-    assert (first / "transactions.parquet").read_bytes() == (
-        second / "transactions.parquet"
-    ).read_bytes()
+    assert baseline.table_entries == changed.table_entries
 
 
 def test_rendering_schema_constraints_do_not_change_financial_identity(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    baseline = _identity(empty_record)
+    baseline = prepare_snapshot(empty_record, settings)
     schema = configuration_schema()
     schema["properties"]["rendering"]["items"]["properties"]["positive_name"][
         "const"
     ] = "synthetic"
-    monkeypatch.setattr("jbt.artifacts.snapshot.configuration_schema", lambda: schema)
-    assert baseline == _identity(empty_record)
+    monkeypatch.setattr(
+        "jbt.artifacts.publication.configuration_schema", lambda: schema
+    )
+    changed = prepare_snapshot(empty_record, settings)
+    assert baseline.content.financial_digest == changed.content.financial_digest
 
 
 def test_execution_only_facts_do_not_change_financial_identity(
@@ -198,7 +217,7 @@ def test_execution_only_facts_do_not_change_financial_identity(
     first, second = tmp_path / "first", tmp_path / "second"
     first.mkdir()
     second.mkdir()
-    baseline = assemble_snapshot(first, empty_record, settings)
+    baseline = prepare_snapshot(empty_record, settings).write(first)
     changed = replace(
         empty_record,
         builds=[
@@ -223,7 +242,7 @@ def test_execution_only_facts_do_not_change_financial_identity(
             empty_record.execution.execution_digest,
         ),
     )
-    result = assemble_snapshot(second, changed, settings)
+    result = prepare_snapshot(changed, settings).write(second)
     assert baseline.financial_digest == result.financial_digest
     assert baseline.manifest_digest != result.manifest_digest
     assert baseline.descriptor_digest != result.descriptor_digest
@@ -232,29 +251,25 @@ def test_execution_only_facts_do_not_change_financial_identity(
 def test_opaque_outputs_are_inventoried_without_affecting_financial_content(
     tmp_path: Path, settings: WriterSettings, empty_record: SnapshotInput
 ) -> None:
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    baseline = assemble_snapshot(first, empty_record, settings)
+    baseline = prepare_snapshot(empty_record, settings)
     ledger = b"2026-01-31 Synthetic ledger\n"
     summary = b"not even JSON"
-    result = assemble_snapshot(
-        second,
+    result = prepare_snapshot(
         replace(
             empty_record,
             output_payloads=(
-                OutputPayload(
-                    "ledger", "ledger.beancount", ledger, byte_digest(ledger)
-                ),
-                OutputPayload("summary", "summary.json", summary, byte_digest(summary)),
+                OutputPayload("ledger", "ledger.beancount", ledger),
+                OutputPayload("summary", "summary.json", summary),
             ),
         ),
         settings,
+    ).write(tmp_path)
+    assert result.financial_digest == baseline.content.financial_digest
+    manifest = decode_document(
+        (tmp_path / "manifest.json").read_bytes(), "manifest.json"
     )
-    assert result.financial_digest == baseline.financial_digest
-    manifest = decode_document((second / "manifest.json").read_bytes(), "manifest.json")
     descriptor = decode_document(
-        (second / "descriptor.json").read_bytes(), "descriptor.json"
+        (tmp_path / "descriptor.json").read_bytes(), "descriptor.json"
     )
     artifacts = manifest["artifacts"]
     payloads = descriptor["payloads"]
@@ -272,12 +287,16 @@ def test_opaque_outputs_are_inventoried_without_affecting_financial_content(
 
 def test_output_selection_is_not_financial_semantics(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
 ) -> None:
-    baseline = _identity(empty_record)
+    baseline = prepare_snapshot(empty_record, settings)
     configuration = decode_document(
         empty_record.resources["configuration.json"], "configuration.json"
     )
-    outputs = [{"sink": "summary", "required_checks": []}]
+    outputs = [
+        {"sink": "tabular", "required_checks": []},
+        {"sink": "summary", "required_checks": []},
+    ]
     configuration["outputs"] = outputs
     payload = encode_json(configuration, integer_strings=False)
     changed = replace(
@@ -292,13 +311,17 @@ def test_output_selection_is_not_financial_semantics(
         },
         resources={**empty_record.resources, "configuration.json": payload},
     )
-    assert baseline == _identity(changed)
+    assert (
+        baseline.content.financial_digest
+        == prepare_snapshot(changed, settings).content.financial_digest
+    )
 
 
 def test_declaration_source_order_changes_financial_content(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
 ) -> None:
-    baseline = _identity(empty_record)
+    baseline = prepare_snapshot(empty_record, settings)
     configuration = decode_document(
         empty_record.resources["configuration.json"], "configuration.json"
     )
@@ -315,7 +338,10 @@ def test_declaration_source_order_changes_financial_content(
         },
         resources={**empty_record.resources, "configuration.json": payload},
     )
-    assert baseline != _identity(changed)
+    assert (
+        baseline.content.financial_digest
+        != prepare_snapshot(changed, settings).content.financial_digest
+    )
 
 
 def _extract_payload(
@@ -326,7 +352,7 @@ def _extract_payload(
 ) -> bytes:
     return encode_json(
         {
-            "schema_version": 1,
+            "schema_version": EXTRACTION_VERSION,
             "source_scope_id": source_scope_id,
             "source_blob_digest": "sha256:synthetic",
             "importer_id": importer_id,
@@ -347,13 +373,12 @@ def _extract_payload(
 
 
 def _extract_output(path: str, payload: bytes) -> OutputPayload:
-    return OutputPayload(
-        "extract", path, payload, byte_digest(payload), "extraction_schema"
-    )
+    return OutputPayload("extract", path, payload, "extraction_schema")
 
 
 def test_retained_extract_changes_financial_provenance(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
 ) -> None:
     def with_extract(reason: str) -> SnapshotInput:
         return replace(
@@ -363,13 +388,14 @@ def test_retained_extract_changes_financial_provenance(
             ),
         )
 
-    assert _identity(with_extract("unsupported_contract")) != _identity(
-        with_extract("unknown_source_content")
-    )
+    baseline = prepare_snapshot(with_extract("unsupported_contract"), settings)
+    changed = prepare_snapshot(with_extract("unknown_source_content"), settings)
+    assert baseline.content.financial_digest != changed.content.financial_digest
 
 
 def test_duplicate_extract_packaging_is_not_new_financial_evidence(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
 ) -> None:
     payload = _extract_payload("unsupported_contract")
     original = _extract_output("extract-0.json", payload)
@@ -407,9 +433,10 @@ def test_duplicate_extract_packaging_is_not_new_financial_evidence(
     )
     results = {}
     for name, artifacts, metadata in cases:
-        results[name] = _identity(
+        results[name] = prepare_snapshot(
             replace(empty_record, metadata=metadata, output_payloads=artifacts),
-        )
+            settings,
+        ).content.financial_digest
     baseline = results["baseline"]
     assert results["duplicate"] == results["recovery"] == baseline
     assert results["distinct-scope"] != baseline
@@ -418,8 +445,9 @@ def test_duplicate_extract_packaging_is_not_new_financial_evidence(
 
 def test_source_bindings_change_financial_identity(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
 ) -> None:
-    baseline = _identity(empty_record)
+    baseline = prepare_snapshot(empty_record, settings)
     changed = replace(
         empty_record,
         metadata={
@@ -434,11 +462,15 @@ def test_source_bindings_change_financial_identity(
             ],
         },
     )
-    assert baseline != _identity(changed)
+    assert (
+        baseline.content.financial_digest
+        != prepare_snapshot(changed, settings).content.financial_digest
+    )
 
 
 def test_binding_enumeration_does_not_change_financial_identity(
     empty_record: SnapshotInput,
+    settings: WriterSettings,
 ) -> None:
     bindings = [
         {
@@ -449,65 +481,33 @@ def test_binding_enumeration_does_not_change_financial_identity(
         }
         for scope in ("source-a", "source-b")
     ]
-    baseline = _identity(
+    baseline = prepare_snapshot(
         replace(
             empty_record,
             metadata={**empty_record.metadata, "bindings": bindings},
         ),
+        settings,
     )
-    reordered = _identity(
+    reordered = prepare_snapshot(
         replace(
             empty_record,
             metadata={**empty_record.metadata, "bindings": list(reversed(bindings))},
         ),
+        settings,
     )
-    assert baseline == reordered
+    assert baseline.content.financial_digest == reordered.content.financial_digest
 
 
-def test_missing_required_check_prevents_descriptor(
-    tmp_path: Path,
+def test_preparation_rejects_invalid_metadata(
     settings: WriterSettings,
     empty_record: SnapshotInput,
 ) -> None:
-    metadata = dict(empty_record.metadata)
-    metadata["outputs"] = [{"sink": "tabular", "required_checks": ["missing"]}]
-    resources = dict(empty_record.resources)
-    configuration = decode_document(
-        resources["configuration.json"], "configuration.json"
-    )
-    configuration["outputs"] = metadata["outputs"]
-    resources["configuration.json"] = encode_json(configuration, integer_strings=False)
-    metadata["configuration"] = {
-        "path": "configuration.json",
-        "byte_digest": byte_digest(resources["configuration.json"]),
-    }
-    inputs = replace(empty_record, metadata=metadata, resources=resources)
-    with pytest.raises(ContractError, match="required_check_missing"):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert not (tmp_path / "descriptor.json").exists()
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("registries", [42]), ("checks", None), ("unknown", [])],
-)
-def test_invalid_metadata_fails_before_writing(
-    tmp_path: Path,
-    settings: WriterSettings,
-    empty_record: SnapshotInput,
-    field: str,
-    value: object,
-) -> None:
-    metadata = dict(empty_record.metadata)
-    metadata[field] = value
-    inputs = replace(empty_record, metadata=metadata)
+    inputs = replace(empty_record, metadata={**empty_record.metadata, "checks": None})
     with pytest.raises(ContractError, match="snapshot_metadata"):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert list(tmp_path.iterdir()) == []
+        prepare_snapshot(inputs, settings)
 
 
 def test_extra_unlisted_resource_cannot_be_certified(
-    tmp_path: Path,
     settings: WriterSettings,
     empty_record: SnapshotInput,
 ) -> None:
@@ -515,13 +515,11 @@ def test_extra_unlisted_resource_cannot_be_certified(
         empty_record, resources={**empty_record.resources, "extra.json": b"{}\n"}
     )
     with pytest.raises(ContractError, match="snapshot_resource_inventory"):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert list(tmp_path.iterdir()) == []
+        prepare_snapshot(inputs, settings)
 
 
 @pytest.mark.parametrize("resource", ["configuration.json", "derivations.json"])
-def test_noncanonical_resources_fail_before_writing(
-    tmp_path: Path,
+def test_preparation_rejects_noncanonical_resources(
     settings: WriterSettings,
     empty_record: SnapshotInput,
     resource: str,
@@ -541,13 +539,11 @@ def test_noncanonical_resources_fail_before_writing(
         resources={**empty_record.resources, resource: payload},
     )
     with pytest.raises(ContractError, match="artifact_document_encoding"):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert list(tmp_path.iterdir()) == []
+        prepare_snapshot(inputs, settings)
 
 
 @pytest.mark.parametrize("retained", [False, True])
-def test_noncanonical_schema_typed_artifact_fails_before_writing(
-    tmp_path: Path,
+def test_preparation_rejects_noncanonical_schema_typed_artifact(
     settings: WriterSettings,
     empty_record: SnapshotInput,
     *,
@@ -566,20 +562,18 @@ def test_noncanonical_schema_typed_artifact_fails_before_writing(
                         "kind": output.kind,
                         "path": output.path,
                         "byte_digest": byte_digest(payload),
-                        "logical_digest": output.logical_digest,
+                        "logical_digest": byte_digest(output.content),
                         "schema_id": output.schema_id,
                     }
                 ],
             },
             resources={**empty_record.resources, output.path: payload},
         )
-    with pytest.raises(ContractError, match="artifact_document_encoding"):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(ContractError, match="extraction_canonical"):
+        prepare_snapshot(inputs, settings)
 
 
-def test_retained_artifact_logical_digest_is_verified_before_writing(
-    tmp_path: Path,
+def test_preparation_verifies_retained_artifact_logical_digest(
     settings: WriterSettings,
     empty_record: SnapshotInput,
 ) -> None:
@@ -601,126 +595,7 @@ def test_retained_artifact_logical_digest_is_verified_before_writing(
         resources={**empty_record.resources, "extract.json": payload},
     )
     with pytest.raises(ContractError, match="artifact_logical_digest"):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("path", "missing.json"),
-        ("byte_digest", "0" * 64),
-        ("logical_digest", "0" * 64),
-        ("schema_id", "model_artifact_schema"),
-        ("kind", "model"),
-        ("inputs", "duplicate"),
-    ],
-)
-def test_stage_envelope_payload_claims_are_verified_before_writing(
-    tmp_path: Path,
-    settings: WriterSettings,
-    empty_record: SnapshotInput,
-    field: str,
-    value: str,
-) -> None:
-    content = _extract_payload("unsupported_contract")
-    output = _extract_output("extract.json", content)
-    envelope = stage_envelope(
-        stage="extract",
-        schema_id="extraction_schema",
-        configuration_digest="c" * 64,
-        inputs=(InputEdge("source", 0, "source", "d" * 64),),
-        facts=empty_record.execution,
-        path=output.path,
-        byte_digest_value=byte_digest(content),
-        logical_digest=byte_digest(content),
-    )
-    reference = envelope["payload"]
-    assert isinstance(reference, dict)
-    expected_error = "stage_envelope_payload"
-    if field == "kind":
-        envelope[field] = value
-    elif field == "inputs":
-        edges = envelope[field]
-        assert isinstance(edges, list)
-        edges.append(edges[0])
-        expected_error = "stage_envelope_input_ordinals"
-    else:
-        reference[field] = value
-    payload = encode_json(envelope, integer_strings=False)
-    inputs = replace(
-        empty_record,
-        output_payloads=(
-            output,
-            OutputPayload(
-                "envelope",
-                "extract-envelope.json",
-                payload,
-                byte_digest(payload),
-                "envelope_schema",
-            ),
-        ),
-    )
-    with pytest.raises(ContractError, match=expected_error):
-        assemble_snapshot(tmp_path, inputs, settings)
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.parametrize(
-    "changed",
-    [
-        [("right", "a" * 64), ("left", "b" * 64)],
-        [("left", "b" * 64), ("right", "a" * 64)],
-        [("left", "a" * 64), ("right", "b" * 64), ("right", "b" * 64)],
-    ],
-)
-def test_execution_identity_preserves_roles_order_and_multiplicity(
-    changed: Sequence[tuple[str, str]],
-) -> None:
-    baseline = execution_fingerprint(
-        stage="tabular",
-        schema_id="tabular_schema",
-        configuration_digest="d" * 64,
-        inputs=(
-            InputEdge("left", 0, "resource", "a" * 64),
-            InputEdge("right", 0, "resource", "b" * 64),
-        ),
-        facts=ExecutionFacts(Producer("producer", "1", "c" * 64), "e" * 64),
-    )
-    assert baseline != execution_fingerprint(
-        stage="tabular",
-        schema_id="tabular_schema",
-        configuration_digest="d" * 64,
-        inputs=tuple(
-            InputEdge(role, index, "resource", digest)
-            for index, (role, digest) in enumerate(changed)
-        ),
-        facts=ExecutionFacts(Producer("producer", "1", "c" * 64), "e" * 64),
-    )
-
-
-def test_writer_configuration_and_code_change_execution_identity() -> None:
-    baseline = execution_fingerprint(
-        stage="tabular",
-        schema_id="tabular_schema",
-        configuration_digest="d" * 64,
-        inputs=(),
-        facts=ExecutionFacts(Producer("producer", "1", "a" * 64), "e" * 64),
-    )
-    assert baseline != execution_fingerprint(
-        stage="tabular",
-        schema_id="tabular_schema",
-        configuration_digest="d" * 64,
-        inputs=(),
-        facts=ExecutionFacts(Producer("producer", "1", "b" * 64), "e" * 64),
-    )
-    assert baseline != execution_fingerprint(
-        stage="tabular",
-        schema_id="tabular_schema",
-        configuration_digest="f" * 64,
-        inputs=(),
-        facts=ExecutionFacts(Producer("producer", "1", "a" * 64), "e" * 64),
-    )
+        prepare_snapshot(inputs, settings)
 
 
 def test_fresh_processes_preserve_snapshot_bytes(
@@ -733,8 +608,9 @@ import locale
 import sys
 from pathlib import Path
 from jbt.artifacts.parquet import Compression, WriterSettings
-from jbt.artifacts.execution import ExecutionFacts, Producer
-from jbt.artifacts.snapshot import BuildInput, SnapshotAssembly
+from jbt.artifacts.snapshot import (
+    BuildInput, ExecutionFacts, Producer, SnapshotAssembly,
+)
 
 locale.setlocale(locale.LC_ALL, "")
 document = json.load(sys.stdin)

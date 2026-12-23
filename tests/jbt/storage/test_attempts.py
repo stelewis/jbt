@@ -1,4 +1,3 @@
-import json
 import shutil
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -6,39 +5,31 @@ from typing import TYPE_CHECKING
 import pytest
 from tests.integration.conformance.attempt_reader import read_attempt
 from tests.integration.conformance.reader import ReaderError
-from tests.jbt.runtime.test_decisions import _build, _posting, report
-from tests.jbt.runtime.test_decisions import (
+from tests.jbt.runtime.review.test_commands import _build, _posting, report
+from tests.jbt.runtime.review.test_commands import (
     correction_root as correction_root,  # noqa: PLC0414 - fixture registration
 )
 
-from jbt.artifacts.attempt import decode_review_report, encode_review_report
+from jbt.artifacts.attempt import AttemptFailure, AttemptReport
 from jbt.artifacts.decisions import decode_decision_body
+from jbt.artifacts.integrity import byte_digest
 from jbt.artifacts.journal import decode_entry
 from jbt.contracts.primitives import ContractError
 from jbt.domain.canonical import encode_json
 from jbt.domain.ids import SemanticKey
-from jbt.domain.journal import (
-    JournalHead,
-    encode_entry,
-    encode_head,
-)
-from jbt.runtime.decisions import correct
-from jbt.runtime.decisions import report as inspect_report
+from jbt.domain.journal import encode_entry
 from jbt.runtime.inputs import InputCaptureError
-from jbt.runtime.worker import verify
+from jbt.runtime.replay import verify
+from jbt.runtime.review.commands import correct, retract
+from jbt.runtime.review.view import show
 from jbt.storage.attempts import (
     read_report,
     retain_attempt,
-    retain_model,
     retain_report,
-    selections,
 )
-from jbt.storage.local import (
-    StorageError,
-    put_retained,
-    read_retained,
-    writer_lock,
-)
+from jbt.storage.errors import StorageCode, StorageError
+from jbt.storage.lock import writer_lock
+from jbt.storage.retained import put_retained, read_retained
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -53,7 +44,9 @@ def test_exact_pinned_replay_ignores_later_live_journal_and_root_paths(
     release_execution: ObservedExecution,
 ) -> None:
     first = _build(correction_root, release_execution)
-    posting = _posting(report(correction_root, first["attempt_digest"]))
+    posting = _posting(
+        correction_root, report(correction_root, first["attempt_digest"])
+    )
     correct(
         correction_root,
         attempt=first["attempt_digest"],
@@ -65,36 +58,28 @@ def test_exact_pinned_replay_ignores_later_live_journal_and_root_paths(
         children=(),
         supersede=None,
     )
+    # Neither a new build nor its reviewed mutation depends on an earlier witness.
+    old_input = read_report(correction_root, first["attempt_digest"]).input_digest
+    (correction_root / "inputs" / first["attempt_digest"]).unlink()
     baseline = _build(correction_root, release_execution)
-    _, envelope = read_report(correction_root, baseline["attempt_digest"])
-    archived = decode_review_report(envelope)
-    selection = archived["selection"]
-    assert isinstance(selection, dict)
-    inputs = json.loads(read_retained(correction_root, selection["input_digest"]))
-    inputs["schema_version"] = 1
-    inputs["journal"]["reports"] = []
+    archived = read_report(correction_root, baseline["attempt_digest"])
     with writer_lock(correction_root) as lock:
-        selection["input_digest"] = put_retained(
-            correction_root, encode_json(inputs, integer_strings=False), lock=lock
-        )
-        legacy = retain_attempt(correction_root, selection["input_digest"], lock=lock)
-        archived["attempt_digest"] = legacy
+        mismatched = retain_attempt(correction_root, old_input, lock=lock)
         retain_report(
-            correction_root, legacy, encode_review_report(archived), lock=lock
+            correction_root,
+            replace(archived, attempt_digest=mismatched, input_digest=old_input),
+            lock=lock,
         )
     head = (correction_root / "journal/head.json").read_bytes()
-    with pytest.raises(ContractError, match="input_snapshot_schema"):
-        correct(
+    with pytest.raises(ContractError, match="attempt_journal_selection"):
+        retract(
             correction_root,
-            attempt=legacy,
-            identifier=posting["txn_id"],
-            decision_key="legacy-description",
-            reason="A legacy selection cannot authorize a new decision",
-            field="transactions.narration",
-            value="legacy",
-            children=(),
-            supersede=None,
+            attempt=mismatched,
+            decision_key="category",
+            reason="report and input disagree",
         )
+    with pytest.raises(ReaderError, match="report journal selection"):
+        read_attempt(correction_root, mismatched)
     assert (correction_root / "journal/head.json").read_bytes() == head
     correct(
         correction_root,
@@ -108,13 +93,10 @@ def test_exact_pinned_replay_ignores_later_live_journal_and_root_paths(
         supersede=None,
     )
     (correction_root / "project.json").unlink()
-    if (correction_root / "cache").exists():
-        shutil.rmtree(correction_root / "cache")
     (correction_root / "journal/head.json").write_bytes(b"damaged later metadata\n")
     (correction_root / "journal/entries/0000000000000000002.json").write_bytes(
         b"damaged later entry\n"
     )
-    (correction_root / "attempts/index.json").write_bytes(b"damaged later index\n")
     moved = correction_root.parent / "relocated"
     correction_root.rename(moved)
     result = verify(
@@ -123,8 +105,17 @@ def test_exact_pinned_replay_ignores_later_live_journal_and_root_paths(
         execution=release_execution,
     )
     assert result["equal"]
-    assert result["reused"] == 0
     assert read_attempt(moved, baseline["attempt_digest"])["failure"] is None
+
+
+def test_first_build_does_not_reinitialize_a_missing_journal(
+    correction_root: Path,
+    release_execution: ObservedExecution,
+) -> None:
+    shutil.rmtree(correction_root / "journal")
+    with pytest.raises(InputCaptureError, match="missing: journal"):
+        _build(correction_root, release_execution)
+    assert not (correction_root / "journal").exists()
 
 
 def test_capture_rejects_journal_damage_with_retained_located_error(
@@ -132,7 +123,9 @@ def test_capture_rejects_journal_damage_with_retained_located_error(
     release_execution: ObservedExecution,
 ) -> None:
     first = _build(correction_root, release_execution)
-    posting = _posting(report(correction_root, first["attempt_digest"]))
+    posting = _posting(
+        correction_root, report(correction_root, first["attempt_digest"])
+    )
     correct(
         correction_root,
         attempt=first["attempt_digest"],
@@ -146,29 +139,22 @@ def test_capture_rejects_journal_damage_with_retained_located_error(
     )
     baseline = _build(correction_root, release_execution)
     entry = correction_root / "journal/entries/0000000000000000001.json"
-    head = correction_root / "journal/head.json"
-    original_entry, original_head = entry.read_bytes(), head.read_bytes()
+    original_entry = entry.read_bytes()
     current = (correction_root / "current.json").read_bytes()
-    for damage in ("edited", "truncated", "rollback"):
-        entry.write_bytes(original_entry)
-        head.write_bytes(original_head)
-        if damage == "edited":
-            entry.write_bytes(
-                encode_entry(replace(decode_entry(original_entry), reason="edited"))
-            )
-        else:
-            entry.unlink()
-            if damage == "rollback":
-                head.write_bytes(encode_head(JournalHead(0, None)))
-        with pytest.raises(InputCaptureError) as failure:
-            _build(correction_root, release_execution)
-        retained = read_attempt(correction_root, failure.value.attempt)
-        assert retained["model"] is None, damage
-        assert retained["failure"] is not None, damage
-        assert (correction_root / "current.json").read_bytes() == current, damage
+    entry.write_bytes(
+        encode_entry(replace(decode_entry(original_entry), reason="edited"))
+    )
+    with pytest.raises(InputCaptureError, match="head_digest_mismatch") as failure:
+        _build(correction_root, release_execution)
+    retained = read_attempt(correction_root, failure.value.attempt)
+    assert retained["evidence"] is None
+    assert retained["failure"] == {
+        "code": "head_digest_mismatch",
+        "location": "journal.head",
+    }
+    assert (correction_root / "current.json").read_bytes() == current
 
     entry.write_bytes(original_entry)
-    head.write_bytes(original_head)
     payload_digest = decode_entry(original_entry).payload_digest
     assert payload_digest is not None
     body = decode_decision_body(read_retained(correction_root, payload_digest))
@@ -178,7 +164,7 @@ def test_capture_rejects_journal_damage_with_retained_located_error(
     )
     with pytest.raises(InputCaptureError, match="corrupt: inputs") as edited:
         _build(correction_root, release_execution)
-    assert report(correction_root, edited.value.attempt)["model"] is None
+    assert report(correction_root, edited.value.attempt)["evidence"] is None
     with pytest.raises(StorageError, match="local storage: corrupt"):
         verify(
             correction_root,
@@ -190,7 +176,7 @@ def test_capture_rejects_journal_damage_with_retained_located_error(
     basis.unlink()
     with pytest.raises(InputCaptureError, match="missing: inputs") as missing:
         _build(correction_root, release_execution)
-    assert report(correction_root, missing.value.attempt)["model"] is None
+    assert report(correction_root, missing.value.attempt)["evidence"] is None
     with pytest.raises(StorageError, match="local storage: missing"):
         verify(
             correction_root,
@@ -205,7 +191,9 @@ def test_uncommitted_suffix_is_explicit_and_never_applied(
     release_execution: ObservedExecution,
 ) -> None:
     first = _build(correction_root, release_execution)
-    posting = _posting(report(correction_root, first["attempt_digest"]))
+    posting = _posting(
+        correction_root, report(correction_root, first["attempt_digest"])
+    )
     recorded = correct(
         correction_root,
         attempt=first["attempt_digest"],
@@ -232,8 +220,8 @@ def test_uncommitted_suffix_is_explicit_and_never_applied(
     published = _build(correction_root, release_execution)
     retained = read_attempt(correction_root, published["attempt_digest"])
     assert retained["selection"]["uncommitted_sequences"] == [2]
-    assert len(retained["model"]["review"]["receipts"]) == 1
-    assert _posting(retained)["category_id"] == "expense"
+    assert len(retained["evidence"]["review"]["receipts"]) == 1
+    assert _posting(correction_root, retained)["category_id"] == "expense"
 
 
 def test_attempt_witnesses_are_distinct_and_reports_never_replaced(
@@ -245,58 +233,49 @@ def test_attempt_witnesses_are_distinct_and_reports_never_replaced(
         first = retain_attempt(tmp_path, selected, lock=lock)
         second = retain_attempt(tmp_path, selected, lock=lock)
         assert first != second
-        assert selections(tmp_path, lock=lock) == (payload, payload)
-        seal = retain_report(tmp_path, first, b"first report", lock=lock)
-        assert retain_report(tmp_path, first, b"first report", lock=lock) == seal
+        report_one = AttemptReport(
+            first, selected, None, (), [], None, None, AttemptFailure("first", "test")
+        )
+        report_two = replace(report_one, attempt_digest=second)
+        seal = retain_report(tmp_path, report_one, lock=lock)
+        assert retain_report(tmp_path, report_one, lock=lock) == seal
         with pytest.raises(StorageError):
-            retain_report(tmp_path, first, b"changed report", lock=lock)
-        second_seal = retain_report(tmp_path, second, b"second report", lock=lock)
-    assert read_report(tmp_path, first) == (seal, b"first report")
-    assert read_report(tmp_path, second) == (second_seal, b"second report")
+            retain_report(
+                tmp_path,
+                replace(report_one, failure=AttemptFailure("changed", "test")),
+                lock=lock,
+            )
+        retain_report(tmp_path, report_two, lock=lock)
+    assert read_report(tmp_path, first) == report_one
+    assert read_report(tmp_path, second) == report_two
+    (tmp_path / "attempts" / f"{second}.report").write_bytes(
+        encode_json({"report_digest": seal}, integer_strings=False)
+    )
+    with pytest.raises(ContractError, match="attempt_report_lineage"):
+        read_report(tmp_path, second)
+    (tmp_path / "inputs" / first).unlink()
+    with pytest.raises(StorageError) as missing:
+        read_report(tmp_path, first)
+    assert missing.value.code is StorageCode.MISSING
 
 
-def test_review_rejects_schema_invalid_model_with_a_valid_digest(
+def test_review_rejects_schema_invalid_evidence_with_a_valid_digest(
     tmp_path: Path,
 ) -> None:
     with writer_lock(tmp_path) as lock:
         selected = put_retained(tmp_path, b"selection", lock=lock)
         attempt = retain_attempt(tmp_path, selected, lock=lock)
-        invalid_model = retain_model(tmp_path, b"{}\n", lock=lock)
-        seal = encode_review_report(
-            {
-                "schema_version": 3,
-                "attempt_digest": attempt,
-                "selection": {
-                    "input_digest": selected,
-                    "journal_head": None,
-                    "uncommitted_sequences": [],
-                },
-                "model_digest": invalid_model,
-                "checks": [],
-                "failure": None,
-            }
+        payload = b"{}\n"
+        invalid_evidence = byte_digest(payload)
+        evidence_dir = tmp_path / "review-evidence"
+        evidence_dir.mkdir()
+        (evidence_dir / invalid_evidence).write_bytes(payload)
+        retain_report(
+            tmp_path,
+            AttemptReport(
+                attempt, selected, None, (), [], invalid_evidence, "b" * 64, None
+            ),
+            lock=lock,
         )
-        retain_report(tmp_path, attempt, seal, lock=lock)
-    with pytest.raises(ContractError, match=r"artifact_schema: model\.json"):
-        inspect_report(tmp_path, attempt)
-
-
-@pytest.mark.parametrize("damage", ["marker", "index", "witness", "orphan"])
-def test_attempt_inventory_damage_fails_closed(tmp_path: Path, damage: str) -> None:
-    with writer_lock(tmp_path) as lock:
-        selected = put_retained(
-            tmp_path, encode_json({"journal": None}, integer_strings=False), lock=lock
-        )
-        attempt = retain_attempt(tmp_path, selected, lock=lock)
-    if damage == "marker":
-        (tmp_path / "attempts.version").unlink()
-    elif damage == "index":
-        (tmp_path / "attempts/index.json").unlink()
-    elif damage == "witness":
-        (tmp_path / "attempts" / f"{attempt}.selection").write_bytes(b"edited witness")
-    else:
-        (tmp_path / "attempts" / f"{'f' * 64}.selection").write_bytes(
-            b"unlisted witness"
-        )
-    with writer_lock(tmp_path) as lock, pytest.raises((ContractError, StorageError)):
-        selections(tmp_path, lock=lock)
+    with pytest.raises(ContractError, match="artifact_schema: review evidence"):
+        show(tmp_path, attempt=attempt, identifier=None)

@@ -1,13 +1,13 @@
 import json
 from fractions import Fraction
-from importlib import metadata
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from tests.fixtures.financial_build import build_fixture
+from tests.fixtures.installed_importers import install_importers
 from tests.fixtures.synthetic_importer.synthetic_statements.adapter import SECTION
 from tests.fixtures.synthetic_importer.synthetic_statements.brokerage import importer
-from tests.integration.conformance.attempt_reader import read_attempt
+from tests.integration.conformance.attempt_reader import attempt_tables, read_attempt
 from tests.integration.conformance.corpus import approved_schemas
 from tests.integration.conformance.reader import read_snapshot, replay_rows
 from tests.integration.conformance.test_booking_processor import (
@@ -21,19 +21,22 @@ from tests.integration.conformance.test_booking_processor import (
     _value,
 )
 
+from jbt.artifacts.review_targets import read_target
 from jbt.cli import _run as run_cli
 from jbt.cli import parser
 from jbt.domain.canonical import encode_json
-from jbt.runtime.decisions import LotSelectionRequest, TransferRequest, decide
-from jbt.runtime.execution import decode_execution
-from jbt.runtime.worker import BuildAttemptError, build
-from jbt.storage.local import acquire, writer_lock
+from jbt.runtime.publish import BuildAttemptError
+from jbt.runtime.review.commands import decide
+from jbt.runtime.review.requests import LotSelectionRequest, TransferRequest
+from jbt.storage.acquisition import acquire
+from jbt.storage.journal import initialize_journal
+from jbt.storage.lock import writer_lock
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from jbt.runtime.execution import ObservedExecution
-    from jbt.runtime.worker import BuildReport
+    from jbt.runtime.publish import BuildReport
 
 pytestmark = pytest.mark.integration
 
@@ -41,6 +44,8 @@ pytestmark = pytest.mark.integration
 def test_booking_commands_record_and_publish_reviewed_operands(
     tmp_path: Path, release_execution: ObservedExecution
 ) -> None:
+    with writer_lock(tmp_path) as lock:
+        initialize_journal(tmp_path, lock=lock)
     project, _, _ = _authored_project("expensed", "STRICT", retain_source=False)
     project["configuration"]["outputs"] = [{"sink": "tabular", "required_checks": []}]
     events = {
@@ -64,7 +69,7 @@ def test_booking_commands_record_and_publish_reviewed_operands(
     (tmp_path / "project.json").write_bytes(encode_json(project, integer_strings=False))
 
     def run_build() -> BuildReport:
-        return build(
+        return build_fixture(
             tmp_path,
             project="project.json",
             execution=release_execution,
@@ -91,7 +96,7 @@ def test_booking_commands_record_and_publish_reviewed_operands(
 
     with pytest.raises(BuildAttemptError) as unordered:
         run_build()
-    initial = read_attempt(tmp_path, unordered.value.attempt)["model"]
+    initial = read_attempt(tmp_path, unordered.value.attempt)["evidence"]
     assert {item["code"] for item in initial["findings"] if item["blocking"]} == {
         "missing_order"
     }
@@ -115,7 +120,7 @@ def test_booking_commands_record_and_publish_reviewed_operands(
 
     with pytest.raises(BuildAttemptError) as ambiguous:
         run_build()
-    blocked = read_attempt(tmp_path, ambiguous.value.attempt)["model"]
+    blocked = read_attempt(tmp_path, ambiguous.value.attempt)["evidence"]
     (issue,) = blocked["inventory_issues"]
     assert issue["code"] == "ambiguous_lot"
     lots = {item["broker_lot_id"]: item["lot_id"] for item in issue["candidates"]}
@@ -136,12 +141,15 @@ def test_booking_commands_record_and_publish_reviewed_operands(
     )
 
     published = run_build()
-    final = read_attempt(tmp_path, published["attempt_digest"])["model"]
-    assert [item["outcome"] for item in final["review"]["receipts"]] == [
+    final = read_attempt(tmp_path, published["attempt_digest"])
+    assert [item["outcome"] for item in final["evidence"]["review"]["receipts"]] == [
         "applied",
         "applied",
     ]
-    changes, _ = _reductions(final["tables"], events["sale"])
+    tables = attempt_tables(
+        tmp_path, final, "postings", "inventory_changes", "disposals"
+    )
+    changes, _ = _reductions(tables, events["sale"])
     assert {
         item["lot_id"]: (_value(item, "units_delta"), _value(item, "principal_delta"))
         for item in changes
@@ -153,18 +161,12 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
     release_execution: ObservedExecution,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    package, version = "jbt-synthetic-statements", "1.2.3"
-    distribution = SimpleNamespace(
-        metadata=SimpleNamespace(get_all={"Name": [package], "Version": [version]}.get),
-        read_text=lambda _name: None,
+    install_importers(
+        monkeypatch,
+        {importer.profile: lambda: importer},
+        package="jbt-synthetic-statements",
+        version="1.2.3",
     )
-    entry = SimpleNamespace(
-        name=importer.profile, dist=distribution, load=lambda: importer
-    )
-    monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [entry])
-    execution = release_execution.document()
-    execution["distributions"].append({"name": package, "version": version})
-    observed = decode_execution(encode_json(execution, integer_strings=False))
     project, _, _ = _authored_project("expensed", "STRICT", retain_source=False)
     _transit_position(project)
     accounts = {d["key"]: d["payload"] for d in project["declarations"]}
@@ -174,6 +176,8 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
     )
     root = tmp_path / "record"
     root.mkdir()
+    with writer_lock(root) as lock:
+        initialize_journal(root, lock=lock)
 
     def retain_statement(
         key: str, scope: str, closing: int, entries: list[dict]
@@ -198,7 +202,7 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
                 retry_key=key,
                 acquired_at="2026-02-02T00:00:00Z",
                 source_scope_id=scope,
-                importer_id=entry.name,
+                importer_id=importer.profile,
                 lock=lock,
             )
         return receipt.accession_id
@@ -253,10 +257,10 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
         (root / "project.json").write_bytes(encode_json(project, integer_strings=False))
 
     def run() -> BuildReport:
-        return build(
+        return build_fixture(
             root,
             project="project.json",
-            execution=observed,
+            execution=release_execution,
             comparison_baseline=None,
         )
 
@@ -264,9 +268,10 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
     with pytest.raises(BuildAttemptError) as unlinked:
         run()
     unlinked_report = read_attempt(root, unlinked.value.attempt)
-    initial = unlinked_report["model"]
+    initial = unlinked_report["evidence"]
     assert initial is not None, unlinked_report["failure"]
-    outgoing, incoming = _transfer_members(initial, 2)
+    tail = tuple(read_target(item) for item in initial["review"]["tail"])
+    outgoing, incoming = _transfer_members(tail, 2)
     decide(
         root,
         attempt=unlinked.value.attempt,
@@ -278,7 +283,7 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
 
     with pytest.raises(BuildAttemptError) as ambiguous:
         run()
-    blocked = read_attempt(root, ambiguous.value.attempt)["model"]
+    blocked = read_attempt(root, ambiguous.value.attempt)["evidence"]
     (issue,) = blocked["inventory_issues"]
     assert issue["code"] == "ambiguous_lot"
     lots = {item["broker_lot_id"]: item["lot_id"] for item in issue["candidates"]}
@@ -298,7 +303,11 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
     )
 
     baseline = run()
-    prior = read_attempt(root, baseline["attempt_digest"])["model"]["tables"]
+    prior = read_snapshot(
+        root / baseline["generation"],
+        descriptor_digest=baseline["descriptor_digest"],
+        expected_schema_digests=approved_schemas(),
+    ).tables
     assert _inventory_totals(
         replay_rows(prior, entity=project["entity_id"]), "shares"
     ) == (6, 48)
@@ -306,7 +315,7 @@ def test_revised_brokerage_history_publishes_only_after_review(  # noqa: PLR0915
     select_statement("revised", "2026-01-14", 4, 18, 18)
     with pytest.raises(BuildAttemptError) as stale:
         run()
-    stale_model = read_attempt(root, stale.value.attempt)["model"]
+    stale_model = read_attempt(root, stale.value.attempt)["evidence"]
     assert [row["outcome"] for row in stale_model["review"]["receipts"]] == [
         "applied",
         "changed",

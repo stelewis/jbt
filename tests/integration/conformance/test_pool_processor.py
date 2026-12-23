@@ -4,7 +4,7 @@ from datetime import date
 from fractions import Fraction
 
 import pytest
-from tests.integration.conformance.corpus import _read_spec, exact, load_case
+from tests.integration.conformance.corpus import exact, read_spec
 from tests.integration.conformance.reader import allocation_ancestors, replay_rows
 from tests.integration.conformance.test_booking_processor import (
     ROUNDING,
@@ -20,17 +20,18 @@ from tests.integration.conformance.test_booking_processor import (
     _value,
 )
 from tests.jbt.artifacts.snapshot_inputs import validate_projection
-from tests.jbt.model.test_quantity import history, source
+from tests.jbt.model.test_resolution import history, source
 
-from jbt.artifacts.beancount import BeancountProjectionError
+from jbt.artifacts.beancount.policy import BeancountProjectionError
 from jbt.contracts.primitives import ContractError
-from jbt.contracts.schemas import model_artifact_schema, validate_document
+from jbt.contracts.values import text
 from jbt.domain.canonical import JsonValue, encode_json
 from jbt.domain.identity import child_id, revision_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
-from jbt.runtime.build import _derivations
-from jbt.runtime.decisions import TransferRequest
+from jbt.runtime.derivations import derivation_catalog
+from jbt.runtime.inventory import inventory_issues
 from jbt.runtime.outputs import ledger
+from jbt.runtime.review.requests import TransferRequest
 
 pytestmark = pytest.mark.integration
 POSITIONS = {
@@ -142,7 +143,7 @@ def _transfer_extracts(project: dict) -> tuple[bytes, ...]:
 def _pool_fixture(
     *, transfer: bool, foreign_fees: bool = False, fee_method: str = "pro_rata_units"
 ) -> tuple[dict, tuple[bytes, ...], dict]:
-    spec = _read_spec("pools.json")
+    spec = read_spec("pools.json")
     project, extracts, _ = _authored_project("expensed", "AVERAGE", retain_source=False)
     if transfer:
         extracts = _transfer_extracts(project)
@@ -254,15 +255,15 @@ def _pool_fixture(
 def test_pools_replay_fixture_through_reviewed_transit_and_conversion() -> None:
     value, extracts, quote = _pool_fixture(transfer=True)
     _, initial = _run(value, extracts)
-    outgoing, incoming = _transfer_members(initial, 6)
+    outgoing, incoming = _transfer_members(initial.tail, 6)
     link = _reviewed_decision(initial, TransferRequest((outgoing,), (incoming,), "Q"))
     project, model = _run(value, extracts, (link,))
-    assert not [item for item in model["findings"] if item["blocking"]]
-    tables = model["tables"]
+    assert not [item for item in model.book.resolution.findings if item.blocking]
+    tables = model.tables
     validate_projection(project, tables)
-    derivations, _ = _derivations(project, model["derivations"])
+    derivations, _ = derivation_catalog(project, model.derivations)
     assert any(row["derivation_id"] == "pooled-cost-v1" for row in derivations)
-    expected = load_case("pools").expected_answers
+    expected = read_spec("pools.json")["expected_answers"]
     replay = replay_rows(tables, entity=project.entity.value)
     pools = {
         key[3]: holding for key, holding in replay.inventory.items() if key[2] == "pool"
@@ -276,7 +277,7 @@ def test_pools_replay_fixture_through_reviewed_transit_and_conversion() -> None:
     postings = {row["posting_id"]: row["txn_id"] for row in tables["postings"]}
     roots = {
         row["lot_id"]: {"pool-buy1": "L1", "pool-buy2": "L2", "fx-entry": "LEUR"}[
-            transactions[postings[row["origin_posting_id"]]]
+            text(transactions[postings[row["origin_posting_id"]]], "narration")
         ]
         for row in tables["lots"]
     }
@@ -295,11 +296,10 @@ def test_pools_replay_fixture_through_reviewed_transit_and_conversion() -> None:
     prefix = replay_rows(
         tables, entity=project.entity.value, effective_date=date(2026, 1, 5)
     )
-    held = prefix.inventory[
-        project.entity.value, "transit-Q", "pool", transit["pool_id"]
-    ]
+    pool_id = text(transit["pool_id"], "transit pool")
+    held = prefix.inventory[project.entity.value, "transit-Q", "pool", pool_id]
     assert (held.units, held.principal) == (6, 72)
-    assert pools[transit["pool_id"]].units == 0
+    assert pools[pool_id].units == 0
     (disposal,) = tables["disposals"]
     (released,) = [
         row
@@ -353,8 +353,7 @@ def test_pool_rejects_unproven_conversion_without_partial_entry(
     else:
         quote["source_commodity_id"] = source_currency
     _, model = _run(value, extracts)
-    validate_document(model, model_artifact_schema())
-    (issue,) = model["inventory_issues"]
+    (issue,) = inventory_issues(model.book)
     assert issue["code"] == "pool_component_conversion_invalid_or_missing"
     for table in (
         "transactions",
@@ -363,7 +362,7 @@ def test_pool_rejects_unproven_conversion_without_partial_entry(
         "inventory_changes",
         "component_conversions",
     ):
-        assert not model["tables"][table]
+        assert not model.tables[table]
 
 
 def test_pool_rounds_converted_fees_and_consumes_the_exact_residual() -> None:
@@ -379,8 +378,8 @@ def test_pool_rounds_converted_fees_and_consumes_the_exact_residual() -> None:
             ],
         )
     project, model = _run(value, extracts)
-    assert not [item for item in model["findings"] if item["blocking"]]
-    tables = model["tables"]
+    assert not [item for item in model.book.resolution.findings if item.blocking]
+    tables = model.tables
     validate_projection(project, tables)
     prefix = replay_rows(
         tables, entity=project.entity.value, effective_date=date(2026, 1, 7)
@@ -453,8 +452,8 @@ def test_closed_pool_reopens_under_dated_revision_with_new_fee_evidence() -> Non
         origin="new-holding",
     )
     project, model = _run(value, extracts)
-    assert not [item for item in model["findings"] if item["blocking"]]
-    tables = model["tables"]
+    assert not [item for item in model.book.resolution.findings if item.blocking]
+    tables = model.tables
     validate_projection(project, tables)
     entity = project.entity.value
     key = entity, "foreign-shares", "pool", "PFX"

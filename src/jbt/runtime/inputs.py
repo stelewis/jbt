@@ -1,61 +1,50 @@
 """Retain complete build selections before executing any financial stage."""
 
 # Exception arguments are stable codes, not message formatting.
-# ruff: noqa: EM101
 
 from __future__ import annotations
 
-import errno
-import os
-import stat
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
-from jbt.artifacts.attempt import encode_review_report
+from jbt.artifacts.attempt import AttemptReport
 from jbt.artifacts.integrity import (
     ArtifactIntegrityError,
     decode_document,
     require_digest,
 )
-from jbt.artifacts.journal import decode_entry, decode_head
+from jbt.artifacts.journal import decode_entry, read_head
 from jbt.contracts.primitives import ContractError, require
-from jbt.contracts.schemas import REVIEW_REPORT_VERSION
+from jbt.contracts.values import document, integer, objects, strings, text
 from jbt.domain.canonical import encode_json
 from jbt.domain.errors import DomainError
-from jbt.domain.journal import encode_entry, encode_head, select_journal
+from jbt.domain.journal import select_journal
+from jbt.extraction import ExtractionError
+from jbt.runtime.authentication import authenticate_decisions
 from jbt.runtime.execution import decode_execution, select_importers
-from jbt.runtime.project import (
-    Project,
-    document,
-    integer,
-    objects,
-    read_project,
-    strings,
-    text,
-)
+from jbt.runtime.failures import failure_facts
+from jbt.runtime.project import read_project
 from jbt.runtime.temporal import timezone_provenance
+from jbt.storage.acquisition import Acquisition, inventory, read_acquisition
 from jbt.storage.attempts import retain_attempt, retain_report
-from jbt.storage.local import (
-    Acquisition,
-    Current,
-    StorageError,
-    inventory,
-    put_retained,
-    read_acquisition,
-    read_retained,
-)
+from jbt.storage.errors import StorageError
+from jbt.storage.journal import read_journal
+from jbt.storage.retained import put_retained, read_retained
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
+    from jbt.domain.canonical import JsonValue
     from jbt.domain.journal import JournalSelection
-    from jbt.model.corrections import Decision
+    from jbt.model.review import Decision
     from jbt.runtime.execution import ObservedExecution, SelectedExecution
-    from jbt.storage.local import WriterLock
+    from jbt.runtime.project import Project
+    from jbt.storage.lock import WriterLock
 
-MAXIMUM_PROJECT_BYTES = 16 * 1024 * 1024
-_INPUT_SNAPSHOT_SCHEMA_VERSION = 2
+type ImporterSelector = Callable[[tuple[str, ...]], SelectedExecution]
+type ProjectResolver = Callable[[ImporterSelector], dict[str, object]]
+_INPUT_SNAPSHOT_SCHEMA_VERSION = 4
 
 
 def require_snapshot_version(record: Mapping[str, object]) -> None:
@@ -68,28 +57,11 @@ def require_snapshot_version(record: Mapping[str, object]) -> None:
     )
 
 
-def _timezone_rules(value: object) -> bytes:
-    rules = document(value)
-    require(
-        set(rules)
-        == {
-            "distribution",
-            "version",
-            "iana_version",
-            "rules_sha256",
-            "gap_policy",
-            "overlap_policy",
-        }
-        and rules["distribution"] == "tzdata"
-        and rules["gap_policy"] == "reject"
-        and rules["overlap_policy"] == "require_explicit_offset",
-        "timezone_rules_schema",
-        "inputs",
-    )
-    text(rules["version"], "timezone_rules.version")
-    text(rules["iana_version"], "timezone_rules.iana_version")
-    require_digest(text(rules["rules_sha256"], "timezone_rules.rules_sha256"))
-    return encode_json(rules, integer_strings=False)
+def read_selection(root: Path, digest: str) -> dict[str, JsonValue]:
+    """Read a retained selection of the supported schema version."""
+    record = document(decode_document(read_retained(root, digest), "inputs"))
+    require_snapshot_version(record)
+    return record
 
 
 class InputCaptureError(ContractError):
@@ -111,128 +83,30 @@ class InputSnapshot:
 
     digest: str
     project_digest: str
-    execution_digest: str
-    timezone_rules: bytes
     acquisitions: tuple[Acquisition, ...]
     documents: tuple[Acquisition, ...]
-    baseline_path: str | None
     baseline_digest: str | None
     journal: JournalSelection
-    journal_headers: tuple[str, ...]
     journal_bases: tuple[str, ...]
     journal_uncommitted: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
-class CapturedInputs:
-    """A retained selection and its prepared execution dependencies."""
+class PinnedInputs:
+    """Everything one execution reads, fixed before computation."""
 
-    attempt_digest: str
     snapshot: InputSnapshot
     project: Project
     execution: SelectedExecution
     decisions: tuple[Decision, ...]
 
 
-def canonical_root(root: Path) -> Path:
-    """Canonicalize selected root ancestors, not retained descendants."""
-    selected = root.absolute()
-    require(not selected.is_symlink(), "symlink_root", "root")
-    try:
-        return selected.resolve()
-    except (OSError, RuntimeError) as error:
-        raise ContractError("symlink_root", "root") from error
+@dataclass(frozen=True, slots=True)
+class CapturedInputs:
+    """A retained selection witnessed by its attempt."""
 
-
-def confined(root: Path, relative: str) -> Path:
-    """Resolve only ordinary descendants without symlink traversal."""
-    parts = relative.split("/")
-    require(
-        bool(relative)
-        and not relative.startswith("/")
-        and "\\" not in relative
-        and ":" not in relative
-        and all(part not in {"", ".", ".."} for part in parts),
-        "relative_path_required",
-        "inputs",
-    )
-    path = root.joinpath(*parts)
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError) as error:
-        raise ContractError("symlink_path", "inputs") from error
-    require(resolved == path.absolute(), "symlink_path", "inputs")
-    return path
-
-
-def read_project_file(root: Path, relative: str) -> bytes:
-    """Capture an ordinary quiescent file once, with a bounded read."""
-    confined(root, relative)
-    parts = relative.split("/")
-    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for part in parts[:-1]:
-            child = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
-            )
-            os.close(directory)
-            directory = child
-        descriptor = os.open(
-            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-        )
-    except OSError as error:
-        os.close(directory)
-        if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise ContractError("symlink_path", "project") from error
-        raise
-    try:
-        before = os.fstat(descriptor)
-        require(
-            stat.S_ISREG(before.st_mode) and before.st_size <= MAXIMUM_PROJECT_BYTES,
-            "project_file_type_or_size",
-            "project",
-        )
-        chunks = []
-        remaining = MAXIMUM_PROJECT_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(remaining, 64 * 1024))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        result = b"".join(chunks)
-        after = os.fstat(descriptor)
-        live = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
-        require(
-            len(result) == before.st_size
-            and (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime_ns,
-                before.st_ctime_ns,
-            )
-            == (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-            )
-            == (
-                live.st_dev,
-                live.st_ino,
-                live.st_size,
-                live.st_mtime_ns,
-                live.st_ctime_ns,
-            ),
-            "project_changed_during_capture",
-            "project",
-        )
-        return result
-    finally:
-        os.close(descriptor)
-        os.close(directory)
+    attempt_digest: str
+    pinned: PinnedInputs
 
 
 def require_source_size(acquisition: Acquisition, maximum_bytes: int) -> None:
@@ -284,53 +158,45 @@ def _document_acquisitions(root: Path, project: Project) -> tuple[Acquisition, .
     return result
 
 
-def _capture_inputs(
-    root: Path,
-    *,
-    payload: bytes,
-    execution: ObservedExecution,
-    baseline: Current | None,
+def _retain_selection(
     lock: WriterLock,
+    *,
+    project: Project,
+    project_digest: str,
+    select: ImporterSelector,
+    baseline_digest: str | None,
 ) -> CapturedInputs:
     """Retain the attempted selection independently of publication success."""
-    from jbt.runtime.decisions import (  # noqa: PLC0415
-        authenticate_decisions,
-        capture_journal,
-    )
-
-    project = read_project(payload)
+    root = lock.root
     acquisitions = _bound_acquisitions(root, project)
     documents = _document_acquisitions(root, project)
-    selected = select_importers(execution, source_importers(acquisitions))
+    selected = select(source_importers(acquisitions))
     for item in acquisitions:
         require_source_size(
             item, selected.importers[text(item.importer_id, "importer")].maximum_bytes
         )
     inventory(root, (*acquisitions, *documents))
-    journal = capture_journal(root, lock=lock)
-    headers = tuple(
-        put_retained(root, encode_entry(entry), lock=lock)
-        for entry in journal.committed_entries
-    )
+    journal = read_journal(root)
+    for digest in journal.committed_digests:
+        try:
+            read_retained(root, digest)
+        except StorageError as error:
+            raise StorageError(error.code, "journal.header") from error
     decisions = authenticate_decisions(root, journal=journal, pinned_bases=None)
-    project_digest = put_retained(root, payload, lock=lock)
-    execution_digest = put_retained(root, selected.record.payload, lock=lock)
-    timezone_rules = _timezone_rules(timezone_provenance())
-    baseline_path = baseline.path.relative_to(root).as_posix() if baseline else None
-    if baseline_path is not None:
-        confined(root, baseline_path)
+    execution_digest = put_retained(root, selected.record.content, lock=lock)
+    if baseline_digest is not None:
+        require_digest(baseline_digest)
     record = {
         "schema_version": _INPUT_SNAPSHOT_SCHEMA_VERSION,
         "project_digest": project_digest,
         "execution_digest": execution_digest,
-        "timezone_rules": decode_document(timezone_rules, "timezone_rules"),
+        "timezone_rules": timezone_provenance(),
         "acquisitions": [asdict(item) for item in acquisitions],
         "documents": [asdict(item) for item in documents],
-        "baseline_path": baseline_path,
-        "baseline_digest": baseline.descriptor_digest if baseline else None,
+        "baseline_digest": baseline_digest,
         "journal": {
-            "head": document(decode_document(encode_head(journal.head), "head")),
-            "headers": list(headers),
+            "head": journal.head.document(),
+            "headers": list(journal.committed_digests),
             "bases": list(decisions.basis_digests),
             "uncommitted": [entry.sequence for entry in journal.unselected_entries],
         },
@@ -339,91 +205,120 @@ def _capture_inputs(
     snapshot = InputSnapshot(
         digest,
         project_digest,
-        execution_digest,
-        timezone_rules,
         acquisitions,
         documents,
-        baseline_path,
-        baseline.descriptor_digest if baseline else None,
+        baseline_digest,
         replace(journal, unselected_entries=()),
-        headers,
         decisions.basis_digests,
         tuple(entry.sequence for entry in journal.unselected_entries),
     )
     return CapturedInputs(
         retain_attempt(root, digest, lock=lock),
-        snapshot,
-        project,
-        selected,
-        decisions.active,
+        PinnedInputs(snapshot, project, selected, decisions.active),
     )
 
 
 def capture_inputs(
     root: Path,
     *,
-    project_path: str,
+    resolve: ProjectResolver,
     execution: ObservedExecution,
-    baseline: Current | None,
+    baseline_digest: str | None,
     lock: WriterLock,
 ) -> CapturedInputs:
-    """Capture once, retaining malformed or integrity failures as located errors."""
-    payload = None
-    try:
-        payload = read_project_file(root, project_path)
-        return _capture_inputs(
-            root,
-            payload=payload,
-            execution=execution,
-            baseline=baseline,
-            lock=lock,
-        )
-    except (ContractError, DomainError, StorageError, ArtifactIntegrityError) as error:
-        if isinstance(error, DomainError):
-            code, location = error.constraint, error.location
-        elif isinstance(error, ArtifactIntegrityError):
-            code, location = error.code.value, error.filename
-        elif isinstance(error, StorageError):
-            code, location = error.code.value, error.location or "inputs"
+    """Compile under the writer lock; seal a located failure if capture stops."""
+    project_digest = None
+    selected: SelectedExecution | None = None
+
+    def select(names: tuple[str, ...]) -> SelectedExecution:
+        nonlocal selected
+        if selected is None:
+            selected = select_importers(execution, names)
         else:
-            code, location = error.code, error.location
-        failure = {"code": code, "location": location}
+            require(
+                selected.importers.keys() == set(names),
+                "input_importer_inventory",
+                "inputs",
+            )
+        return selected
+
+    try:
+        compiled = resolve(select)
+        project_digest = put_retained(
+            root, encode_json(compiled, integer_strings=False), lock=lock
+        )
+        return _retain_selection(
+            lock,
+            project=read_project(compiled),
+            project_digest=project_digest,
+            select=select,
+            baseline_digest=baseline_digest,
+        )
+    except (
+        ContractError,
+        DomainError,
+        StorageError,
+        ArtifactIntegrityError,
+        ExtractionError,
+    ) as error:
+        if isinstance(error, ContractError) and error.code == "record_not_initialized":
+            raise
+        failure = failure_facts(error, storage_location="inputs")
         selection = {
             "schema_version": 1,
-            "project_path": project_path,
-            "project_digest": put_retained(root, payload, lock=lock)
-            if payload is not None
-            else None,
-            "execution_digest": put_retained(root, execution.payload, lock=lock),
+            "project_digest": project_digest,
+            "execution_digest": put_retained(root, execution.content, lock=lock),
             "journal": None,
-            "failure": failure,
+            "failure": {"code": failure.code, "location": failure.location},
         }
         input_digest = put_retained(
             root, encode_json(selection, integer_strings=False), lock=lock
         )
         attempt = retain_attempt(root, input_digest, lock=lock)
-        retained = {
-            "schema_version": REVIEW_REPORT_VERSION,
-            "attempt_digest": attempt,
-            "selection": {
-                "input_digest": input_digest,
-                "journal_head": None,
-                "uncommitted_sequences": [],
-            },
-            "model_digest": None,
-            "checks": [],
-            "failure": failure,
-        }
-        retain_report(root, attempt, encode_review_report(retained), lock=lock)
-        raise InputCaptureError(code, location, attempt) from error
+        retain_report(
+            root,
+            AttemptReport(
+                attempt, input_digest, None, (), [], None, None, failure=failure
+            ),
+            lock=lock,
+        )
+        raise InputCaptureError(failure.code, failure.location, attempt) from error
+
+
+def _load_journal(
+    root: Path, value: object
+) -> tuple[JournalSelection, tuple[str, ...], tuple[int, ...]]:
+    selected = document(value)
+    require(
+        set(selected) == {"head", "headers", "bases", "uncommitted"},
+        "input_journal_schema",
+        "inputs",
+    )
+    headers = strings(selected["headers"], "journal.headers")
+    bases = strings(selected["bases"], "journal.bases")
+    head = read_head(document(selected["head"]))
+    journal = select_journal(
+        tuple(decode_entry(read_retained(root, header)) for header in headers),
+        head=head,
+    )
+    uncommitted = selected["uncommitted"]
+    if not isinstance(uncommitted, list):
+        code = "input_journal_suffix"
+        raise ContractError(code, "inputs")
+    suffix = tuple(integer(item, "suffix.sequence") for item in uncommitted)
+    require(
+        all(item > head.sequence for item in suffix),
+        "input_journal_suffix",
+        "inputs",
+    )
+    return journal, bases, suffix
 
 
 def load_inputs(
     root: Path, digest: str
 ) -> tuple[InputSnapshot, Project, ObservedExecution]:
     """Load pinned receipts, declarations and attachments for replay."""
-    record = document(decode_document(read_retained(root, digest), "inputs"))
-    require_snapshot_version(record)
+    record = read_selection(root, digest)
     require(
         set(record)
         == {
@@ -433,7 +328,6 @@ def load_inputs(
             "timezone_rules",
             "acquisitions",
             "documents",
-            "baseline_path",
             "baseline_digest",
             "journal",
         },
@@ -445,13 +339,19 @@ def load_inputs(
     execution_digest = text(record["execution_digest"], "execution_digest")
     require_digest(execution_digest)
     execution = decode_execution(read_retained(root, execution_digest))
-    timezone_rules = _timezone_rules(record["timezone_rules"])
-    project = read_project(read_retained(root, project_digest))
+    require(
+        record["timezone_rules"] == timezone_provenance(),
+        "historical_timezone_rules_mismatch_install_recorded_release",
+        "inputs",
+    )
+    project = read_project(
+        decode_document(read_retained(root, project_digest), "project.json")
+    )
     acquisitions = _bound_acquisitions(root, project)
     documents = _document_acquisitions(root, project)
-    expected = objects(record["acquisitions"], "acquisitions")
     require(
-        tuple(asdict(item) for item in acquisitions) == expected,
+        tuple(asdict(item) for item in acquisitions)
+        == objects(record["acquisitions"], "acquisitions"),
         "acquisition_inventory_changed",
         "inputs",
     )
@@ -461,7 +361,9 @@ def load_inputs(
         "document_inventory_changed",
         "inputs",
     )
-    records = {item["importer_id"]: item for item in execution.document()["importers"]}
+    records = {
+        item["importer_id"]: item for item in execution.canonical.value["importers"]
+    }
     require(
         set(records) == set(source_importers(acquisitions)),
         "input_importer_inventory",
@@ -472,60 +374,22 @@ def load_inputs(
             item, records[text(item.importer_id, "importer")]["maximum_bytes"]
         )
     inventory(root, documents)
-    baseline_path = (
-        text(record["baseline_path"], "baseline_path")
-        if record["baseline_path"] is not None
-        else None
-    )
     baseline_digest = (
         text(record["baseline_digest"], "baseline_digest")
         if record["baseline_digest"] is not None
         else None
     )
-    selected_journal = document(record["journal"])
-    require(
-        set(selected_journal) == {"head", "headers", "bases", "uncommitted"},
-        "input_journal_schema",
-        "inputs",
-    )
-    headers = strings(selected_journal["headers"], "journal.headers")
-    bases = strings(selected_journal["bases"], "journal.bases")
-    head = decode_head(encode_json(selected_journal["head"], integer_strings=False))
-    journal = select_journal(
-        tuple(decode_entry(read_retained(root, header)) for header in headers),
-        head=head,
-        retained_heads=(),
-    )
-    uncommitted = selected_journal["uncommitted"]
-    if not isinstance(uncommitted, list):
-        code = "input_journal_suffix"
-        raise ContractError(code, "inputs")
-    uncommitted = tuple(integer(item, "suffix.sequence") for item in uncommitted)
-    require(
-        all(item > head.sequence for item in uncommitted),
-        "input_journal_suffix",
-        "inputs",
-    )
-    require(
-        (baseline_path is None) == (baseline_digest is None), "baseline_pair", "inputs"
-    )
-    if baseline_path is not None:
-        baseline_path = text(baseline_path, "baseline_path")
-        baseline_digest = text(baseline_digest, "baseline_digest")
-        confined(root, baseline_path)
+    if baseline_digest is not None:
         require_digest(baseline_digest)
+    journal, bases, uncommitted = _load_journal(root, record["journal"])
     return (
         InputSnapshot(
             digest,
             project_digest,
-            execution_digest,
-            timezone_rules,
             acquisitions,
             documents,
-            baseline_path,
             baseline_digest,
             journal,
-            headers,
             bases,
             uncommitted,
         ),

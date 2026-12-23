@@ -5,7 +5,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from jbt.domain.numbers import ExactDecimal, RoundingMode, RoundingPolicy
-from jbt.domain.quantity import equal
+from jbt.domain.quantity import absolute, equal
 
 if TYPE_CHECKING:
     from jbt.domain.ids import SemanticKey
@@ -16,15 +16,13 @@ class PositionKind(StrEnum):
 
     PROPERTY = "property"
     CLAIM = "claim"
-    CONTRACT = "contract"
 
 
 class MeasurementKind(StrEnum):
-    """Quantity booking never implies known cost or reference."""
+    """Quantity booking never implies known cost."""
 
     QUANTITY = "quantity"
     COST = "cost"
-    REFERENCE = "reference"
 
 
 class CategoryKind(StrEnum):
@@ -43,11 +41,8 @@ class PostingRole(StrEnum):
     FEE = "fee"
     TAX_WITHHELD = "tax_withheld"
     ACCRUED_INTEREST = "accrued_interest"
-    VARIATION_MARGIN = "variation_margin"
-    FUNDING = "funding"
     BORROW_FEE = "borrow_fee"
     CASH = "cash"
-    COLLATERAL = "collateral"
     BOOK_RESULT = "book_result"
     ROUNDING = "rounding"
 
@@ -132,6 +127,15 @@ class StatedComponent[Currency]:
     kind: ComponentKind
     money: Money[Currency]
     basis: ComponentBasis
+
+    def total(self, units: ExactDecimal) -> ExactDecimal:
+        """Expand a stated unit price over the absolute economic units."""
+        if self.basis == ComponentBasis.TOTAL:
+            return self.money.amount
+        magnitude = absolute(units)
+        return (
+            self.money.amount.rational().multiply(magnitude.rational()).exact_decimal()
+        )
 
 
 @dataclass(frozen=True, slots=True)

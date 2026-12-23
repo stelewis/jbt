@@ -1,7 +1,15 @@
 import pytest
 
-from jbt.domain.errors import IdentityError
+from jbt.domain.errors import DomainError, IdentityError
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+
+
+def test_domain_error_reports_only_constraint_and_location() -> None:
+    error = DomainError("constraint", "schema.field")
+    assert isinstance(error, ValueError)
+    assert error.constraint == "constraint"
+    assert error.location == "schema.field"
+    assert str(error) == "schema.field: constraint"
 
 
 @pytest.mark.parametrize("value", ["", "e\u0301", "x\n", "\ud800", "\x7f", "\x85"])

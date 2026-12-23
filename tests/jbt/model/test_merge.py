@@ -18,27 +18,15 @@ from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, FactKind
 from jbt.domain.time import Precision, TimeObservation, TimeRole
-from jbt.model import merge as source_merge
-from jbt.model.corrections import targets
-from jbt.model.merge import (
-    _overlaps,
-    balance_dispositions,
-    coverage_segments,
-    occurrence_evidence,
-    source_membership,
-    statement_evidence,
-)
-from jbt.model.quantity import (
-    AuthorityMode,
-    Binding,
-    FindingCode,
+from jbt.model import correspondence
+from jbt.model.authority import balance_dispositions, coverage_segments
+from jbt.model.correspondence import overlapping_identities, source_membership
+from jbt.model.enrichment import resolve
+from jbt.model.events import ResolutionStatus, SupportKind, event_dates
+from jbt.model.evidence import (
     IdentitySelection,
-    Inputs,
     Movement,
-    Position,
-    ResolutionStatus,
     RevisionAction,
-    SourceAuthority,
     SourceClass,
     SourceLeg,
     SourceRevision,
@@ -46,13 +34,19 @@ from jbt.model.quantity import (
     Statement,
     StatementPart,
     StatementReplacement,
-    SupportKind,
+)
+from jbt.model.findings import Finding, FindingCode
+from jbt.model.merge import merge, occurrence_evidence, statement_evidence
+from jbt.model.policy import (
+    AuthorityMode,
+    Binding,
+    Position,
+    SourceAuthority,
     Symbol,
     Validity,
-    event_dates,
-    merge,
-    resolve,
 )
+from jbt.model.resolution import Inputs
+from jbt.model.review import targets
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -89,9 +83,9 @@ def test_overlap_work_only_compares_keyless_records_from_other_downloads(
         event_id(ENTITY, Occurrence(item.source_key or item.anchor, COMPONENT)): [item]
         for item in movements
     }
-    bindings = mocker.spy(source_merge, "resolve_binding")
-    comparisons = mocker.spy(source_merge, "_intervals_overlap")
-    blocked = _overlaps(context, groups, {})
+    bindings = mocker.spy(correspondence, "resolve_binding")
+    comparisons = mocker.spy(correspondence, "_intervals_overlap")
+    blocked = overlapping_identities(context, groups, {})
     if case == "overlap":
         assert blocked == {
             event_id(ENTITY, Occurrence(movements[-1].anchor, COMPONENT))
@@ -292,6 +286,41 @@ def test_future_source_event_retains_native_candidate_without_emitting_event() -
     reviewed = targets(resolution)
     assert len(reviewed) == 3
     assert all(not target.active for target in reviewed)
+
+
+@pytest.mark.parametrize("key", [None, "shared-id"])
+@pytest.mark.parametrize("download", ["download", "later-download"])
+def test_overlapping_activity_from_two_scopes_cannot_book_twice(
+    download: str, key: str | None
+) -> None:
+    first = movement("download", key, -5, scope="feed")
+    second = movement(download, key, -5, scope="other-feed")
+    resolution = merge(inputs((first, second)))
+    assert not resolution.events
+    assert [finding.code for finding in resolution.findings if finding.blocking] == [
+        FindingCode.OVERLAP
+    ] * 2
+
+
+def test_a_download_that_restates_an_event_can_add_new_rows() -> None:
+    first = movement("first", "shared", -5)
+    repeated = movement("second", "shared", -5)
+    added = movement("second", None, -7, locator="added")
+    resolution = merge(inputs((first, repeated, added)))
+    assert not [finding for finding in resolution.findings if finding.blocking]
+    assert len(resolution.events) == 2
+
+
+def test_a_blocked_binding_policy_blocks_its_events() -> None:
+    source = movement("first", "shared", -5)
+    context = inputs((source,))
+    finding = Finding(
+        FindingCode.UNBOUND, context.bindings[0].declaration, blocking=True
+    )
+    resolution = merge(replace(context, findings=(finding,)))
+    (determination,) = resolution.determinations
+    assert determination.status == ResolutionStatus.BLOCKED
+    assert determination.event is None
 
 
 def test_keyless_overlap_uses_statement_scope_without_movement_search_bounds() -> None:
@@ -935,7 +964,6 @@ def test_occurrence_split_and_family_redirect_retire_only_wholly_moved_ids() -> 
     )
     original = event_id(ENTITY, Occurrence(keyed(first), COMPONENT))
     assert fully_split.retired == (original,)
-    assert fully_split.redirects == ()
     canonical = Occurrence(keyed(first), COMPONENT)
     other_family = movement("third", "other", -5)
     redirected = merge(
@@ -946,13 +974,12 @@ def test_occurrence_split_and_family_redirect_retire_only_wholly_moved_ids() -> 
             ),
         )
     )
-    assert redirected.redirects == (
-        (
-            event_id(ENTITY, Occurrence(keyed(other_family), COMPONENT)),
-            event_id(ENTITY, canonical),
-        ),
+    assert redirected.retired == (
+        event_id(ENTITY, Occurrence(keyed(other_family), COMPONENT)),
     )
-    assert len(redirected.events) == 1
+    assert [event.identity for event in redirected.events] == [
+        event_id(ENTITY, canonical)
+    ]
 
 
 def test_same_key_confirmations_cannot_disagree_on_economic_role() -> None:

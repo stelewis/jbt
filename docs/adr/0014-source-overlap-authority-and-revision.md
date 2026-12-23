@@ -20,6 +20,8 @@ An entire statement envelope is too broad a revision unit: replacing posted move
 
 Default event identity uses the source namespace, section, key domain and key, plus event component. Keyless events use acquired occurrence anchors. Compatible observations confirm one event; distinct keys do not merge through similarity.
 
+Keys compare only within one namespace. A recognized row of another download for the same account and overlapping period may restate an event when either row is keyless or the namespaces differ; identical bytes restate only the same row. Such a pair blocks until authority or a reviewed identity decision resolves it. Restatement is one-to-one per download: an event already stated by a download cannot also be another of that download's rows.
+
 A reviewed key-family decision persists across future downloads. An occurrence decision moves only named acquired occurrences, allowing a reused key to split without undoing other family membership. Source-stated replacement supplies correspondence directly and preserves the original event identity. Removed identities remain retired, with no active source membership or booked effects. Corrections never follow redirects.
 
 ### Apply authority and revisions at financial scope

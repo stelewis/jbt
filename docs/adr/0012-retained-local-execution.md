@@ -22,38 +22,40 @@ Publication also needs a clear commit point: readers must see one complete gener
 
 The installed package name and published version identify the production producer. That requires [once-only release publication](../developer/standards/releases.md): different code must have a different version. Standard package metadata is sufficient under trusted provisioning; it does not authenticate an untrusted wheel or detect a rewritten installation. Source commits are optional provenance, not another producer identity.
 
-Index and archive installs are release producers. Directory and VCS installs, editable or not, are development producers. Development runs never read or write persistent stage cache and do not hash mutable source. Installations and development source must remain unchanged during a command.
+Index and archive installs are release producers. Directory and VCS installs, editable or not, are development producers. Do not hash mutable source as producer identity. Installations and development source must remain unchanged during a command.
 
-Record Python implementation/version, platform/architecture, and normalized names and reported versions of every visible distribution. Sort the inventory and reject missing metadata or duplicate normalized names without importing discovered packages. Release-cache identity includes all these facts, the producer, stage/schema, relevant configuration, and named ordered inputs. Cache reuse is deliberately stricter than financial replay.
+Record Python implementation/version and platform/architecture to explain the replay environment. Require unambiguous distribution names, versions and install kinds for the producer and selected importer owners. Resolve each requested entry point across installations before loading any adapter; discovery order and unrelated entry-point groups cannot decide the result. Compilation and execution use the same selected adapters, and the execution record identifies their extraction contracts.
 
 ### Retain the exact financial selection
 
 Under one project-wide advisory writer lock, acquisition copies evidence without deleting the source, installs verified content-addressed bytes, and durably records the acquisition context. A retry key recovers the same request; a new accession records an intentional new acquisition.
 
-Before computation, retain the exact authored bytes, selected committed accessions, execution record, explicit comparison pin, and committed [decision-journal head](0013-decision-journal-and-review-basis.md#commit-a-durable-head-over-immutable-entries) with its headers, bodies and sealed bases. Capture validates that head against all earlier retained heads; recovery pins it rather than scanning the live journal. Recovery uses that expected inventory; missing evidence, decisions, bases, or acquisition receipts fail even with a warm cache. Financial roots retain inputs and results, not interpreters, packages, copied source, or the repository lock.
+The compiled project fixes the reporting horizon, declarations, configuration and receipt bindings. Replay uses that project, not the editable working files. For a published attempt, review and replay use the same input selection digest from the generation manifest.
+
+Before computation, retain the compiled project, selected committed accessions, execution record, explicit comparison pin, and committed [decision-journal head](0013-decision-journal-and-review-basis.md#commit-a-durable-head-over-immutable-entries) with its headers, bodies and sealed bases. Recovery uses a consistent set for the selected point in time; replay opens the pinned inputs, not the live journal. The expected inventory is authoritative: missing or corrupt evidence, decisions, bases, or acquisition receipts cause failure. Financial roots retain inputs and results, not interpreters, packages, copied source, or the repository lock.
 
 ### Publish only complete immutable generations
 
-Hold the writer lock through input capture, computation, and publication. Each attempt retains its [review report](0013-decision-journal-and-review-basis.md#seal-the-basis-when-appending); unresolved records stay there rather than becoming partial financial tables. A certified generation pins the deterministic financial input selection, not the invocation witness or report seal. Validate and synchronize every output, install a complete immutable generation on the same filesystem, then atomically replace the current reference. Readers pin one descriptor and verify its exact file inventory.
+Hold the project-wide writer lock from input capture through publication. Verify the output inventory and bindings and synchronize the complete immutable generation on the same filesystem. Seal the [review report](0013-decision-journal-and-review-basis.md#seal-the-basis-when-appending) against that installed descriptor before atomically replacing the current reference. A certified generation pins the financial input selection, not the invocation witness or report seal. Blocked attempts retain review context instead of publishing partial financial tables. Readers pin one descriptor and verify the retained bytes, inventory, and bindings.
 
-The project-wide lock serializes local writers and avoids distributed coordination the current workload does not need.
+The writer and pinned reader share a 64 MiB limit per generation file. A build that exceeds it fails before publication.
 
-Before reference replacement, failure leaves the old generation selected. After replacement but before the reference directory is synchronized, failure means uncertain acknowledgement: the new complete generation may be selected. It does not guarantee rollback. Preserve prior generations and irreplaceable evidence; builds do not garbage-collect them. This contract covers tested local filesystems, not arbitrary network mounts or hardware power loss.
+Before reference replacement, failure leaves the old generation selected; a complete installation can survive a failure to seal the report or activate the generation. After replacement but before the reference directory is synchronized, failure means uncertain acknowledgement: the new complete generation may be selected. It does not guarantee rollback. Preserve prior generations and irreplaceable evidence; builds do not garbage-collect them. This contract covers tested local filesystems, not arbitrary network mounts or hardware power loss.
 
 ### Make replay and comparison explicit
 
-Verification takes an explicit descriptor pin and requires intact retained inputs and the same published release version. Development code cannot substitute, even with a matching version label.
+Verification takes an explicit descriptor pin and requires intact retained inputs, the same published producer and matching selected importer records. Development code cannot substitute, even with a matching version label.
 
-Validate the baseline's bytes, inventory, and schemas, then rebuild without persistent cache. Compare the validated candidate before writing any snapshot files: [financial content](../design/analysis-boundary.md#build-metadata-and-evolution), configured deterministic ledger and summary outputs, scoped findings, and active decision applicability. Guard digests and outcomes matter even when the final rows agree. Physical encodings and interactive review explanations do not.
+Validate the baseline's bytes, inventory, and schemas, then rebuild from the pinned selection. Compare the validated candidate without writing snapshot files: [financial content](../design/analysis-boundary.md#build-metadata-and-evolution), configured deterministic ledger and summary outputs, and the scoped findings and active guard outcomes in `outcomes.json`. Guard digests and outcomes matter even when the final rows agree. Physical encodings and interactive review evidence do not.
 
-Supported Python, platform, and dependency differences are reported, not automatically rejected. Source-commit provenance is not a matching requirement. A located failure leaves baseline/current bytes unchanged. Success proves equality in the verifier's observed environment, not every future installation or independent financial correctness.
+Supported Python and platform differences are reported, not automatically rejected. Source-commit provenance is not a matching requirement. A located failure leaves baseline/current bytes unchanged. Success proves equality in the verifier's observed environment, not every future installation or independent financial correctness.
 
-A summary comparison is explicitly absent or names a pinned prior generation. The pin supplies comparison data only: do not replay its earlier comparison chain. Changing it can change the summary without changing financial determinations or financial-content identity.
+A summary comparison is explicitly absent or names a prior descriptor. Authenticate its `summary.json` directly against that descriptor and use its ending position quantities. Do not require its manifest, tables, ledger, or earlier comparison. Missing or incompatible comparison data fails; checking the entire prior generation is a separate `verify` operation. The comparison changes the summary, not financial determinations or financial-content identity.
 
 ## Consequences
 
 - Recovery no longer needs the original inbox, working project file, checkout, package cache, or old installation. It still needs the saved financial recovery set and an available release that runs in a supported environment.
-- Writers are serialized. Retained data consumes storage; disposable cache corruption is reported and recomputed, while retained-input corruption fails.
+- Each build computes from captured inputs, even when the selection is unchanged.
 - Independent financial checks remain necessary. The [cash proof](../developer/ofx-profile.md) reconciles separate source points but cannot certify complete account coverage.
 - Exact historical dependency reconstruction is not promised. A demonstrated archival obligation would require a separate design and supply-chain review.
 
@@ -71,9 +73,13 @@ This does not enforce once-only publication or authenticate an installation. Has
 
 A reader could see an incomplete or mixed generation.
 
-### Recover from cache or scan surviving inputs
+### Substitute derived output or scan surviving inputs
 
 This could hide lost evidence and change the expected recovery set.
+
+### Persist derived stage results between commands
+
+The measured rebuild after a reporting-date edit did not benefit, and identical repeats gained little. Revisit only when a representative edit and review workflow shows where persistent reuse materially reduces end-to-end time.
 
 ### Compare against current state or replay all prior baselines
 

@@ -5,70 +5,86 @@ from dataclasses import asdict
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
-from jbt.artifacts.beancount import (
-    BeancountPolicy,
-    DirectiveLifetime,
-    render_beancount,
+from jbt.artifacts.beancount.policy import BeancountPolicy, DirectiveLifetime
+from jbt.artifacts.beancount.render import render_beancount
+from jbt.artifacts.documents import PositionQuantity
+from jbt.artifacts.projection import (
+    capitalized_postings,
+    projected_amount,
+    unknown_openings,
 )
-from jbt.artifacts.projection import capitalized_postings
-from jbt.checks.quantity import CheckKind
 from jbt.contracts.primitives import ContractError, require
-from jbt.domain.canonical import encode_json
+from jbt.contracts.values import document, objects, text
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import total
-from jbt.runtime.project import Project, document, objects, text
+from jbt.runtime.declarations import (
+    AccountDeclaration,
+    AdoptionDeclaration,
+    CategoryDeclaration,
+    CommodityDeclaration,
+    PositionDeclaration,
+)
+from jbt.runtime.posting_dates import movement_date_value
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from jbt.checks.quantity import Check
+    from jbt.artifacts.documents import PriorSummary
+    from jbt.runtime.declarations import DimensionDeclaration
+    from jbt.runtime.project import Project
 
 
-def _lifetime(project: Project, kind: str, identifier: str) -> DirectiveLifetime:
-    field = f"{kind}_id"
+def _lifetime(
+    project: Project, kind: type[DimensionDeclaration], identifier: str
+) -> DirectiveLifetime:
     selected = tuple(
-        item
-        for item in project.declarations
-        if item.kind == kind and item.decode()[field] == identifier
+        item for item in project.of(kind) if item.identity.value == identifier
     )
-    require(bool(selected), "render_lifetime_required", kind)
-    declaration = min(selected, key=lambda d: d.valid_from or date.min)
-    if kind == "position":
-        account_id = text(declaration.decode()["account_id"], kind)
-        accounts = tuple(
-            d
-            for d in project.declarations
-            if d.kind == "account" and d.decode()["account_id"] == account_id
+    require(bool(selected), "render_lifetime_required", identifier)
+    declaration = min(selected, key=lambda d: d.validity.start or date.min)
+    ledger_start = project.configuration.get("beancount_start")
+    start = declaration.validity.start
+    if ledger_start is not None:
+        floor = date.fromisoformat(text(ledger_start, "beancount_start"))
+        start = max(start or date.min, floor)
+    closed = None
+    if isinstance(declaration, PositionDeclaration):
+        account = _rendered_account(project, declaration)
+        if account.opened_date is not None:
+            start = max(start or date.min, account.opened_date)
+        require(
+            account.closed_date != date.max, "render_close_date_overflow", "position"
         )
-        require(bool(accounts), "render_account_missing", kind)
-        horizon = date.fromisoformat(
-            text(project.configuration_document()["as_of"], "as_of")
-        )
-        known = tuple(
-            d for d in accounts if d.valid_from is None or d.valid_from <= horizon
-        )
-        require(bool(known), "render_account_policy_unavailable", kind)
-        latest = max(d.valid_from or date.min for d in known)
-        applicable = tuple(d for d in known if (d.valid_from or date.min) == latest)
-        require(len(applicable) == 1, "render_account_policy_unavailable", kind)
-        account = applicable[0].decode()
-        require(account["opened_date"] is not None, "render_lifetime_required", kind)
-        closed = (
-            date.fromisoformat(text(account["closed_date"], "closed_date"))
-            if account["closed_date"]
-            else None
-        )
-        require(closed != date.max, "render_close_date_overflow", kind)
-        return DirectiveLifetime(
-            declaration.revision,
-            date.fromisoformat(text(account["opened_date"], "opened_date")),
-            closed + timedelta(days=1) if closed is not None else None,
-        )
-    start = declaration.valid_from
+        if account.closed_date is not None:
+            closed = account.closed_date + timedelta(days=1)
     if start is None:
         code = "render_lifetime_required"
-        raise ContractError(code, kind)
-    return DirectiveLifetime(declaration.revision, start, None)
+        raise ContractError(code, identifier)
+    return DirectiveLifetime(declaration.revision.value, start, closed)
+
+
+def _rendered_account(
+    project: Project, position: PositionDeclaration
+) -> AccountDeclaration:
+    """The account revision governing a position at the horizon."""
+    accounts = tuple(
+        item
+        for item in project.of(AccountDeclaration)
+        if item.identity == position.account_id
+    )
+    require(bool(accounts), "render_account_missing", "position")
+    known = tuple(
+        item
+        for item in accounts
+        if item.validity.start is None or item.validity.start <= project.as_of
+    )
+    require(bool(known), "render_account_policy_unavailable", "position")
+    latest = max(item.validity.start or date.min for item in known)
+    applicable = tuple(
+        item for item in known if (item.validity.start or date.min) == latest
+    )
+    require(len(applicable) == 1, "render_account_policy_unavailable", "position")
+    return applicable[0]
 
 
 def ledger(
@@ -80,14 +96,14 @@ def ledger(
     positions: dict[str, str] = {}
     categories: dict[str, str] = {}
     notes: dict[str, str] = {}
-    for mapping in objects(project.configuration_document()["rendering"], "rendering"):
+    roles: set[str] = set()
+    for mapping in objects(project.configuration["rendering"], "rendering"):
         require(
-            mapping["sink"] == "beancount"
-            and mapping["primary_date_role"] == "posted"
-            and mapping["negative_name"] is None,
+            mapping["sink"] == "beancount" and mapping["negative_name"] is None,
             "rendering_unsupported",
             "rendering",
         )
+        roles.add(text(mapping["primary_date_role"], "primary_date_role"))
         target = document(mapping["target"])
         keys = target["key"]
         require(isinstance(keys, list) and len(keys) == 1, "render_target", "rendering")
@@ -116,28 +132,32 @@ def ledger(
                 (str(symbol["valid_from"] or ""), text(symbol["symbol"], "symbol"))
             )
     commodity_symbols = {}
-    for commodity in tables["commodities"]:
-        identifier = text(commodity["commodity_id"], "commodity")
+    commodity_ids = [
+        text(row["commodity_id"], "commodity") for row in tables["commodities"]
+    ]
+    for identifier in commodity_ids:
         aliases = global_aliases[identifier]
         first = min((start for start, _ in aliases), default=None)
         symbols = {symbol for start, symbol in aliases if start == first}
-        require(len(symbols) == 1, "render_symbol_ambiguous", identifier)
-        commodity_symbols[identifier] = next(iter(symbols))
+        require(len(symbols) <= 1, "render_symbol_ambiguous", identifier)
+        if symbols:
+            commodity_symbols[identifier] = next(iter(symbols))
+    require(roles in ({"posted"}, {"traded"}), "render_date_policy", "beancount")
     policy = BeancountPolicy(
         entity_id=project.entity.value,
-        date_role="posted",
+        date_role="traded" if roles == {"traded"} else "posted",
         position_accounts=positions,
         category_accounts=categories,
         commodity_symbols=commodity_symbols,
         position_lifetimes={
-            key: _lifetime(project, "position", key) for key in positions
+            key: _lifetime(project, PositionDeclaration, key) for key in positions
         },
         category_lifetimes={
-            key: _lifetime(project, "category", key) for key in categories
+            key: _lifetime(project, CategoryDeclaration, key) for key in categories
         },
         commodity_lifetimes={
-            identifier: _lifetime(project, "commodity", identifier)
-            for identifier in commodity_symbols
+            identifier: _lifetime(project, CommodityDeclaration, identifier)
+            for identifier in commodity_ids
         },
         note_accounts=notes,
     )
@@ -147,48 +167,10 @@ def ledger(
     return output.encode("utf-8")
 
 
-def check_document(
-    check: Check, *, entity_id: str, commodity_id: str | None
-) -> dict[str, object]:
-    """Serialize actual check results, never configuration-supplied claims."""
-
-    def value(item: ExactDecimal | int | str | None) -> dict[str, object]:
-        if isinstance(item, ExactDecimal):
-            return {
-                "kind": "decimal",
-                "value": asdict(item),
-                "commodity_id": commodity_id,
-            }
-        if item is None:
-            return {"kind": "unavailable", "reason": "insufficient_evidence"}
-        if isinstance(item, str):
-            return {"kind": "text", "value": item}
-        return {"kind": "integer", "value": item}
-
-    return {
-        "check_id": check.key.value,
-        "check_kind": check.kind.value,
-        "entity_id": entity_id,
-        "status": check.status.value,
-        "severity": "error",
-        "expected": value(check.expected),
-        "observed": value(check.observed),
-        "scope": [{"table": "postings", "key": [key.value]} for key in check.evidence]
-        if check.kind == CheckKind.TRANSFER
-        else [],
-        "evidence": [
-            {"kind": "source_record", "id": key.value} for key in check.evidence
-        ]
-        if check.kind != CheckKind.TRANSFER
-        else [],
-        "policy_declaration_ids": [],
-        "exception_declaration_id": None,
-    }
-
-
 def _quantities(
     tables: Mapping[str, Sequence[Mapping[str, object]]],
-) -> dict[str, ExactDecimal]:
+) -> dict[str, PositionQuantity]:
+    unknown = unknown_openings(tables)
     recognized = {
         r["txn_id"] for r in tables["transactions"] if r["event_state"] == "recognized"
     }
@@ -197,25 +179,16 @@ def _quantities(
         if row["txn_id"] not in recognized or row["leg_kind"] != "position":
             continue
         key = text(row["position_id"], "position_id")
-        values[key].append(_amount(row))
-    return {key: total(tuple(items)) for key, items in sorted(values.items())}
-
-
-def _amount(row: Mapping[str, object]) -> ExactDecimal:
-    scale, source_scale = row["amount_scale"], row["amount_source_scale"]
-    require(
-        type(scale) is int and (source_scale is None or type(source_scale) is int),
-        "numeric_group",
-        "postings",
-    )
-    if not isinstance(scale, int) or not (
-        source_scale is None or isinstance(source_scale, int)
-    ):
-        code = "numeric_group"
-        raise ContractError(code, "postings")
-    return ExactDecimal(
-        text(row["amount_coefficient"], "postings"), scale, source_scale
-    )
+        values[key].append(projected_amount(row))
+    return {
+        key: PositionQuantity(
+            text(row["account_id"], "account_id"),
+            text(row["commodity_id"], "commodity_id"),
+            None if key in unknown else total(values[key]),
+        )
+        for row in tables["positions"]
+        if (key := text(row["position_id"], "position_id")) in values
+    }
 
 
 def _summary_flows(
@@ -235,6 +208,9 @@ def _summary_flows(
     uncategorized: dict[tuple[str, str | None], list[ExactDecimal]] = defaultdict(list)
     uncategorized_events: set[str] = set()
     transactions = {row["txn_id"]: row for row in tables["transactions"]}
+    step_dates = {
+        row["step_id"]: row["effective_date"] for row in tables.get("book_steps", ())
+    }
     capitalized = capitalized_postings(tables["fee_allocations"])
     accounts_by_event: dict[str, set[str]] = defaultdict(set)
     for row in tables["postings"]:
@@ -251,11 +227,9 @@ def _summary_flows(
         ):
             continue
         effective_date = (
-            posting["date_posted"]
-            if posting["date_posted_mode"] == "value"
-            else event["date_posted"]
-            if posting["date_posted_mode"] == "inherit"
-            else None
+            step_dates.get(posting.get("step_id"))
+            if event["event_kind"] == "opening"
+            else movement_date_value(posting, event)
         )
         require(
             effective_date is not None,
@@ -263,7 +237,7 @@ def _summary_flows(
             text(posting["posting_id"], "posting_id"),
         )
         month = text(effective_date, "date_posted")[:7]
-        value = _amount(posting)
+        value = projected_amount(posting)
         commodity = text(posting["commodity_id"], "commodity")
         if posting["leg_kind"] == "boundary":
             if posting["category_id"] is None:
@@ -286,26 +260,37 @@ def _summary_flows(
 
 
 def _changes(
-    current: dict[str, ExactDecimal],
-    previous: dict[str, ExactDecimal],
-    *,
-    has_baseline: bool,
+    current: Mapping[str, PositionQuantity],
+    baseline: PriorSummary | None,
 ) -> list[dict[str, object]]:
+    previous = baseline.quantities if baseline else {}
     zero = ExactDecimal("0", 0, None)
     changes: list[dict[str, object]] = []
     for key in sorted(current.keys() | previous.keys()):
-        before = previous.get(key, zero)
-        after = current.get(key, zero)
+        old, new = previous.get(key), current.get(key)
+        identity = current[key] if key in current else previous[key]
+        require(
+            old is None
+            or new is None
+            or (old.account, old.commodity) == (new.account, new.commodity),
+            "incompatible_summary_position",
+            key,
+        )
+        before = old.amount if old else zero
+        after = new.amount if new else zero
         changes.append(
             {
                 "position_id": key,
-                "before": asdict(before) if has_baseline else None,
-                "after": asdict(after),
+                "account_id": identity.account,
+                "commodity_id": identity.commodity,
+                "before": asdict(before) if old and before is not None else None,
+                "after": asdict(after) if new and after is not None else None,
                 "change": asdict(
                     after.rational().subtract(before.rational()).exact_decimal()
                 )
-                if has_baseline
+                if baseline is not None and before is not None and after is not None
                 else None,
+                "opening_known": after is not None,
             }
         )
     return changes
@@ -320,22 +305,34 @@ def _monthly_periods(
     movement: dict[tuple[str, str], list[ExactDecimal]],
 ) -> list[dict[str, object]]:
     periods: list[dict[str, object]] = []
+    unknown = unknown_openings(tables)
     zero = ExactDecimal("0", 0, None)
-    as_of = text(project.configuration_document()["as_of"], "as_of")
-    last = date.fromisoformat(as_of)
+    as_of = project.as_of.isoformat()
+    last = project.as_of
     require(
         all(month <= as_of[:7] for month, _ in monthly), "summary_horizon", "summary"
     )
     accounts = {a["account_id"]: a for a in tables["accounts"]}
+    adoptions = {
+        item.account_id.value: item.start_date.isoformat()
+        for item in project.of(AdoptionDeclaration)
+        if item.applies(last)
+    }
     for position in tables["positions"]:
         identifier = text(position["position_id"], "position")
         account = accounts[position["account_id"]]
-        coverage = text(
-            account["coverage_start_date"] or account["opened_date"],
-            "coverage_start_date",
-        )
         months = tuple(f"{month}-01" for month, p in monthly if p == identifier)
-        first = date.fromisoformat(min((coverage, *months)))
+        adoption = adoptions.get(position["account_id"])
+        start_date = (
+            adoption or account["coverage_start_date"] or account["opened_date"]
+        )
+        if start_date is None and not months:
+            continue
+        scope_start = text(start_date, "summary start") if start_date else min(months)
+        first = date.fromisoformat(
+            scope_start if adoption is not None else min((scope_start, *months))
+        )
+        known_opening = identifier not in unknown
         running = zero
         for index in range(
             first.year * 12 + first.month - 1, last.year * 12 + last.month
@@ -348,7 +345,7 @@ def _monthly_periods(
             credited = total(v for v in movements if int(v.coefficient) > 0)
             debits = total(v for v in movements if int(v.coefficient) < 0)
             running = total((running, *monthly[key]))
-            if month < coverage[:7]:
+            if month < scope_start[:7]:
                 continue
             periods.append(
                 {
@@ -356,36 +353,33 @@ def _monthly_periods(
                     "account_id": position["account_id"],
                     "position_id": identifier,
                     "commodity_id": position["commodity_id"],
-                    "opening": asdict(start),
+                    "opening": asdict(start) if known_opening else None,
                     "credits": asdict(credited),
                     "debits": asdict(debits),
-                    "closing": asdict(running),
+                    "closing": asdict(running) if known_opening else None,
                 }
             )
     return periods
 
 
-def summary(  # noqa: PLR0913 - complete sink context, including captured journal
+def summary(
     project: Project,
     tables: Mapping[str, Sequence[Mapping[str, object]]],
     *,
     checks: Sequence[dict[str, object]],
-    baseline: Mapping[str, Sequence[dict[str, object]]] | None,
-    baseline_digest: str | None,
+    baseline: PriorSummary | None,
     journal_state: Mapping[str, object] | None = None,
-) -> bytes:
+) -> dict[str, object]:
     """Keep the comparison context explicit and currencies unaggregated."""
-    require(
-        (baseline is None) == (baseline_digest is None), "summary_baseline", "summary"
-    )
     monthly, initialization, movement, flows, uncategorized, uncategorized_events = (
         _summary_flows(tables)
     )
-    changes = _changes(
-        _quantities(tables),
-        _quantities(baseline) if baseline is not None else {},
-        has_baseline=baseline is not None,
+    require(
+        baseline is None or baseline.entity == project.entity.value,
+        "incompatible_summary_entity",
+        "summary.json",
     )
+    changes = _changes(_quantities(tables), baseline)
     periods = _monthly_periods(
         project,
         tables,
@@ -396,52 +390,48 @@ def summary(  # noqa: PLR0913 - complete sink context, including captured journa
     transit = {
         p["position_id"] for p in tables["positions"] if p["purpose"] == "in_transit"
     }
-    return encode_json(
-        {
-            "schema_version": 1,
-            "entity_id": project.entity.value,
-            "as_of": project.configuration_document()["as_of"],
-            "comparison_baseline": baseline_digest,
-            "journal": journal_state,
-            "monthly_quantities": periods,
-            "transit_balances": [
-                period for period in periods if period["position_id"] in transit
-            ],
-            "category_flows": [
-                {
-                    "month": month,
-                    "category_id": category,
-                    "commodity_id": commodity,
-                    "amount": asdict(total(tuple(values))),
-                }
-                for (month, category, commodity), values in sorted(flows.items())
-            ],
-            "changes": changes,
-            "review": {
-                "unreviewed_events": sum(
-                    row["review_state"] == "unreviewed"
-                    for row in tables["transactions"]
-                ),
-                "uncategorized_events": len(uncategorized_events),
-                "pending_events": sum(
-                    row["event_state"] == "pending" for row in tables["transactions"]
-                ),
-                "blocked_records": 0,
-            },
-            "uncategorized_work": [
-                {
-                    "commodity_id": commodity,
-                    "account_id": account,
-                    "attribution": "account" if account is not None else "unattributed",
-                    "leg_count": len(values),
-                    "amount": asdict(total(values)),
-                }
-                for (commodity, account), values in sorted(
-                    uncategorized.items(),
-                    key=lambda item: (item[0][0], item[0][1] or ""),
-                )
-            ],
-            "checks": list(checks),
+    return {
+        "schema_version": 1,
+        "entity_id": project.entity.value,
+        "as_of": project.configuration["as_of"],
+        "comparison_baseline": baseline.descriptor_digest if baseline else None,
+        "journal": journal_state,
+        "monthly_quantities": periods,
+        "transit_balances": [
+            period for period in periods if period["position_id"] in transit
+        ],
+        "category_flows": [
+            {
+                "month": month,
+                "category_id": category,
+                "commodity_id": commodity,
+                "amount": asdict(total(tuple(values))),
+            }
+            for (month, category, commodity), values in sorted(flows.items())
+        ],
+        "changes": changes,
+        "review": {
+            "unreviewed_events": sum(
+                row["review_state"] == "unreviewed" for row in tables["transactions"]
+            ),
+            "uncategorized_events": len(uncategorized_events),
+            "pending_events": sum(
+                row["event_state"] == "pending" for row in tables["transactions"]
+            ),
+            "blocked_records": 0,
         },
-        integer_strings=False,
-    )
+        "uncategorized_work": [
+            {
+                "commodity_id": commodity,
+                "account_id": account,
+                "attribution": "account" if account is not None else "unattributed",
+                "leg_count": len(values),
+                "amount": asdict(total(values)),
+            }
+            for (commodity, account), values in sorted(
+                uncategorized.items(),
+                key=lambda item: (item[0][0], item[0][1] or ""),
+            )
+        ],
+        "checks": list(checks),
+    }

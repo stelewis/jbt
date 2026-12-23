@@ -52,20 +52,6 @@
     "borrow_fee": "1",
     "substitute_dividend": "3"
   },
-  "negative_cases": [
-    {
-      "id": "close-negative-as-positive",
-      "mutation": "short_sign",
-      "owner": "inventory-replay",
-      "expected": "source-sign"
-    },
-    {
-      "id": "borrow-fee-netted",
-      "mutation": "fee_principal",
-      "owner": "component-ownership",
-      "expected": "fee-distinct"
-    }
-  ],
   "events": [
     {
       "id": "short-open",

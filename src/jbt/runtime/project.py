@@ -1,104 +1,44 @@
-"""Decode captured project intent and effective declaration revisions."""
+"""Read captured project intent and retained extract selections."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date
 from itertools import pairwise
+from typing import TYPE_CHECKING
 
 from jsonschema import ValidationError
 
-from jbt.artifacts.integrity import decode_document
-from jbt.contracts.declarations import (
-    field_registry,
-    validate_declaration,
-    validate_rule_matches,
-)
+from jbt.artifacts.documents import decode_extraction
+from jbt.contracts.declarations import validate_declaration
 from jbt.contracts.primitives import ContractError, require
-from jbt.contracts.publication import validate_registries
-from jbt.contracts.schemas import configuration_schema, validate_document
-from jbt.domain.canonical import JsonValue, encode_json
+from jbt.contracts.project import validate_registries
+from jbt.contracts.rules import field_registry, validate_rule_matches
+from jbt.contracts.schemas.engine import validate_builtin
+from jbt.contracts.schemas.project import configuration_schema, project_schema
+from jbt.contracts.values import (
+    boolean,
+    document,
+    nullable_text,
+    objects,
+    string,
+    strings,
+    text,
+)
 from jbt.domain.identity import revision_id
 from jbt.domain.ids import EntityId, SemanticKey
-from jbt.domain.numbers import ExactDecimal
+from jbt.domain.time import TimeRole
+from jbt.model.policy import IgnoredSection, Validity
+from jbt.observations.model import CorporateAction, Transaction
+from jbt.observations.wire import decode_wire
+from jbt.runtime.declarations import DeclarationKind, decode_declaration
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Set as AbstractSet
 
-def document(value: object) -> dict[str, JsonValue]:
-    """Require a JSON object with no unsupported Python values."""
-    normalized = _json_value(value)
-    if not isinstance(normalized, dict):
-        code = "object_required"
-        raise ContractError(code, "project")
-    return normalized
-
-
-def _json_value(value: object) -> JsonValue:
-    if value is None or isinstance(value, str | bool) or type(value) is int:
-        return value
-    if isinstance(value, list):
-        return [_json_value(item) for item in value]
-    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
-        return {key: _json_value(item) for key, item in value.items()}
-    code = "json_value_required"
-    raise ContractError(code, "project")
-
-
-def text(value: object, location: str) -> str:
-    """Require nonempty text at an external input boundary."""
-    if not isinstance(value, str) or not value:
-        code = "text_required"
-        raise ContractError(code, location)
-    return value
-
-
-def objects(value: object, location: str) -> tuple[dict[str, JsonValue], ...]:
-    """Require an array of closed documents before decoding its variants."""
-    if not isinstance(value, list):
-        code = "array_required"
-        raise ContractError(code, location)
-    return tuple(document(item) for item in value)
-
-
-def strings(value: object, location: str) -> tuple[str, ...]:
-    """Require an array of nonempty strings, not an iterable scalar."""
-    if not isinstance(value, list):
-        code = "array_required"
-        raise ContractError(code, location)
-    return tuple(text(item, location) for item in value)
-
-
-def nullable_text(value: object, location: str) -> str | None:
-    """Preserve explicit absence when decoding optional textual facts."""
-    return None if value is None else text(value, location)
-
-
-def integer(value: object, location: str) -> int:
-    """Reject booleans and coercion for exact counts and precision."""
-    if type(value) is not int:
-        code = "integer_required"
-        raise ContractError(code, location)
-    return value
-
-
-def nullable_integer(value: object, location: str) -> int | None:
-    """Keep absent precision distinct from an integer zero."""
-    return None if value is None else integer(value, location)
-
-
-def exact(value: object) -> ExactDecimal:
-    """Decode a decimal without rounding or scale coercion."""
-    row = document(value)
-    return ExactDecimal(
-        text(row["coefficient"], "decimal"),
-        integer(row["scale"], "decimal.scale"),
-        nullable_integer(row["source_scale"], "decimal.source_scale"),
-    )
-
-
-def boolean(value: object, location: str) -> bool:
-    """Require a stated boolean rather than interpreting truthiness."""
-    if not isinstance(value, bool):
-        code = "boolean_required"
-        raise ContractError(code, location)
-    return value
+    from jbt.artifacts.documents import JsonDocument
+    from jbt.domain.canonical import JsonValue
+    from jbt.observations.wire import BoundExtraction
+    from jbt.runtime.declarations import Declaration
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,28 +46,128 @@ class SourceSelection:
     """Selection names custody; accession receipts own scope and importer."""
 
     accession_id: str
+    sections: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class Declaration:
-    """An immutable authored revision; decoded payloads are boundary values."""
+class EvidenceSelection:
+    """A point, movement row, or report part on one retained receipt."""
 
-    key: str
-    revision: str
+    accession_id: str
+    section_id: str
+    locator: str | None
+    part_key: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Reconciliation:
+    """One named comparison with a pinned boundary and evidence selection."""
+
+    id: str
     kind: str
-    payload: bytes
-    valid_from: date | None
-    valid_to: date | None
+    required: bool
+    account: str
+    position: str | None
+    commodity: str
+    basis: str
+    start: date
+    end: date
+    opening: EvidenceSelection | None
+    closing: EvidenceSelection | None
+    movements: tuple[EvidenceSelection, ...]
 
-    def decode(self) -> dict[str, JsonValue]:
-        """Decode a fresh value without exposing shared mutable input."""
-        return document(decode_document(self.payload, "declaration"))
 
-    def applies(self, when: date) -> bool:
-        """Apply the declaration's half-open effective interval."""
-        return (self.valid_from is None or self.valid_from <= when) and (
-            self.valid_to is None or when < self.valid_to
+@dataclass(frozen=True, slots=True)
+class CoverageBasis:
+    """A registered balance basis and the civil date role it measures."""
+
+    basis_id: str
+    date_role: TimeRole
+    measurement: str
+    balance_view: str
+
+
+def select_sections(
+    bound: BoundExtraction, chosen: AbstractSet[str]
+) -> BoundExtraction:
+    """Keep the chosen sections with their records and status evidence."""
+    extraction = bound.extraction
+    if len(chosen) == len(extraction.sections):
+        return bound
+    records = tuple(r for r in extraction.records if r.section.section_id in chosen)
+    tokens = {
+        (record.payload.status, record.event)
+        for record in records
+        if isinstance(record.payload, Transaction | CorporateAction)
+    }
+    return replace(
+        bound,
+        extraction=replace(
+            extraction,
+            sections=tuple(
+                s for s in extraction.sections if s.ref.section_id in chosen
+            ),
+            records=records,
+            status_mappings=tuple(
+                m for m in extraction.status_mappings if (m.token, m.event) in tokens
+            ),
+            unsupported=tuple(
+                item
+                for item in extraction.unsupported
+                if item.section.section_id in chosen
+            ),
+        ),
+    )
+
+
+def _chosen_sections(
+    selection: SourceSelection, bound: BoundExtraction
+) -> frozenset[str]:
+    existing = frozenset(s.ref.section_id for s in bound.extraction.sections)
+    if selection.sections is None:
+        return existing
+    chosen = frozenset(selection.sections)
+    require(chosen <= existing, "source_section_missing", selection.accession_id)
+    return chosen
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractInput:
+    """One custody receipt, its retained extract and exact section selection."""
+
+    selection: SourceSelection
+    document: JsonDocument[dict[str, JsonValue]]
+    extract: BoundExtraction
+    sections: frozenset[str] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Bind the receipt to sections present in the extract."""
+        object.__setattr__(
+            self, "sections", _chosen_sections(self.selection, self.extract)
         )
+
+    @classmethod
+    def from_bytes(cls, selection: SourceSelection, payload: bytes) -> ExtractInput:
+        """Read a canonical extract before applying a receipt's selection."""
+        retained = decode_extraction(payload)
+        return cls(selection, retained, decode_wire(retained.value))
+
+    def selected(self) -> BoundExtraction:
+        """Apply this receipt's exact selection without unioning other receipts."""
+        return select_sections(self.extract, self.sections)
+
+
+def selected_extracts(
+    extracts: Iterable[ExtractInput],
+) -> tuple[BoundExtraction, ...]:
+    """Union identical content only after validating each receipt's selection."""
+    grouped: dict[bytes, tuple[BoundExtraction, set[str]]] = {}
+    for item in extracts:
+        _, sections = grouped.setdefault(item.document.content, (item.extract, set()))
+        sections.update(item.sections)
+    return tuple(
+        select_sections(extract, sections) for extract, sections in grouped.values()
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,65 +178,122 @@ class Project:
     sources: tuple[SourceSelection, ...]
     documents: tuple[SourceSelection, ...]
     declarations: tuple[Declaration, ...]
-    configuration: bytes
-    registries: bytes
+    configuration: dict[str, JsonValue]
+    registries: dict[str, JsonValue]
+    as_of: date
+    ignored: tuple[IgnoredSection, ...]
+    coverage_bases: tuple[CoverageBasis, ...]
+    reconciliation: tuple[Reconciliation, ...]
 
-    def configuration_document(self) -> dict[str, JsonValue]:
-        """Return the exact effective configuration as a fresh document."""
-        return document(decode_document(self.configuration, "configuration"))
+    def of[T: Declaration](self, kind: type[T]) -> tuple[T, ...]:
+        """Every revision of one declaration variant, in authored order."""
+        return tuple(item for item in self.declarations if isinstance(item, kind))
 
 
-def project_schema() -> dict:
-    """Publish the execution input wrapper, without duplicating declarations."""
-    identifier = {"type": "string", "minLength": 1}
-    nullable_date = {"type": ["string", "null"], "format": "date"}
-
-    def closed(properties: dict) -> dict:
-        return {
-            "type": "object",
-            "properties": properties,
-            "required": list(properties),
-            "additionalProperties": False,
-        }
-
-    return closed(
-        {
-            "schema_version": {"const": 1},
-            "entity_id": identifier,
-            "sources": {
-                "type": "array",
-                "items": identifier,
-                "uniqueItems": True,
-            },
-            "documents": {
-                "type": "array",
-                "items": identifier,
-                "uniqueItems": True,
-            },
-            "declarations": {
-                "type": "array",
-                "minItems": 1,
-                "items": closed(
-                    {
-                        "key": identifier,
-                        "valid_from": nullable_date,
-                        "valid_to": nullable_date,
-                        "payload": {"type": "object"},
-                    }
-                ),
-            },
-            "configuration": {"type": "object"},
-            "registries": {"type": "object"},
-        }
+def _source_selection(value: JsonValue) -> SourceSelection:
+    if isinstance(value, str):
+        return SourceSelection(value)
+    row = document(value)
+    return SourceSelection(
+        text(row["accession_id"], "accession_id"),
+        tuple(sorted(strings(row["sections"], "sections"))),
     )
 
 
-def read_project(payload: bytes) -> Project:
+def _evidence_selection(value: JsonValue) -> EvidenceSelection:
+    row = document(value)
+    return EvidenceSelection(
+        text(row["accession_id"], "accession_id"),
+        text(row["section_id"], "section_id"),
+        nullable_text(row.get("locator"), "locator"),
+        nullable_text(row.get("part_key"), "part_key"),
+    )
+
+
+def _reconciliation(row: dict[str, JsonValue]) -> Reconciliation:
+    identifier = text(row["id"], "reconciliation.id")
+    start, end = (date.fromisoformat(text(row[key], key)) for key in ("start", "end"))
+    require(start < end, "reconciliation_interval", identifier)
+    return Reconciliation(
+        identifier,
+        text(row["kind"], "kind"),
+        boolean(row["required"], "required"),
+        text(row["account"], "account"),
+        nullable_text(row["position"], "position"),
+        text(row["commodity"], "commodity"),
+        text(row["basis"], "basis"),
+        start,
+        end,
+        None if row["opening"] is None else _evidence_selection(row["opening"]),
+        None if row["closing"] is None else _evidence_selection(row["closing"]),
+        tuple(
+            _evidence_selection(item) for item in objects(row["movements"], "movements")
+        ),
+    )
+
+
+def _declaration(
+    entity: EntityId,
+    item: dict[str, JsonValue],
+    observation_fields: tuple[dict[str, JsonValue], ...],
+) -> Declaration:
+    key = text(item["key"], "declaration.key")
+    body = document(item["payload"])
+    validate_declaration(body)
+    kind = text(body["kind"], key)
+    if kind == DeclarationKind.RULE:
+        validate_rule_matches(body, observation_fields)
+    require(kind in DeclarationKind, "declaration_unsupported", key)
+    start, end = (
+        None if item[name] is None else date.fromisoformat(text(item[name], key))
+        for name in ("valid_from", "valid_to")
+    )
+    require(
+        start is None or end is None or start < end,
+        "effective_policy_interval",
+        key,
+    )
+    revision = revision_id(
+        entity,
+        SemanticKey(key),
+        effective_from=start,
+        effective_to=end,
+        payload=body,
+    )
+    return decode_declaration(
+        body, key=key, revision=revision, validity=Validity(start, end)
+    )
+
+
+def _require_revisions(declarations: tuple[Declaration, ...]) -> None:
+    """Revisions of one key share a kind and identity and never overlap."""
+    for key in dict.fromkeys(item.key for item in declarations):
+        revisions = sorted(
+            (item for item in declarations if item.key == key),
+            key=lambda item: item.validity.start or date.min,
+        )
+        for previous, current in pairwise(revisions):
+            require(
+                previous.kind == current.kind
+                and previous.validity.end is not None
+                and current.validity.start is not None
+                and previous.validity.end <= current.validity.start,
+                "declaration_revision_overlap",
+                key,
+            )
+        require(
+            len({item.stable_identity for item in revisions}) == 1,
+            "declaration_identity_changed",
+            key,
+        )
+
+
+def read_project(value: object) -> Project:
     """Reject unsupported input before constructing deterministic operations."""
-    raw = document(decode_document(payload, "project.json"))
+    raw = document(value)
     try:
-        validate_document(raw, project_schema())
-        validate_document(raw["configuration"], configuration_schema())
+        validate_builtin(raw, project_schema)
+        validate_builtin(raw["configuration"], configuration_schema)
     except ValidationError as error:
         code = "project_schema"
         raise ContractError(code, "project.json") from error
@@ -214,103 +311,19 @@ def read_project(payload: bytes) -> Project:
         "project_registry_fields",
         "project.json",
     )
-    registries = {**authored_registries, "field_registry": list(field_registry())}
-    validate_registries(registries)
-    declarations = []
-    supported = {
-        "account",
-        "category",
-        "commodity",
-        "counterparty",
-        "position",
-        "assertion_scope",
-        "authored_fact",
-        "booking",
-        "pool",
-        "fee_attribution",
-        "opening_lot",
-        "corporate_action",
-        "action_scope",
-        "rule",
+    registries: dict[str, JsonValue] = {
+        **authored_registries,
+        "field_registry": [*field_registry()],
     }
-    for item in objects(raw["declarations"], "declarations"):
-        key = text(item["key"], "declaration.key")
-        body = document(item["payload"])
-        encoded = encode_json(body, integer_strings=False)
-        validate_declaration(body)
-        kind = text(body["kind"], key)
-        if kind == "rule":
-            validate_rule_matches(
-                body,
-                objects(
-                    authored_registries["observation_fields"], "observation_fields"
-                ),
-            )
-        require(kind in supported, "declaration_unsupported", key)
-        start = (
-            date.fromisoformat(text(item["valid_from"], key))
-            if item["valid_from"] is not None
-            else None
-        )
-        end = (
-            date.fromisoformat(text(item["valid_to"], key))
-            if item["valid_to"] is not None
-            else None
-        )
-        require(
-            start is None or end is None or start < end,
-            "effective_policy_interval",
-            key,
-        )
-        revision = revision_id(
-            entity,
-            SemanticKey(key),
-            effective_from=start,
-            effective_to=end,
-            payload=body,
-        )
-        declarations.append(Declaration(key, revision.value, kind, encoded, start, end))
-    for key in {item.key for item in declarations}:
-        revisions = sorted(
-            (item for item in declarations if item.key == key),
-            key=lambda item: item.valid_from or date.min,
-        )
-        for previous, current in pairwise(revisions):
-            require(
-                previous.kind == current.kind
-                and previous.valid_to is not None
-                and current.valid_from is not None
-                and previous.valid_to <= current.valid_from,
-                "declaration_revision_overlap",
-                key,
-            )
-        if revisions[0].kind in {
-            "account",
-            "position",
-            "commodity",
-            "category",
-            "assertion_scope",
-        }:
-            stable = {
-                "account": ("account_id",),
-                "position": ("position_id", "account_id", "commodity_id"),
-                "commodity": ("commodity_id",),
-                "category": ("category_id",),
-                "assertion_scope": ("scope_id", "account_id"),
-            }[revisions[0].kind]
-            require(
-                len(
-                    {
-                        tuple(item.decode()[field] for field in stable)
-                        for item in revisions
-                    }
-                )
-                == 1,
-                "declaration_identity_changed",
-                key,
-            )
+    validate_registries(registries)
+    observation_fields = objects(registries["observation_fields"], "observation_fields")
+    declarations = tuple(
+        _declaration(entity, item, observation_fields)
+        for item in objects(raw["declarations"], "declarations")
+    )
+    _require_revisions(declarations)
     sources = tuple(
-        SourceSelection(item) for item in strings(raw["sources"], "sources")
+        _source_selection(item) for item in _array(raw["sources"], "sources")
     )
     require(
         len({s.accession_id for s in sources}) == len(sources),
@@ -318,6 +331,15 @@ def read_project(payload: bytes) -> Project:
         "sources",
     )
     configuration = document(raw["configuration"])
+    reconciliation = tuple(
+        _reconciliation(row)
+        for row in objects(raw.get("reconciliation", []), "reconciliation")
+    )
+    require(
+        len({target.id for target in reconciliation}) == len(reconciliation),
+        "reconciliation_target_unique",
+        "reconciliation",
+    )
     require(
         configuration["declaration_source_order"] == ["project.json"],
         "declaration_source_order",
@@ -327,7 +349,35 @@ def read_project(payload: bytes) -> Project:
         entity,
         sources,
         tuple(SourceSelection(item) for item in strings(raw["documents"], "documents")),
-        tuple(declarations),
-        encode_json(configuration, integer_strings=False),
-        encode_json(registries, integer_strings=False),
+        declarations,
+        configuration,
+        registries,
+        date.fromisoformat(text(configuration["as_of"], "as_of")),
+        tuple(
+            IgnoredSection(
+                SemanticKey(text(row["source_scope_id"], "scope")),
+                SemanticKey(text(row["source_section"], "section")),
+                string(row["reason"], "ignore"),
+            )
+            for row in objects(
+                configuration.get("ignored_sections", []), "ignored_sections"
+            )
+        ),
+        tuple(
+            CoverageBasis(
+                text(row["basis_id"], "basis_id"),
+                TimeRole(text(row["date_role"], "date_role")),
+                text(row["measurement"], "measurement"),
+                text(row["balance_view"], "balance_view"),
+            )
+            for row in objects(registries["coverage_bases"], "coverage_bases")
+        ),
+        reconciliation,
     )
+
+
+def _array(value: JsonValue, location: str) -> list[JsonValue]:
+    if not isinstance(value, list):
+        code = "array_required"
+        raise ContractError(code, location)
+    return value

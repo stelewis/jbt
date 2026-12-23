@@ -46,10 +46,11 @@ Goals:
 - **Compatibility coercion**: do not auto-upgrade legacy shapes at runtime; fix the boundary inputs.
 - **"Forever fixtures" mindset**: fixtures are not a compatibility promise; when schemas change, regenerate/update fixtures.
 - **Blind lint-rule compliance**: do not contort otherwise clear code to satisfy linting heuristics; align with the rule intent and use scoped exceptions when needed.
+- **Unintentional support promises**: do not let a plausible failure, a worked example, or a passing test get promoted into a support promise without anyone deciding to support the workflow behind it. Once that promise is scattered across schemas, tests, and docs, deleting the machinery looks like weakening integrity.
 
 ## Preferred Patterns
 
-- **Owned invariants**: enforce an invariant where the owning operation establishes it, test that operation directly, and pass the validated result to its consumers. Recheck only when a new boundary can invalidate it or an independent check answers a different question. Do not make a derived report a required input just to re-prove an earlier write.
+- **Owned invariants**: enforce an invariant where the owning operation establishes it, test that operation directly, and pass the structured result to in-process consumers. Encode at writes; decode and validate at reads. Recheck only when a transformation can invalidate the invariant or an independent check answers a different question.
 - **Strong internal types**: use dedicated types for identifiers and vocabularies; keep conversion at edges.
 - **Explicit imports**: prefer importing exact module paths; keep dependency graphs readable and cycle-resistant.
 - **Evidence-driven schema evolution**: revise early baselines when processor evidence requires it; update tests, fixtures, and consumers together. Version changed meanings only for durable snapshots.

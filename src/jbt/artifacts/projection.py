@@ -1,18 +1,22 @@
 """Catalog-aware physical rows and generic field provenance."""
 
+import json
 from collections.abc import Mapping
+from datetime import date
+from enum import StrEnum
 from typing import TYPE_CHECKING, TypeIs
 
 from jbt.artifacts.integrity import byte_digest
 from jbt.contracts.catalog import tabular_schema
-from jbt.contracts.primitives import require
+from jbt.contracts.primitives import ContractError, require
 from jbt.domain.canonical import encode_json
+from jbt.domain.ids import EntityId, RecordId, SemanticKey
 from jbt.domain.numbers import ExactDecimal
 
 type Evidence = tuple[str, str, str, str | None]
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator, Sequence
 
 
 def _single_evidence(value: Evidence | tuple[Evidence, ...]) -> TypeIs[Evidence]:
@@ -32,9 +36,80 @@ def capitalized_postings(
     return frozenset(capitalized - other)
 
 
+def projected_amount(row: Mapping[str, object]) -> ExactDecimal:
+    """Read a required amount from its three physical columns."""
+    coefficient = row["amount_coefficient"]
+    scale, source_scale = row["amount_scale"], row["amount_source_scale"]
+    if (
+        not isinstance(coefficient, str)
+        or type(scale) is not int
+        or (source_scale is not None and type(source_scale) is not int)
+    ):
+        code = "numeric_group"
+        raise ContractError(code, "amount")
+    return ExactDecimal(coefficient, scale, source_scale)
+
+
 def projection_key(*parts: object) -> str:
     """Hash a structured grain without ambiguous textual concatenation."""
     return byte_digest(encode_json(list(parts), integer_strings=False))
+
+
+def _stored(value: object) -> object:
+    """Render typed identities, enumerations and dates as their stored text."""
+    match value:
+        case SemanticKey() | RecordId() | EntityId() | StrEnum():
+            return value.value
+        case date():
+            return value.isoformat()
+    return value
+
+
+def model_balance_assertions(
+    tables: Mapping[str, Sequence[Mapping[str, object]]],
+) -> Iterator[Mapping[str, object]]:
+    """Keep evidence-only source points out of one entity's assertions."""
+    excluded = {
+        projection_key("assertion", row["source_record_id"])
+        for row in tables.get("source_records", ())
+        if row["model_eligible"] is False
+    }
+    for row in tables.get("balance_assertions", ()):
+        if row["assertion_set_id"] not in excluded:
+            yield row
+
+
+def unknown_openings(
+    tables: Mapping[str, Sequence[Mapping[str, object]]],
+) -> frozenset[object]:
+    """Positions of adopted accounts that no opening point seeds.
+
+    Their quantities are unknown, not zero. Transit starts empty.
+    """
+    adopted = {
+        json.loads(str(row["payload_json"]))["account_id"]
+        for row in tables.get("declarations", ())
+        if row["declaration_kind"] == "account_adoption"
+    }
+    if not adopted:
+        return frozenset()
+    openings = {
+        row["txn_id"]
+        for row in tables.get("transactions", ())
+        if row["event_kind"] == "opening"
+    }
+    seeded = {
+        row["position_id"]
+        for row in tables.get("postings", ())
+        if row["txn_id"] in openings
+    }
+    return frozenset(
+        row["position_id"]
+        for row in tables.get("positions", ())
+        if row["account_id"] in adopted
+        and row["purpose"] != "in_transit"
+        and row["position_id"] not in seeded
+    )
 
 
 class Rows:
@@ -58,9 +133,15 @@ class Rows:
         | Mapping[str, tuple[Evidence, ...]]
         | None,
     ) -> dict[str, object]:
-        """Expand exact decimal groups and record non-null field provenance."""
+        """Expand exact decimal groups and record non-null field provenance.
+
+        Identities, enumerations and dates are stored as their text.
+        """
         spec = self.specs[table]
-        logical = {"entity_id": self.entity, **fields}
+        logical = {
+            name: _stored(value)
+            for name, value in {"entity_id": self.entity, **fields}.items()
+        }
         require(
             set(logical) <= set(spec["logical_fields"]),
             "unknown_projection_field",

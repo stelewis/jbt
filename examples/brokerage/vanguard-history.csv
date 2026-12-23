@@ -1,0 +1,7 @@
+Account Number,Investment Name,Symbol,Shares,Share Price,Total Value,
+00000017,Example index fund,EXMP,3.5,16.00,56.00,
+
+Account Number,Trade Date,Settlement Date,Transaction Type,Transaction Description,Investment Name,Symbol,Shares,Share Price,Principal Amount,Commissions and Fees,Net Amount,Accrued Interest,Account Type,
+00000017,1/5/2026,1/6/2026,Buy,Buy,Example index fund,EXMP,3,15.00,-45.00,1.25,-46.25,0,CASH,
+00000017,1/8/2026,1/8/2026,Dividend,Dividend Received,Example index fund,EXMP,0,0,8.00,0,8.00,0,CASH,
+00000017,1/8/2026,1/8/2026,Reinvestment,Dividend Reinvestment,Example index fund,EXMP,0.5,16.00,-8.00,0,-8.00,0,CASH,

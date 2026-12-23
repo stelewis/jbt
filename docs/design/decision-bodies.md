@@ -17,7 +17,7 @@ Every body names its entity, operation, and review-basis reference: the retained
 | `order` | Add a precedence edge between two recognized booking steps |
 | `lot_selection` | Consume exact slices of held individual cost inventory |
 
-An event reference contains its entity and event ID; a leg reference contains its entity and leg ID. Identity operands are source-record IDs; revision operands are statement IDs. All operands belong to the body's entity. Collections are ordered and unique at their declared grain. Interpreter qualification remains deferred.
+An event reference contains its entity and event ID; a leg reference contains its entity and leg ID. Identity operands are source-record IDs (`jbt decide identity` also accepts transaction IDs and records the source records claiming them); revision operands are statement IDs. All operands belong to the body's entity. Collections are ordered and unique at their declared grain. Interpreter qualification remains deferred.
 
 The `decision_body_schema` describes these closed operations. Wire bodies and bases use required nullable keys, native JSON integers, exact UTF-8, and compact sorted encoding with one final LF. Alternate encodings, duplicate keys, and unsupported shapes fail rather than being repaired. Schema validation and typed constructor constraints establish shape, not authorization.
 
@@ -59,11 +59,9 @@ An action-settlement link names a corporate-action `action` event and a positive
 
 ## Sealing a review basis
 
-Recording or superseding a decision uses one immutable report and its digest-bound model for the selected attempt. Under the writer lock append checks the report's selected journal head against the live head, resolves the requested target or operands, and seals their pre-entry facts with the instruction. Missing or invalid review evidence, a stale head, or an ambiguous or ineligible target prevents recording. Retraction uses the same head check but names an active entry directly; it does not select new financial facts or need the model. Commands never rerun resolution to substitute facts the user has not reviewed.
+Recording and superseding select facts from the attempt's [sealed review evidence](../adr/0013-decision-journal-and-review-basis.md#seal-the-basis-when-appending). A new decision reverses later-stage receipts to recover its stage's tail, so an enrichment decision reviews pre-transfer structure even when the displayed posting is structural. Supersession recovers the pre-entry state at the key's original position: the replacement may choose different eligible operands there, but not facts introduced by the replaced revision or later entries. Merge can review uniquely interpretable source evidence even when economic correspondence is blocked.
 
-For a new decision, reverse later-stage receipts to recover its consuming stage's tail. An enrichment decision therefore reviews pre-transfer structure even when the displayed final posting is structural. For supersession, use the stable decision key to recover the pre-entry state at its original logical position. A replacement can select different eligible operands there without changing its body variant, key, or position. The replaced revision's output and later entries' effects are not eligible. Merge decisions can review uniquely interpretable source evidence whose economic correspondence is blocked.
-
-A version-2 basis has exactly `schema_version` and `target`, including the target address and its reviewed facts. The body seals those bytes by digest; its attempt ID is lineage, not a recovery reference. The version-2 retained input snapshot pins the journal head, headers and sorted unique basis digests, with bodies addressed by their headers. It does not pin old reports. Version-1 bases, input snapshots, embedded-model reports, and model artifacts are not read as version 2. Journal headers and decision bodies remain unchanged.
+A version-2 basis has exactly `schema_version` and `target`, including the target address and its reviewed facts. The body seals those bytes by digest.
 
 Build and replay validate journal continuity, body and basis seals, and target or operand binding. The seals detect damage or mix-ups; they are not signatures or proof of approval for externally rewritten journals. Applicability still requires the live pre-entry projection to match the sealed facts.
 
@@ -84,7 +82,9 @@ The model owns the complete profile for each target kind; bodies cannot choose f
 
 Descriptive overrides, classification/rule output, lexical amount precision, and report/attempt seals are not applicability fields. Policy revisions matter where the booking profiles name them, not to an assignment's structural guard. A rule that stops matching does not invalidate a classification decision when its reviewed economics and structure remain unchanged.
 
-Each receipt retains the stable decision key, active entry digest, expected target, **all candidates at that target address**, outcome, and expected/observed projection seals. Structural candidates are composed from the named native operands, so changing either side invalidates a correspondence or revision. The model retains one complete tail inventory for inspection and new decisions, and deterministic proposals that never apply automatically. Receipts retain reverse changes for addresses whose guard projection, membership, or activity changed between their pre-entry state and the next boundary. Walking these changes backwards from the tail reconstructs any original-position boundary without repeating unrelated records. Empty candidate lists remove addresses introduced by a split; final blocking activity changes belong to the last receipt. Descriptive or category-only changes do not duplicate unchanged guard projections.
+Attempt evidence retains one tail inventory for inspection and new decisions. Each receipt names the decision key and active entry digest and records the expected target, **all pre-entry candidates at that address**, outcome, and projection seals. Structural candidates include every named operand, so changing either side invalidates a correspondence or revision.
+
+To reconstruct earlier boundaries, walk the receipts backwards from the tail. Each receipt restores only addresses whose guard projection, membership, or activity changed. An empty candidate list removes an address introduced by the decision, such as a split child. Blocking activity changes at the end of the fold belong to the last receipt. Changes to descriptions or categories alone need no reverse entry.
 
 | Candidates at the addressed pre-entry boundary | Outcome |
 | --- | --- |

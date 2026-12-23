@@ -17,21 +17,6 @@
     "model_without_debit": "120",
     "compensating_omission_balance": "115"
   },
-  "negative_cases": [
-    {
-      "id": "drop-debit",
-      "mutation": "remove_event",
-      "event": "debit",
-      "owner": "model-reconciliation",
-      "expected": "closing-mismatch"
-    },
-    {
-      "id": "compensating-omission",
-      "mutation": "missing_occurrences",
-      "owner": "coverage",
-      "expected": "coverage-failure"
-    }
-  ],
   "events": [
     {
       "id": "cash-open",

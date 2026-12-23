@@ -34,7 +34,7 @@
         "identifier": ["posting_id", "component_key", "weight_kind", "commodity_id"]
       },
       "positions": {
-        "identifier": ["position_id", "declaration_id", "account_id", "commodity_id", "position_kind", "counterparty_id", "measurement_kind", "inventory_method", "purpose", "terms_declaration_id"]
+        "identifier": ["position_id", "declaration_id", "account_id", "commodity_id", "position_kind", "counterparty_id", "measurement_kind", "inventory_method", "purpose"]
       },
       "lots": {
         "identifier": ["lot_id", "commodity_id", "creation_step_id", "origin_posting_id", "parent_lot_id", "origin_key", "book_commodity_id"]
@@ -63,12 +63,6 @@
       },
       "inventory_fee_changes": {
         "identifier": ["change_id", "fee_allocation_id"]
-      },
-      "reference_changes": {
-        "identifier": ["reference_change_id", "step_id", "position_id", "lot_id", "change_kind", "reference_commodity_id", "terms_declaration_id"]
-      },
-      "reference_settlements": {
-        "identifier": ["reference_change_id", "settlement_posting_id", "commodity_id"]
       },
       "assertion_scopes": {
         "identifier": ["scope_id", "account_id", "declaration_id", "scope_kind", "measurement", "coverage_basis", "selection", "position_ids"]
@@ -101,7 +95,7 @@
         "descriptive": ["name"]
       },
       "commodities": {
-        "identifier": ["commodity_id", "commodity_kind", "isin", "cusip", "quote_commodity_id", "terms_declaration_id"],
+        "identifier": ["commodity_id", "commodity_kind", "isin", "cusip", "quote_commodity_id"],
         "descriptive": ["name"]
       },
       "counterparties": {
@@ -137,7 +131,7 @@
         "descriptive": ["text_value"]
       },
       "links": {
-        "identifier": ["link_id", "member_role", "member_kind", "member_id", "link_kind", "origin", "terms_declaration_id"]
+        "identifier": ["link_id", "member_role", "member_kind", "member_id", "link_kind", "origin"]
       },
       "provenance": {
         "identifier": ["provenance_id", "record_kind", "record_id", "field_name", "value_origin", "evidence_kind", "evidence_id", "derivation_id"]
@@ -163,8 +157,7 @@
     "posting_weights": {"posting_id": "postings", "commodity_id": "commodities"},
     "positions": {
       "declaration_id": "declarations", "account_id": "accounts",
-      "commodity_id": "commodities", "counterparty_id": "counterparties",
-      "terms_declaration_id": "declarations"
+      "commodity_id": "commodities", "counterparty_id": "counterparties"
     },
     "lots": {
       "commodity_id": "commodities", "creation_step_id": "book_steps",
@@ -200,14 +193,6 @@
     "inventory_fee_changes": {
       "change_id": "inventory_changes", "fee_allocation_id": "fee_allocations"
     },
-    "reference_changes": {
-      "step_id": "book_steps", "position_id": "positions", "lot_id": "lots",
-      "reference_commodity_id": "commodities", "terms_declaration_id": "declarations"
-    },
-    "reference_settlements": {
-      "reference_change_id": "reference_changes", "settlement_posting_id": "postings",
-      "commodity_id": "commodities"
-    },
     "assertion_scopes": {"account_id": "accounts", "declaration_id": "declarations"},
     "balance_assertions": {"scope_id": "assertion_scopes", "statement_id": "statements"},
     "balances": {
@@ -225,7 +210,7 @@
     "action_applications": {"effect_id": "corporate_action_effects", "step_id": "book_steps"},
     "accounts": {"declaration_id": "declarations", "operating_commodity_id": "commodities"},
     "categories": {"declaration_id": "declarations", "parent_category_id": "categories"},
-    "commodities": {"quote_commodity_id": "commodities", "terms_declaration_id": "declarations"},
+    "commodities": {"quote_commodity_id": "commodities"},
     "counterparties": {"declaration_id": "declarations"},
     "commodity_symbols": {"commodity_id": "commodities"},
     "statements": {"account_id": "accounts", "declaration_id": "declarations"},
@@ -236,8 +221,7 @@
     "observations": {
       "commodity_id": "commodities", "source_record_id": "source_records",
       "declaration_id": "declarations"
-    },
-    "links": {"terms_declaration_id": "declarations"}
+    }
   },
   "numeric_limits": {
     "coefficient_digits": 96,
@@ -427,8 +411,7 @@
         "counterparty_id": "string?",
         "measurement_kind": "string",
         "inventory_method": "string",
-        "purpose": "string",
-        "terms_declaration_id": "string?"
+        "purpose": "string"
       }
     },
     {
@@ -444,7 +427,7 @@
         "parent_lot_id": "string?",
         "origin_key": "string",
         "acquisition_date": "date?",
-        "book_commodity_id": "string?"
+        "book_commodity_id": "string"
       }
     },
     {
@@ -569,38 +552,6 @@
         "fee_allocation_id": "string",
         "amount_delta": "decimal",
         "book_amount_delta": "decimal?"
-      }
-    },
-    {
-      "name": "reference_changes",
-      "primary_key": [
-        "reference_change_id"
-      ],
-      "fields": {
-        "reference_change_id": "string",
-        "step_id": "string",
-        "position_id": "string",
-        "lot_id": "string",
-        "change_kind": "string",
-        "units": "decimal",
-        "reference_before": "decimal?",
-        "reference_after": "decimal?",
-        "settlement_reference": "decimal?",
-        "reference_commodity_id": "string",
-        "terms_declaration_id": "string"
-      }
-    },
-    {
-      "name": "reference_settlements",
-      "primary_key": [
-        "reference_change_id",
-        "settlement_posting_id"
-      ],
-      "fields": {
-        "reference_change_id": "string",
-        "settlement_posting_id": "string",
-        "amount": "decimal",
-        "commodity_id": "string"
       }
     },
     {
@@ -810,8 +761,6 @@
         "isin": "string?",
         "cusip": "string?",
         "quote_commodity_id": "string?",
-        "contract_multiplier": "decimal?",
-        "terms_declaration_id": "string?",
         "display_precision": "integer?"
       }
     },
@@ -988,8 +937,7 @@
         "member_kind": "string",
         "member_id": "string",
         "link_kind": "string",
-        "origin": "string",
-        "terms_declaration_id": "string?"
+        "origin": "string"
       }
     },
     {
@@ -1051,11 +999,8 @@
       "fee",
       "tax_withheld",
       "accrued_interest",
-      "variation_margin",
-      "funding",
       "borrow_fee",
       "cash",
-      "collateral",
       "book_result",
       "rounding"
     ],
@@ -1088,7 +1033,6 @@
       "pool_entry",
       "pool_exit",
       "action",
-      "reference_reset",
       "quantity",
       "boundary"
     ],
@@ -1108,12 +1052,10 @@
     ],
     "positions.position_kind": [
       "property",
-      "claim",
-      "contract"
+      "claim"
     ],
     "positions.measurement_kind": [
       "cost",
-      "reference",
       "quantity"
     ],
     "positions.inventory_method": [
@@ -1123,7 +1065,6 @@
     ],
     "positions.purpose": [
       "general",
-      "collateral",
       "in_transit"
     ],
     "inventory_allocations.allocation_kind": [
@@ -1153,11 +1094,6 @@
       "expensed",
       "attribution_only"
     ],
-    "reference_changes.change_kind": [
-      "entry",
-      "reset",
-      "close"
-    ],
     "assertion_scopes.scope_kind": [
       "positions",
       "account_net"
@@ -1182,10 +1118,7 @@
       "bid",
       "ask",
       "nav",
-      "trade",
-      "mark",
-      "index",
-      "settlement"
+      "trade"
     ],
     "prices.origin": [
       "extracted",
@@ -1239,8 +1172,6 @@
       "equity",
       "fund",
       "etf",
-      "crypto",
-      "contract",
       "other"
     ],
     "statements.source_class": [
@@ -1257,6 +1188,7 @@
     ],
     "declarations.declaration_kind": [
       "account",
+      "account_adoption",
       "category",
       "commodity",
       "counterparty",
@@ -1267,7 +1199,6 @@
       "booking",
       "pool",
       "fee_attribution",
-      "contract_terms",
       "corporate_action",
       "identity",
       "statement_revision",
@@ -1306,7 +1237,6 @@
       "broker_match",
       "broker_basis",
       "broker_gain",
-      "notional",
       "source_field"
     ],
     "observations.value_type": [
@@ -1317,19 +1247,13 @@
     "links.link_kind": [
       "action_settlement",
       "transfer",
-      "settlement",
       "document",
-      "lot_transfer",
-      "trade_chain",
-      "lifecycle",
-      "complete_set"
+      "lifecycle"
     ],
     "links.member_kind": [
       "transaction",
       "posting",
-      "blob",
-      "lot",
-      "commodity"
+      "blob"
     ],
     "links.origin": [
       "derived",

@@ -35,20 +35,6 @@
       "cash-B": "39"
     }
   },
-  "negative_cases": [
-    {
-      "id": "transfer-as-purchase",
-      "mutation": "transfer_component",
-      "owner": "inventory-conservation",
-      "expected": "component-mismatch"
-    },
-    {
-      "id": "stale-selection",
-      "mutation": "guard_revision",
-      "owner": "correction-guard",
-      "expected": "review-required"
-    }
-  ],
   "events": [
     {
       "id": "buy",

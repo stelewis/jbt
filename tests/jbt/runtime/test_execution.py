@@ -1,12 +1,12 @@
 import json
-from dataclasses import FrozenInstanceError
-from email.message import Message
+import sys
 from hashlib import sha256
 from importlib import metadata
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from tests.fixtures.installed_importers import Distribution, install_importers
 from tests.fixtures.synthetic_importer.synthetic_statements.adapter import importer
 
 from jbt.contracts.primitives import ContractError
@@ -19,44 +19,23 @@ from jbt.runtime.execution import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-    from os import PathLike
     from pathlib import Path
 
-
-class Distribution(metadata.Distribution):
-    def __init__(
-        self,
-        name: str | None,
-        version: str | None = "1.0",
-        *,
-        direct_url: str | None = None,
-    ) -> None:
-        self.fields = Message()
-        if name is not None:
-            self.fields["Name"] = name
-        if version is not None:
-            self.fields["Version"] = version
-        self.direct_url = direct_url
-        self.metadata_reads = 0
-
-    def read_text(self, filename: str) -> str | None:
-        if filename == "METADATA":
-            self.metadata_reads += 1
-            return "".join(f"{key}: {value}\n" for key, value in self.fields.items())
-        assert filename == "direct_url.json"
-        return self.direct_url
-
-    def locate_file(self, path: str | PathLike[str]) -> Path:
-        message = f"Unexpected producer file lookup: {path}"
-        raise AssertionError(message)
+_REAL_ENTRY_LOAD = metadata.EntryPoint.load
 
 
 @pytest.mark.parametrize(
-    ("names", "entries", "code"),
+    ("names", "entries", "error"),
     [
-        (("ofx", "missing"), ("ofx",), "importer_missing"),
-        (("ofx",), ("ofx", "ofx"), "importer_duplicate"),
+        (("a", "missing"), ("a = plugin:adapter",), "importer_missing: missing"),
+        (("a",), ("a = plugin:adapter", "a = plugin:second"), "importer_duplicate: a"),
+        (("a", "z"), ("a = plugin:adapter", "z = ..bad"), "importer_metadata: z"),
+        (("a", "z"), ("a = plugin:adapter", "z"), "importer_metadata: z"),
+        (
+            ("a", "z"),
+            ("a = plugin:adapter", "[jbt.importers", "z = plugin:other"),
+            "importer_metadata: z",
+        ),
     ],
 )
 def test_all_names_resolve_before_any_plugin_load(
@@ -64,22 +43,47 @@ def test_all_names_resolve_before_any_plugin_load(
     monkeypatch: pytest.MonkeyPatch,
     names: tuple[str, ...],
     entries: tuple[str, ...],
+    error: str,
+) -> None:
+    owner = install_importers(
+        monkeypatch, {"a": lambda: pytest.fail("loaded before preflight finished")}
+    )
+    owner.entries = "\n".join(("[jbt.importers]", *entries))
+    with pytest.raises(ContractError, match=rf"^{error}$"):
+        select_importers(release_execution, names)
+
+
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [
+        ("duplicate", "distribution_duplicate"),
+        ("missing_version", "distribution_metadata"),
+        ("ambiguous_origin", "importer_metadata"),
+        ("changed_producer", "importer_distribution"),
+    ],
+)
+def test_selected_owner_metadata_must_be_unambiguous_before_load(
+    release_execution: ObservedExecution,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
     code: str,
 ) -> None:
-    monkeypatch.setattr(
-        metadata,
-        "entry_points",
-        lambda **_kwargs: [
-            SimpleNamespace(
-                name=name,
-                dist=Distribution("jbt", "0.1.0a1"),
-                load=lambda: pytest.fail("loaded before preflight finished"),
-            )
-            for name in entries
-        ],
+    owner = install_importers(
+        monkeypatch,
+        {"example": lambda: pytest.fail("invalid owner loaded")},
+        package="jbt" if fault == "changed_producer" else "Example",
+        version="1",
     )
-    with pytest.raises(ContractError, match=code):
-        select_importers(release_execution, names)
+    if fault == "duplicate":
+        monkeypatch.setattr(
+            metadata, "distributions", lambda **_: [owner, Distribution("example")]
+        )
+    elif fault == "missing_version":
+        del owner.fields["Version"]
+    elif fault == "ambiguous_origin":
+        owner.direct_url = '{"archive_info":{},"dir_info":{}}'
+    with pytest.raises(ContractError, match=f"^{code}: example$"):
+        select_importers(release_execution, ("example",))
 
 
 @pytest.mark.parametrize(
@@ -87,7 +91,7 @@ def test_all_names_resolve_before_any_plugin_load(
     [
         ({"extract": None}, "importer_protocol"),
         ({"extract": dict}, "importer_protocol"),
-        ({"contract_version": 2}, "importer_contract_version"),
+        ({"contract_version": 1}, "importer_contract_version"),
         ({"contract_version": True}, "importer_contract_version"),
         ({"profile_version": 0}, "importer_profile"),
         ({"profile_version": -1}, "importer_profile"),
@@ -103,7 +107,7 @@ def test_rejects_unsupported_plugin_contract(
 ) -> None:
     plugin = SimpleNamespace(
         **{
-            "contract_version": 1,
+            "contract_version": 3,
             "profile": "synthetic",
             "profile_version": 1,
             "maximum_bytes": 1,
@@ -111,12 +115,7 @@ def test_rejects_unsupported_plugin_contract(
             **change,
         }
     )
-    entry = SimpleNamespace(
-        name="synthetic",
-        dist=Distribution("jbt", "0.1.0a1"),
-        load=lambda: plugin,
-    )
-    monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [entry])
+    install_importers(monkeypatch, {"synthetic": lambda: plugin})
     with pytest.raises(ContractError, match=code):
         select_importers(release_execution, ("synthetic",))
 
@@ -125,64 +124,53 @@ def test_preflight_validates_call_shape_without_evaluating_plugin_annotations(
     release_execution: ObservedExecution,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    entry = SimpleNamespace(
-        name="synthetic-statements",
-        dist=Distribution("jbt-synthetic-statements", "1.2.3"),
-        load=lambda: importer,
+    name = "synthetic-statements"
+    install_importers(
+        monkeypatch,
+        {name: lambda: importer},
+        package="jbt-synthetic-statements",
+        version="1.2.3",
     )
-    monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [entry])
-    document = release_execution.document()
-    document["distributions"].append(
-        {"name": "jbt-synthetic-statements", "version": "1.2.3"}
-    )
-    release_execution = decode_execution(encode_json(document, integer_strings=False))
-    selected = select_importers(release_execution, (entry.name,))
+    selected = select_importers(release_execution, (name,))
     execution = selected.record
-    assert selected.importers == {entry.name: importer}
+    assert selected.importers == {name: importer}
     assert execution.is_release
-    assert execution.document()["importers"][0]["distribution"] == (
+    assert execution.canonical.value["importers"][0]["distribution"] == (
         "jbt-synthetic-statements"
     )
 
 
-@pytest.mark.parametrize("profile_version", [1, 2])
-def test_unselected_plugins_never_load_and_owner_controls_cacheability(
+def test_unselected_plugins_never_load_and_owner_controls_replay_eligibility(
     release_execution: ObservedExecution,
     monkeypatch: pytest.MonkeyPatch,
-    profile_version: int,
 ) -> None:
     plugin = SimpleNamespace(
-        contract_version=1,
+        contract_version=3,
         profile="synthetic",
-        profile_version=profile_version,
+        profile_version=2,
         maximum_bytes=1,
         extract=lambda _data, _context: {},
     )
-    selected = SimpleNamespace(
-        name="synthetic",
-        dist=Distribution("JBT", "0.1.0a1"),
-        load=lambda: plugin,
+    owner = install_importers(
+        monkeypatch,
+        {"synthetic": lambda: plugin, "unused": lambda: pytest.fail("unused loaded")},
+        package="Plugin",
+        version="1.0",
     )
-    unused = SimpleNamespace(
-        name="unused",
-        dist=None,
-        load=lambda: pytest.fail("unselected plugin loaded"),
-    )
-    monkeypatch.setattr(metadata, "entry_points", lambda **_kwargs: [selected, unused])
     selection = select_importers(release_execution, ("synthetic",))
     release = selection.record
     assert selection.importers == {"synthetic": plugin}
     assert release.is_release
-    assert release.document()["importers"][0]["distribution"] == "jbt"
-    assert release.document()["importers"][0]["profile_version"] == profile_version
+    assert release.canonical.value["importers"][0]["distribution"] == "plugin"
+    assert release.canonical.value["importers"][0]["profile_version"] == 2
     for direct_url in (
         '{"dir_info":{"editable":false}}',
         '{"vcs_info":{"commit_id":"invented-commit"}}',
     ):
-        selected.dist = Distribution("jbt", "0.1.0a1", direct_url=direct_url)
+        owner.direct_url = direct_url
         development = select_importers(release_execution, ("synthetic",)).record
         assert not development.is_release
-        assert development.digest != release.digest
+        assert development.canonical.digest != release.canonical.digest
         assert development.producer_digest == release.producer_digest
 
 
@@ -196,35 +184,36 @@ def release_producer() -> dict:
     }
 
 
-def test_index_install_observes_all_metadata_once_without_git(
-    release_producer: dict, monkeypatch: pytest.MonkeyPatch
+def test_unrelated_broken_and_duplicate_installations_do_not_change_execution(
+    release_producer: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    distributions = [
-        Distribution("Transitive__Thing", "2.0+EXACT"),
-        Distribution("JBT"),
-        Distribution("Extra.Unused", "7!1.0"),
-    ]
-    discoveries = []
-
-    def discover() -> Iterator[Distribution]:
-        discoveries.append(True)
-        return iter(distributions)
-
-    monkeypatch.setattr(metadata, "distributions", discover)
+    monkeypatch.setattr(metadata, "distributions", metadata.Distribution.discover)
+    monkeypatch.setattr(metadata.EntryPoint, "load", _REAL_ENTRY_LOAD)
+    monkeypatch.setattr(sys, "path", [str(tmp_path)])
+    producer = tmp_path / "jbt-1.0.dist-info"
+    producer.mkdir()
+    (producer / "METADATA").write_text("Name: JBT\nVersion: 1.0\n")
+    (producer / "entry_points.txt").write_text(
+        "[jbt.importers]\nexample = tests.fixtures.synthetic_importer."
+        "synthetic_statements.adapter:importer\n"
+        "[other.plugins]\nunparseable line\n"
+    )
     monkeypatch.setenv("PATH", "")
     observed = observe_execution()
+    selected = select_importers(observed, ("example",))
+    for version in ("1", "2"):
+        unused = tmp_path / f"unused-{version}.dist-info"
+        unused.mkdir()
+        (unused / "entry_points.txt").write_bytes(
+            b"[other.plugins]\nexample\nbroken = \xff\n"
+        )
+    assert observe_execution() == observed
+    assert select_importers(observed, ("example",)) == selected
     assert observed.is_release
     assert observed.producer_version == "1.0"
-    assert observed.document()["producer"] == release_producer
-    assert observed.document()["distributions"] == [
-        {"name": "extra-unused", "version": "7!1.0"},
-        {"name": "jbt", "version": "1.0"},
-        {"name": "transitive-thing", "version": "2.0+EXACT"},
-    ]
-    assert discoveries == [True]
-    assert [item.metadata_reads for item in distributions] == [1, 1, 1]
-    assert b'"schema_version":1' in observed.payload
-    assert observed.digest == sha256(observed.payload).hexdigest()
+    assert observed.canonical.value["producer"] == release_producer
+    assert b'"schema_version":1' in observed.canonical.content
+    assert observed.canonical.digest == sha256(observed.canonical.content).hexdigest()
     assert (
         observed.producer_digest
         == sha256(
@@ -234,7 +223,75 @@ def test_index_install_observes_all_metadata_once_without_git(
             )
         ).hexdigest()
     )
-    assert decode_execution(observed.payload) == observed
+    assert (
+        decode_execution(observed.canonical.content).canonical.value
+        == observed.canonical.value
+    )
+
+
+def test_discovery_finds_hidden_owners_before_stdlib_deduplication(
+    release_execution: ObservedExecution,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(metadata, "distributions", metadata.Distribution.discover)
+    paths = [tmp_path / name for name in ("provider", "shadow", "competitor")]
+    for path, package, version, exports in (
+        (paths[0], "provider", "1", True),
+        (paths[1], "competitor", "1", False),
+        (paths[2], "competitor", "2", True),
+    ):
+        distribution = path / f"{package}-{version}.dist-info"
+        distribution.mkdir(parents=True)
+        (distribution / "METADATA").write_text(f"Name: {package}\nVersion: {version}\n")
+        if exports:
+            (distribution / "entry_points.txt").write_text(
+                "[jbt.importers]\nexample = somewhere:importer\n"
+            )
+    monkeypatch.setattr(
+        metadata.EntryPoint, "load", lambda _: pytest.fail("loaded ambiguous entry")
+    )
+    for order in (paths, list(reversed(paths))):
+        monkeypatch.setattr(sys, "path", [str(path) for path in order])
+        with pytest.raises(ContractError, match=r"^importer_duplicate: example$"):
+            select_importers(release_execution, ("example",))
+
+
+def test_missing_core_metadata_is_a_located_selected_owner_failure(
+    release_execution: ObservedExecution,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    distribution = tmp_path / "example-1.dist-info"
+    distribution.mkdir()
+    (distribution / "entry_points.txt").write_text(
+        "[jbt.importers]\nexample = somewhere:importer\n"
+    )
+    monkeypatch.setattr(metadata, "distributions", metadata.Distribution.discover)
+    monkeypatch.setattr(sys, "path", [str(tmp_path)])
+    monkeypatch.setattr(
+        metadata.EntryPoint, "load", lambda _: pytest.fail("loaded incomplete owner")
+    )
+    with pytest.raises(ContractError, match=r"^distribution_metadata: example$"):
+        select_importers(release_execution, ("example",))
+
+
+def test_execution_documents_are_detached_from_selection_facts(
+    release_execution: ObservedExecution, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_importers(monkeypatch, {"synthetic": lambda: importer})
+    selected = select_importers(release_execution, ("synthetic",))
+    original = selected.record
+    detached = original.canonical.value
+    detached["producer"]["version"] = "elsewhere"
+    detached["runtime"]["platform"] = "elsewhere"
+    detached["importers"][0]["kind"] = "development"
+    detached["importers"].clear()
+    assert original == decode_execution(original.content)
+    assert original.digest == sha256(original.content).hexdigest()
+    assert original.is_release
+    assert original.producer_version == "0.1.0a1"
+    assert select_importers(original, ("synthetic",)) == selected
 
 
 def test_ordinary_wheel_install_is_release_without_a_stamp(
@@ -249,13 +306,13 @@ def test_ordinary_wheel_install_is_release_without_a_stamp(
     monkeypatch.setattr(
         metadata,
         "distributions",
-        lambda: [Distribution("jbt", direct_url=direct_url)],
+        lambda **_: [Distribution("jbt", direct_url=direct_url)],
     )
     observed = observe_execution()
     assert observed.is_release
-    assert observed.document()["producer"] == release_producer
-    assert b"private-location" not in observed.payload
-    assert b"archive_info" not in observed.payload
+    assert observed.canonical.value["producer"] == release_producer
+    assert b"private-location" not in observed.canonical.content
+    assert b"archive_info" not in observed.canonical.content
 
 
 @pytest.mark.parametrize(
@@ -277,16 +334,16 @@ def test_source_installs_are_development(
     monkeypatch.setattr(
         metadata,
         "distributions",
-        lambda: [Distribution("jbt", direct_url=direct_url)],
+        lambda **_: [Distribution("jbt", direct_url=direct_url)],
     )
     observed = observe_execution()
     assert not observed.is_release
-    assert observed.document()["producer"] == {
+    assert observed.canonical.value["producer"] == {
         **release_producer,
         "kind": "development",
         "source_commit": commit,
     }
-    assert b"private-source" not in observed.payload
+    assert b"private-source" not in observed.canonical.content
 
 
 def test_development_observation_does_not_identify_mutable_source(
@@ -298,7 +355,7 @@ def test_development_observation_does_not_identify_mutable_source(
             {"url": "file:///first-checkout", "dir_info": {"editable": True}}
         ),
     )
-    monkeypatch.setattr(metadata, "distributions", lambda: [distribution])
+    monkeypatch.setattr(metadata, "distributions", lambda **_: [distribution])
     first = observe_execution()
     distribution.direct_url = json.dumps(
         {"url": "file:///other-checkout", "dir_info": {"editable": True}}
@@ -331,7 +388,7 @@ def test_bad_direct_install_metadata_fails_safely(
     monkeypatch.setattr(
         metadata,
         "distributions",
-        lambda: [Distribution("jbt", direct_url=direct_url)],
+        lambda **_: [Distribution("jbt", direct_url=direct_url)],
     )
     with pytest.raises(ContractError) as error:
         observe_execution()
@@ -341,16 +398,14 @@ def test_bad_direct_install_metadata_fails_safely(
 @pytest.mark.parametrize(
     ("names", "versions", "code"),
     [
-        (["jbt", None], ["1.0", "1"], "distribution_metadata"),
-        (["jbt", "other"], ["1.0", None], "distribution_metadata"),
-        (["jbt", "other"], ["1.0", "non-NFC-e\u0301"], "execution_record"),
-        (["jbt", "bad/name"], ["1.0", "1"], "distribution_metadata"),
-        (["jbt", "a_b", "A.B"], ["1.0", "1", "1"], "distribution_duplicate"),
+        ([None], ["1"], "distribution_metadata"),
+        (["jbt"], [None], "distribution_metadata"),
+        (["wrong"], ["1"], "producer_distribution"),
         (["jbt", "JBT"], ["1.0", "1.0"], "distribution_duplicate"),
-        (["other"], ["1"], "producer_missing"),
+        ([], [], "distribution_missing"),
     ],
 )
-def test_bad_visible_metadata_fails_safely(
+def test_bad_producer_metadata_fails_safely(
     monkeypatch: pytest.MonkeyPatch,
     names: list[str | None],
     versions: list[str | None],
@@ -360,19 +415,10 @@ def test_bad_visible_metadata_fails_safely(
         Distribution(name, version)
         for name, version in zip(names, versions, strict=True)
     ]
-    monkeypatch.setattr(metadata, "distributions", lambda: distributions)
+    monkeypatch.setattr(metadata, "distributions", lambda **_: distributions)
     with pytest.raises(ContractError) as error:
         observe_execution()
     assert error.value.code == code
-    location = (
-        "execution"
-        if code == "execution_record"
-        else "execution.producer"
-        if code == "producer_missing"
-        else "execution.distributions"
-    )
-    assert error.value.location == location
-    assert str(error.value) == f"{code}: {location}"
 
 
 @pytest.mark.parametrize("field", ["Name", "Version"])
@@ -381,91 +427,86 @@ def test_duplicate_metadata_headers_fail(
 ) -> None:
     distribution = Distribution("jbt")
     distribution.fields[field] = distribution.fields[field]
-    monkeypatch.setattr(metadata, "distributions", lambda: [distribution])
+    monkeypatch.setattr(metadata, "distributions", lambda **_: [distribution])
     with pytest.raises(ContractError, match="distribution_metadata"):
         observe_execution()
 
 
-def test_observation_immutable_and_document_independent(
+def test_runtime_changes_observation_not_producer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(metadata, "distributions", lambda: [Distribution("jbt")])
-    observed = observe_execution()
-    document = observed.document()
-    document["producer"]["version"] = "different"
-    document["distributions"].clear()
-    assert observed.document()["producer"]["version"] == "1.0"
-    assert observed.document()["distributions"] == [{"name": "jbt", "version": "1.0"}]
-    with pytest.raises(FrozenInstanceError):
-        observed.digest = "changed"  # ty: ignore[invalid-assignment]
-
-
-def test_runtime_and_dependencies_change_observation_not_producer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(metadata, "distributions", lambda: [Distribution("jbt")])
+    monkeypatch.setattr(metadata, "distributions", lambda **_: [Distribution("jbt")])
     first = observe_execution()
     monkeypatch.setattr("jbt.runtime.execution.platform.system", lambda: "OtherOS")
-    monkeypatch.setattr(
-        metadata,
-        "distributions",
-        lambda: [Distribution("jbt"), Distribution("extra")],
-    )
     second = observe_execution()
-    assert first.digest != second.digest
+    assert first.canonical.digest != second.canonical.digest
     assert first.producer_digest == second.producer_digest
 
 
 def test_release_version_is_identity_and_source_commit_is_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(metadata, "distributions", lambda: [Distribution("jbt")])
-    document = observe_execution().document()
+    monkeypatch.setattr(metadata, "distributions", lambda **_: [Distribution("jbt")])
+    document = observe_execution().canonical.value
     observations = []
     for commit in ("a" * 40, "c" * 40, None):
         document["producer"]["source_commit"] = commit
         observations.append(
             decode_execution(encode_json(document, integer_strings=False))
         )
-    assert len({observed.digest for observed in observations}) == 3
+    assert len({observed.canonical.digest for observed in observations}) == 3
     assert len({observed.producer_digest for observed in observations}) == 1
     assert all(observed.is_release for observed in observations)
-    monkeypatch.setattr(metadata, "distributions", lambda: [Distribution("jbt", "2.0")])
+    monkeypatch.setattr(
+        metadata, "distributions", lambda **_: [Distribution("jbt", "2.0")]
+    )
     assert observe_execution().producer_digest != observations[0].producer_digest
 
 
 @pytest.mark.parametrize(
-    ("field", "replacement"),
+    ("owners", "code"),
     [
-        ("schema_version", True),
-        ("schema_version", "1"),
-        ("extra", "forbidden"),
-        ("producer", {"kind": "release"}),
-        ("distributions", [{"name": "Not_Normalized", "version": "1.0"}]),
-        ("distributions", [{"name": "jbt", "version": ""}]),
-        ("distributions", []),
+        ([("a", "jbt", "different")], "importer_distribution"),
+        ([("a", "My_Plugin", "1")], "importer_distribution"),
+        ([("a", "pkg", "1"), ("b", "pkg", "2")], "importer_distribution"),
+        ([("b", "pkg", "1"), ("a", "pkg", "1")], "importer_order_unique"),
+        ([("a", "pkg", "1"), ("a", "pkg", "1")], "importer_order_unique"),
     ],
 )
-def test_decode_rejects_invalid_records(
-    monkeypatch: pytest.MonkeyPatch, field: str, replacement: object
+def test_retained_importers_have_sorted_unique_ids_and_consistent_owners(
+    release_execution: ObservedExecution, owners: list[tuple[str, str, str]], code: str
 ) -> None:
-    monkeypatch.setattr(metadata, "distributions", lambda: [Distribution("jbt")])
-    document = observe_execution().document()
-    document[field] = replacement
-    with pytest.raises(ContractError):
+    document = release_execution.canonical.value
+    document["importers"] = [
+        {
+            "importer_id": identifier,
+            "distribution": owner,
+            "version": version,
+            "kind": "release",
+            "profile": "example",
+            "profile_version": 1,
+            "contract_version": 3,
+            "maximum_bytes": 1,
+        }
+        for identifier, owner, version in owners
+    ]
+    with pytest.raises(ContractError, match=code):
         decode_execution(encode_json(document, integer_strings=False))
 
 
 def test_decode_rejects_noncanonical_and_duplicate_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(metadata, "distributions", lambda: [Distribution("jbt")])
+    monkeypatch.setattr(metadata, "distributions", lambda **_: [Distribution("jbt")])
     observed = observe_execution()
     for payload in (
-        observed.payload.rstrip(b"\n"),
-        json.dumps(observed.document()).encode(),
-        observed.payload.replace(
+        observed.canonical.content.rstrip(b"\n"),
+        json.dumps(observed.canonical.value).encode(),
+        observed.canonical.content.replace(
             b'"schema_version":1', b'"schema_version":1,"schema_version":1'
+        ),
+        observed.canonical.content.replace(
+            b'"schema_version":1', b'"schema_version":true'
         ),
         b"\xff",
         b"{}",
