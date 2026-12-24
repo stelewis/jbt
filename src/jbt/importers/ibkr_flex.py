@@ -41,7 +41,6 @@ from jbt.observations.model import (
 
 if TYPE_CHECKING:
     from jbt.domain.time import SourceTimeObservation
-    from jbt.extraction import ExtractionContext
     from jbt.importers.ibkr_flex_report import FlexReport, Movement
     from jbt.observations.model import DateRole
 
@@ -258,9 +257,8 @@ class IbkrFlexImporter:
     profile_version = 5
     maximum_bytes = 1_048_576
 
-    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
+    def extract(self, data: bytes) -> Extraction:
         """Return independent cash and quantity points and observed activity."""
-        _ = context
         return _extraction(parse_report(data))
 
 

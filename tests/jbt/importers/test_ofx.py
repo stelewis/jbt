@@ -12,7 +12,7 @@ from jbt.domain.ids import EntityId, SemanticKey
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState
 from jbt.domain.time import Precision, SourceTimeObservation
-from jbt.extraction import ExtractionContext, extract
+from jbt.extraction import extract
 from jbt.importers.ofx import importer
 from jbt.observations.model import (
     BalanceAssertion,
@@ -29,8 +29,7 @@ if TYPE_CHECKING:
 
 
 def _extract(raw: bytes) -> Extraction:
-    context = ExtractionContext("synthetic-feed", sha256(raw).hexdigest(), "ofx")
-    return extract(importer, raw, context)
+    return extract(importer, raw)
 
 
 def test_hand_calculated_bank_card_facts_and_separate_evidence(

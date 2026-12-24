@@ -1,6 +1,6 @@
 # OFX bank and card extraction profile
 
-The installed `ofx` entry point implements `Importer.extract(bytes, ExtractionContext) -> dict`, profile `ofx-xml-bank-card`, profile version 2, extraction contract version 3. Runtime resolves installed metadata rather than importing the adapter directly. The adapter extracts evidence; the quantity model resolves explicitly bound bank/card accounts, keyed overlap, source-stated replacements/deletions and visible non-booking pending rows. Reviewed identity and statement-revision decisions belong to the model, not the adapter.
+The installed `ofx` entry point implements `Importer.extract(bytes) -> Extraction`, profile `ofx-xml-bank-card`, profile version 2, extraction contract version 1. Runtime resolves installed metadata rather than importing the adapter directly. The adapter extracts evidence; the quantity model resolves explicitly bound bank/card accounts, keyed overlap, source-stated replacements/deletions and visible non-booking pending rows. Reviewed identity and statement-revision decisions belong to the model, not the adapter.
 
 ## Extraction wire and identities
 

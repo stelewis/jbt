@@ -2,8 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from jbt.app.vault import sha256_bytes
-from jbt.extraction import ExtractionContext, ExtractionError, extract
+from jbt.extraction import ExtractionError, extract
 from jbt.importers.vanguard import importer
 from jbt.observations.model import Extraction, Transaction
 
@@ -11,11 +10,7 @@ _REPORT = Path(__file__).parents[3] / "examples/brokerage/vanguard-history.csv"
 
 
 def _extract(raw: bytes) -> Extraction:
-    return extract(
-        importer,
-        raw,
-        ExtractionContext("brokerage", sha256_bytes(raw), "vanguard-history"),
-    )
+    return extract(importer, raw)
 
 
 def test_history_preserves_reported_settlement_and_separates_accounts() -> None:

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from jbt.domain.errors import NumericLimitError
 from jbt.domain.inventory import PostingRole
 from jbt.domain.quantity import equal, negate, total
-from jbt.extraction import CONTRACT_VERSION, ExtractionContext, ExtractionError
+from jbt.extraction import CONTRACT_VERSION, ExtractionError
 from jbt.importers._history import HistoryRow, csv_rows, keyless_history
 from jbt.importers._parsing import calendar_date, exact_decimal, total_components
 from jbt.observations.model import Leg
@@ -186,9 +186,8 @@ class VanguardHistoryImporter:
     profile_version = 1
     maximum_bytes = 1_048_576
 
-    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
+    def extract(self, data: bytes) -> Extraction:
         """Return account-scoped USD cash and security movements."""
-        _ = context
         return keyless_history(
             "vanguard",
             "Vanguard",

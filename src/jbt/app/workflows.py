@@ -220,9 +220,7 @@ def import_file(
                     return existing, [f"already imported as {existing.reference!r}"]
                 extracted = extract_bytes(
                     data,
-                    sha256=digest,
                     importer_name=existing.importer or resolved_importer,
-                    scope=existing.scope or resolved_scope,
                 )
                 updated_bindings, section_ids, notes = _bind_sections(
                     extracted,
@@ -243,9 +241,7 @@ def import_file(
 
         extracted = extract_bytes(
             data,
-            sha256=digest,
             importer_name=resolved_importer,
-            scope=resolved_scope,
         )
         resolved_bindings, section_ids, notes = _bind_sections(
             extracted,

@@ -27,7 +27,6 @@ from jbt.observations.model import (
 )
 
 if TYPE_CHECKING:
-    from jbt.extraction import ExtractionContext
     from jbt.importers.ofx_document import OfxSection, OfxTransaction
     from jbt.observations.model import Observation
 
@@ -262,9 +261,8 @@ class OfxImporter:
     profile_version = 2
     maximum_bytes = MAX_BYTES
 
-    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
+    def extract(self, data: bytes) -> Extraction:
         """Preserve exact source evidence for every stated account."""
-        _ = context
         sections, records = [], []
         for stated in parse(data):
             section, section_records = _section(stated)

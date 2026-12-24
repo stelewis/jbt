@@ -2,8 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from jbt.app.vault import sha256_bytes
-from jbt.extraction import ExtractionContext, ExtractionError, extract
+from jbt.extraction import ExtractionError, extract
 from jbt.importers.fidelity import importer
 from jbt.observations.model import Transaction
 
@@ -12,8 +11,7 @@ _REPORT = Path(__file__).parents[3] / "examples/brokerage/fidelity-history.csv"
 
 def test_history_retains_reported_settlement_dates() -> None:
     data = _REPORT.read_bytes()
-    context = ExtractionContext("brokerage", sha256_bytes(data), "fidelity-history")
-    records = extract(importer, data, context).records
+    records = extract(importer, data).records
     assert [
         r.payload.dates.get("settled")
         for r in records
@@ -40,6 +38,5 @@ def test_history_rejects_unsupported_activity(
     original: bytes, replacement: bytes, error: str
 ) -> None:
     data = _REPORT.read_bytes().replace(original, replacement)
-    context = ExtractionContext("brokerage", sha256_bytes(data), "fidelity-history")
     with pytest.raises(ExtractionError, match=error):
-        extract(importer, data, context)
+        extract(importer, data)
