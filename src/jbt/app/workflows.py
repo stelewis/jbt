@@ -27,7 +27,6 @@ from jbt.app.corrections import (
 )
 from jbt.app.extract import extract_bytes, resolve_importer
 from jbt.app.manual import (
-    ManualSplit,
     ManualTransaction,
     append_manual_transaction,
     build_manual_event,
@@ -65,7 +64,6 @@ if TYPE_CHECKING:
     from datetime import date
     from pathlib import Path
 
-    from jbt.domain.numbers import ExactDecimal
     from jbt.model.events import Event
     from jbt.observations.model import Extraction
 
@@ -363,42 +361,23 @@ def link_transfer(
         return link
 
 
-def add_manual_transaction(  # noqa: PLR0913
+def add_manual_transaction(
     root: Path,
-    *,
-    when: date,
-    account: str,
-    amount: ExactDecimal,
-    currency: str | None = None,
-    category: str | None = None,
-    payee: str | None = None,
-    narration: str | None = None,
-    splits: tuple[ManualSplit, ...] = (),
-    txn_id: str | None = None,
+    item: ManualTransaction,
 ) -> ManualTransaction:
     """Validate and atomically append a manual transaction under project lock."""
     with project_lock(root):
         config = load_config(root)
         existing = load_manual_transactions(root)
-        existing_ids = {item.id for item in existing}
-        resolved_id = txn_id or f"manual-{len(existing) + 1:04d}"
+        existing_ids = {entry.id for entry in existing}
+        resolved_id = item.id or f"manual-{len(existing) + 1:04d}"
         if resolved_id in existing_ids:
             message = f"duplicate manual transaction id {resolved_id!r}"
             raise ConfigError(message)
-        item = ManualTransaction(
-            id=resolved_id,
-            when=when,
-            account=account,
-            amount=amount,
-            currency=currency,
-            category=category,
-            payee=payee,
-            narration=narration,
-            splits=splits,
-        )
-        build_manual_event(config, item)
-        append_manual_transaction(root, item)
-        return item
+        resolved = replace(item, id=resolved_id)
+        build_manual_event(config, resolved)
+        append_manual_transaction(root, resolved)
+        return resolved
 
 
 def publish_build(

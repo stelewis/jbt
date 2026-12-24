@@ -20,7 +20,7 @@ from jbt.app.formatters import (
     format_show,
     review_json,
 )
-from jbt.app.manual import ManualSplit
+from jbt.app.manual import ManualSplit, ManualTransaction
 from jbt.app.transfers import TransferError
 from jbt.app.vault import VaultError, project_lock
 from jbt.app.workflows import (
@@ -381,15 +381,17 @@ def cmd_add(  # noqa: PLR0913, PLR0917
         )
         item = add_manual_transaction(
             root,
-            when=when,
-            account=account,
-            amount=parse_decimal(amount, location="amount"),
-            currency=currency,
-            category=category,
-            payee=payee,
-            narration=narration,
-            splits=parsed_splits,
-            txn_id=txn_id,
+            ManualTransaction(
+                id=txn_id or "",
+                when=when,
+                account=account,
+                amount=parse_decimal(amount, location="amount"),
+                currency=currency,
+                category=category,
+                payee=payee,
+                narration=narration,
+                splits=parsed_splits,
+            ),
         )
     except _CLI_ERRORS as exc:
         _fail(exc)

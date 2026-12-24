@@ -35,6 +35,7 @@ from jbt.domain.time import (
 from jbt.extraction import Importer, extract
 from jbt.model.evidence import Movement, SourceLeg
 from jbt.observations.model import (
+    LEDGER_DATES,
     BalanceAssertion,
     Extraction,
     PointEvidence,
@@ -181,9 +182,9 @@ def _event_state(
 
 def _source_leg(leg: ObsLeg) -> SourceLeg:
     leg_dates_list: list[LegDate] = []
-    for role_name in DATE_ROLES:
+    for role_name in LEDGER_DATES:
         if role_name in leg.date_overrides:
-            override = leg.date_overrides[role_name]  # type: ignore[index]
+            override = leg.date_overrides[role_name]
             if override is None:
                 leg_dates_list.append(LegDate(DateMode.UNKNOWN, None))
             else:
@@ -241,12 +242,8 @@ def _transaction_movement(
     tz = account.timezone
     role = account.date_role
     dates_tuple = tuple(
-        _resolve_civil_date(
-            payload.times.get(r),
-            payload.dates.get(r),  # type: ignore[arg-type]
-            tz,
-        )
-        for r in DATE_ROLES
+        _resolve_civil_date(payload.times.get(r), payload.dates.get(r), tz)
+        for r in LEDGER_DATES
     )
     effective = dates_tuple[DATE_ROLES.index(role)]
     if effective is None:

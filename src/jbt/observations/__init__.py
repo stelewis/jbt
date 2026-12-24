@@ -1,1 +1,1 @@
-"""Typed source observations: everything the extraction wire can state."""
+"""Typed source observations returned directly by format importers."""
