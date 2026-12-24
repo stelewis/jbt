@@ -41,10 +41,15 @@ from jbt.model.findings import FindingCode
 if TYPE_CHECKING:
     from datetime import date
 
-    from jbt.domain.decisions import LotSelectionBody
     from jbt.domain.numbers import ExactDecimal
     from jbt.model.booking.policy import OpeningLot, Pool
-    from jbt.model.booking.records import BookChange, CostLeg, Entry, Selection
+    from jbt.model.booking.records import (
+        BookChange,
+        CostLeg,
+        Entry,
+        LotSelection,
+        Selection,
+    )
     from jbt.model.booking.trade import Terms
     from jbt.model.events import Event
 
@@ -261,7 +266,7 @@ def _matched_units(
 
 
 def _reviewed_units(
-    entry: Entry, candidates: tuple[Holding, ...], selection: LotSelectionBody
+    entry: Entry, candidates: tuple[Holding, ...], selection: LotSelection
 ) -> tuple[tuple[Holding, ExactDecimal], ...]:
     """Follow a reviewed selection of exact slices."""
     available = {holding.asset.identity: holding for holding in candidates}

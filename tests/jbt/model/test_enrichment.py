@@ -8,27 +8,18 @@ from jbt.domain.assignments import (
     EventTextField,
     LegCategoryAssignment,
 )
-from jbt.domain.decisions import (
-    AssignBody,
-    EventReviewRef,
-    LegReviewRef,
-    ReviewBasisRef,
-)
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 from jbt.domain.inventory import PostingRole
-from jbt.domain.journal import DecisionKind, JournalEntry, JournalOperation
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
 from jbt.domain.rules import MatchType, Operator, Predicate, RuleField
 from jbt.domain.time import TimeRole
-from jbt.model.corrections import fold
 from jbt.model.enrichment import resolve
 from jbt.model.events import Event, EventKind, Leg
 from jbt.model.findings import FindingCode
 from jbt.model.policy import Validity
 from jbt.model.resolution import Inputs
-from jbt.model.review import Decision, targets
 from jbt.model.rules import AssignmentOutcome, Rule, RuleAssignment
 
 ENTITY = EntityId("synthetic-owner")
@@ -307,93 +298,3 @@ def test_event_assignments_follow_rule_order_not_balancing_leg_order() -> None:
         AssignmentOutcome.APPLIED,
         AssignmentOutcome.SHADOWED,
     ]
-
-
-def test_corrections_follow_rule_only_values_without_recomputing_explanation() -> None:
-    inputs = _inputs(_event(), _policies())
-    resolution = resolve(inputs)
-    target = next(
-        target
-        for target in targets(resolution)
-        if target.reference.table.value == "review_events"
-    )
-    entry = JournalEntry(
-        1,
-        None,
-        ENTITY,
-        SemanticKey("reviewed"),
-        DecisionKind.ASSIGN,
-        JournalOperation.RECORD,
-        None,
-        "a" * 64,
-        "Synthetic review",
-        "b" * 64,
-    )
-    body = AssignBody(
-        ENTITY,
-        ReviewBasisRef("a" * 64, "c" * 64),
-        EventReviewRef(resolution.events[0].identity),
-        (
-            EventTextAssignment(EventTextField.PAYEE, "Enriched"),
-            EventTagsAssignment(("a", "b")),
-        ),
-    )
-    redundant = fold(inputs, resolution, (Decision(entry, body, target),))
-    assert any(
-        finding.code == FindingCode.REDUNDANT and finding.severity == "info"
-        for finding in redundant.resolution.findings
-    )
-    changed = fold(
-        inputs,
-        resolution,
-        (
-            Decision(
-                entry,
-                replace(
-                    body,
-                    assignments=(
-                        EventTextAssignment(EventTextField.PAYEE, "Reviewed"),
-                        EventTagsAssignment(("review-only",)),
-                    ),
-                ),
-                target,
-            ),
-        ),
-    )
-    assert changed.resolution.events[0].payee == "Reviewed"
-    assert changed.resolution.events[0].tags == ("review-only",)
-    assert changed.resolution.rules == resolution.rules
-    assert not any(
-        finding.code == FindingCode.REDUNDANT for finding in changed.resolution.findings
-    )
-    revised_inputs = _inputs(replace(_event(), payee="No longer matches"), _policies())
-    revised_rules = resolve(revised_inputs)
-    assert all(not evaluation.matched for evaluation in revised_rules.rules)
-    retained = fold(revised_inputs, revised_rules, (Decision(entry, body, target),))
-    assert retained.receipts[0].evaluation.outcome.value == "applied"
-    assert retained.resolution.events[0].payee == "Enriched"
-    assert retained.resolution.events[0].tags == ("a", "b")
-    assert retained.resolution.rules == revised_rules.rules
-    category_target = targets(resolution)[2]
-    category = Decision(
-        replace(entry, key=SemanticKey("category")),
-        AssignBody(
-            ENTITY,
-            body.review,
-            LegReviewRef(
-                RecordId(ENTITY, RecordKind.LEG, str(category_target.reference.key[0]))
-            ),
-            (LegCategoryAssignment(SemanticKey("expense")),),
-        ),
-        category_target,
-    )
-    assert any(
-        finding.code == FindingCode.REDUNDANT
-        for finding in fold(inputs, resolution, (category,)).resolution.findings
-    )
-    retained_category = fold(revised_inputs, revised_rules, (category,))
-    assert retained_category.receipts[0].evaluation.outcome.value == "applied"
-    assert retained_category.resolution.events[0].legs[1].category == SemanticKey(
-        "expense"
-    )
-    assert retained_category.resolution.rules == revised_rules.rules

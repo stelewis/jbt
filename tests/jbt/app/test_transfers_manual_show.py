@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+from datetime import date
+from typing import TYPE_CHECKING
+
+import pytest
+from beancount import loader
+from click.testing import CliRunner
+
+from jbt.app.build import run_build
+from jbt.app.cli import cli
+from jbt.app.corrections import CorrectionError, SplitItem
+from jbt.app.formatters import format_show
+from jbt.app.transfers import TransferError
+from jbt.app.workflows import (
+    fix_transaction,
+    init_project,
+    link_transfer,
+    publish_build,
+)
+from jbt.domain.numbers import ExactDecimal, format_decimal
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _setup_workspace(root: Path) -> None:
+    init_project(root, entity="alice")
+    (root / "jbt.toml").write_text(
+        'entity = "alice"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'beancount = "Assets:Bank:Checking"\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
+        "\n"
+        "[accounts.card]\n"
+        'name = "Card"\n'
+        'kind = "card"\n'
+        'currency = "USD"\n'
+        'beancount = "Liabilities:Card"\n'
+        "\n"
+        "[accounts.cash]\n"
+        'name = "Cash Wallet"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'beancount = "Assets:Cash"\n'
+        'opening = { date = 2026-01-01, amount = "50.00" }\n'
+        "\n"
+        "[categories]\n"
+        'groceries = { type = "expense", beancount = "Expenses:Food:Groceries" }\n'
+        'household = { type = "expense", beancount = "Expenses:Household" }\n',
+        encoding="utf-8",
+    )
+
+
+def test_manual_add_conserving_split_and_show(tmp_path: Path) -> None:
+    _setup_workspace(tmp_path)
+    runner = CliRunner()
+
+    # Add a cash expense via CLI with a newline in narration, then split it.
+    res = runner.invoke(
+        cli,
+        [
+            "add",
+            "--root",
+            str(tmp_path),
+            "--date",
+            "2026-01-10",
+            "--account",
+            "cash",
+            "--amount",
+            "-25.00",
+            "--payee",
+            "Market",
+            "--narration",
+            "Weekly shop\nreceipt #1",
+        ],
+    )
+    assert res.exit_code == 0
+
+    # Invalid category in `jbt add` fails immediately without writing manual.toml.
+    bad = runner.invoke(
+        cli,
+        [
+            "add",
+            "--root",
+            str(tmp_path),
+            "--date",
+            "2026-01-11",
+            "--account",
+            "cash",
+            "--amount",
+            "-5.00",
+            "--category",
+            "nonexistent",
+        ],
+    )
+    assert bad.exit_code == 2
+
+    before = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert before.ok
+    assert format_decimal(before.account_totals["cash", "USD"]) == "25"
+    assert len(before.uncategorized) == 1
+    txn_id = before.uncategorized[0].identity.value
+
+    # Non-conserving split is rejected immediately.
+    with pytest.raises(CorrectionError, match="splits sum"):
+        fix_transaction(
+            tmp_path,
+            txn_id[-12:],
+            splits=(
+                SplitItem("groceries", ExactDecimal.parse("15.00")),
+                SplitItem("household", ExactDecimal.parse("5.00")),
+            ),
+        )
+
+    # Conserving split succeeds and renders valid Beancount.
+    res = runner.invoke(
+        cli,
+        [
+            "fix",
+            txn_id[-12:],
+            "--root",
+            str(tmp_path),
+            "--split",
+            "groceries=18.00",
+            "--split",
+            "household=7.00",
+            "--reason",
+            "Split receipt",
+        ],
+    )
+    assert res.exit_code == 0
+
+    after = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert after.ok
+    assert not after.uncategorized
+
+    out_dir = publish_build(tmp_path, after, beancount=True)
+    ledger = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
+    _, errors, _ = loader.load_string(ledger)
+    assert errors == []
+    assert "Expenses:Food:Groceries" in ledger
+    assert "Expenses:Household" in ledger
+
+    # `jbt show` displays postings and applied corrections.
+    shown = format_show(after, txn_id[-12:])
+    assert "Market" in shown
+    assert "category:groceries" in shown
+    assert "category:household" in shown
+    assert "corr-0001" in shown
+
+
+def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
+    _setup_workspace(tmp_path)
+    (tmp_path / "manual.toml").write_text(
+        "[[transaction]]\n"
+        'id = "pay-card-out"\n'
+        "date = 2026-01-15\n"
+        'account = "checking"\n'
+        'amount = "-40.00"\n'
+        'narration = "Card payment"\n'
+        "\n"
+        "[[transaction]]\n"
+        'id = "pay-card-in"\n'
+        "date = 2026-01-16\n"
+        'account = "card"\n'
+        'amount = "40.00"\n'
+        'narration = "Payment received"\n',
+        encoding="utf-8",
+    )
+
+    before = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert len(before.uncategorized) == 2
+    out_txn = next(
+        e
+        for e in before.uncategorized
+        if any(leg.account and leg.account.value == "checking" for leg in e.legs)
+    )
+    in_txn = next(
+        e
+        for e in before.uncategorized
+        if any(leg.account and leg.account.value == "card" for leg in e.legs)
+    )
+
+    # Reversed direction (positive first) is rejected.
+    with pytest.raises(TransferError, match="outgoing"):
+        link_transfer(tmp_path, in_txn.identity.value, out_txn.identity.value)
+
+    link = link_transfer(
+        tmp_path,
+        out_txn.identity.value[-12:],
+        in_txn.identity.value[-12:],
+        reason="January card payoff",
+    )
+    assert link.id == "xfer-0001"
+
+    # Double-linking an already-linked transaction is rejected.
+    with pytest.raises(TransferError, match="already linked"):
+        link_transfer(
+            tmp_path,
+            out_txn.identity.value[-12:],
+            in_txn.identity.value[-12:],
+        )
+
+    after = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert after.ok
+    assert not after.uncategorized
+    assert format_decimal(after.account_totals["checking", "USD"]) == "60"
+    assert format_decimal(after.account_totals["card", "USD"]) == "40"
+
+    out_dir = publish_build(tmp_path, after, beancount=True)
+    ledger = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
+    _, errors, _ = loader.load_string(ledger)
+    assert errors == []
+    assert "Assets:Transfers:In-Transit" in ledger

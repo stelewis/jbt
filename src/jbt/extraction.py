@@ -4,12 +4,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from jbt.contracts.extraction import ValidatedExtraction
-from jbt.contracts.primitives import ContractError, require
-from jbt.contracts.schemas.extraction import EXTRACTION_VERSION
 from jbt.domain.ids import SemanticKey, validate_digest
 
-CONTRACT_VERSION = EXTRACTION_VERSION
+CONTRACT_VERSION = 1
 
 
 class ExtractionError(ValueError):
@@ -51,28 +48,27 @@ class Importer(Protocol):
         ...
 
 
-def extract(
-    importer: Importer, data: bytes, context: ExtractionContext
-) -> ValidatedExtraction:
+def extract(importer: Importer, data: bytes, context: ExtractionContext) -> dict:
     """Locate adapter failures and reject invalid or misbound output."""
-    require(type(data) is bytes, "source_bytes_required", context.importer_id)
-    require(
-        len(data) <= importer.maximum_bytes, "source_size_limit", context.importer_id
-    )
+    if type(data) is not bytes:
+        code = "source_bytes_required"
+        raise ExtractionError(code, context.importer_id)
+    if len(data) > importer.maximum_bytes:
+        code = "source_size_limit"
+        raise ExtractionError(code, context.importer_id)
     try:
-        # Adapters can reuse mutable buffers across calls.
         value = deepcopy(importer.extract(data, context))
-    except ExtractionError, ContractError:
+    except ExtractionError:
         raise
     except ValueError, TypeError, OverflowError:
         code = "importer_extraction"
         raise ExtractionError(code, context.importer_id) from None
-    result = ValidatedExtraction(value)
-    require(
-        result.value["source_scope_id"] == context.source_scope_id
-        and result.value["source_blob_digest"] == context.source_blob_digest
-        and result.value["importer_id"] == context.importer_id,
-        "extraction_context_mismatch",
-        "extraction",
-    )
-    return result
+    if (
+        not isinstance(value, dict)
+        or value.get("source_scope_id") != context.source_scope_id
+        or value.get("source_blob_digest") != context.source_blob_digest
+        or value.get("importer_id") != context.importer_id
+    ):
+        code = "extraction_context_mismatch"
+        raise ExtractionError(code, "extraction")
+    return value

@@ -7,15 +7,14 @@ from jbt.domain.ids import RecordId
 from jbt.model.booking.describe import causality, describe
 from jbt.model.booking.ordering import order
 from jbt.model.booking.policy import PolicyIndex
+from jbt.model.booking.records import BookingOverrides, LotSelection, OrderConstraint
 from jbt.model.booking.replay import Replay
-from jbt.model.booking.review import BookingReview
 from jbt.model.booking.settlement import normalize_payments, settlement_targets
 from jbt.model.booking.steps import ConstraintKind, Dependency
 from jbt.model.events import ResolutionStatus
 from jbt.model.findings import Finding, FindingCode
 
 if TYPE_CHECKING:
-    from jbt.domain.guards import GuardTarget
     from jbt.model.booking.ordering import Order
     from jbt.model.booking.policy import BookInputs
     from jbt.model.booking.records import (
@@ -29,7 +28,6 @@ if TYPE_CHECKING:
     )
     from jbt.model.booking.steps import Commutativity
     from jbt.model.resolution import Resolution
-    from jbt.model.review import Decision, Receipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,8 +41,6 @@ class Book:
     fees: tuple[FeeAllocation, ...]
     disposals: tuple[Disposal, ...]
     issues: tuple[InventoryIssue, ...]
-    review_targets: tuple[GuardTarget, ...]
-    receipts: tuple[Receipt, ...]
     applications: tuple[Application, ...]
     conversions: tuple[Conversion, ...]
 
@@ -104,7 +100,11 @@ def _booked_resolution(
 
 
 def book(
-    inputs: BookInputs, resolution: Resolution, decisions: tuple[Decision, ...] = ()
+    inputs: BookInputs,
+    resolution: Resolution,
+    *,
+    lot_selections: tuple[LotSelection, ...] = (),
+    order_constraints: tuple[OrderConstraint, ...] = (),
 ) -> Book:
     """Book the resolved events in proven economic order."""
     index = PolicyIndex(inputs)
@@ -116,8 +116,8 @@ def book(
     invalid_events = {
         f.scope for f in (*description.findings, *payment_findings) if f.blocking
     }
-    review = BookingReview(decisions)
-    edges, rejected = review.precedence(steps, events)
+    overrides = BookingOverrides(lot_selections, order_constraints)
+    edges, rejected = overrides.precedence(steps)
     by_event = {step.event: step for step in steps}
     ordering = order(
         steps,
@@ -136,9 +136,9 @@ def book(
         ),
         invalid=rejected | {s.identity for s in steps if s.event in invalid_events},
     )
-    replay = Replay(index, description, events, settlements, review)
+    replay = Replay(index, description, events, settlements, overrides)
     replay.run(ordering)
-    receipts = review.finish()
+    override_findings = overrides.finish()
     booked = _booked_resolution(
         resolution,
         replay,
@@ -147,7 +147,7 @@ def book(
             *description.findings,
             *ordering.findings,
             *replay.findings,
-            *review.findings,
+            *override_findings,
             *(
                 Finding(issue.code, issue.posting, blocking=False)
                 for issue in replay.issues
@@ -173,8 +173,6 @@ def book(
             for disposal in result.disposals
         ),
         tuple(replay.issues),
-        tuple(review.targets),
-        receipts,
         (
             *(a for action in replay.actions for a in action.applications),
             *(a for a in replay.settled if a.step not in replay.blocked),

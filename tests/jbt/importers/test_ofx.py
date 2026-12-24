@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 def _wire(raw: bytes) -> dict:
     context = ExtractionContext("synthetic-feed", sha256(raw).hexdigest(), "ofx")
-    return extract(importer, raw, context).value
+    return extract(importer, raw, context)
 
 
 def test_hand_calculated_bank_card_facts_and_separate_evidence(

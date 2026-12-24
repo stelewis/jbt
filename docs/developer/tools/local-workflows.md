@@ -4,31 +4,19 @@ Core contributor commands for day-to-day work.
 
 ## Environment setup
 
-- `uv sync --locked --python 3.14`
+- `uv sync --locked --python 3.15`
 - `uv run --locked prek install`
 
-Create or update the developer environment from the committed, reviewed `uv.lock` without silently re-resolving dependencies. Supported Python is 3.14 or later; `uv` may select an installed interpreter or provision one.
+Create or update the developer environment from the committed, reviewed `uv.lock` without silently re-resolving dependencies. Supported Python is 3.15 or later; `uv` may select an installed interpreter or provision one.
 
-Use the [authoring walkthrough](../../user/quickstart.md) with `uv run --locked jbt` to try application changes in a fresh synthetic record. An editable checkout records a development producer, even when clean. Keep source unchanged during a command.
+Use the [quickstart](../../user/quickstart.md) with `uv run --locked jbt` to try application changes in a fresh synthetic record. Keep source unchanged during a command.
 
 ## Fast edit loop
 
 - `uv run --locked ruff format`
 - `uv run --locked ruff check --fix`
 - `uv check --locked`
-- `uv run --locked pytest -q <changed-contract-tests> <relevant-workflow-tests>`
-
-## Contract conformance
-
-Run the pure foundations, schema validators, artifact boundaries, and independent consumer together:
-
-```bash
-uv run --locked pytest -q tests/jbt/domain tests/jbt/contracts tests/jbt/artifacts tests/integration/conformance
-```
-
-These tests also run in the ordinary pytest suite.
-
-The [contract dependencies](./contract-dependencies.md) include native libraries for real Parquet, SQL/UDF, and Beancount checks. Dependency provisioning and advisory checks may access the network; the financial tests must not fetch files, install extensions, or contact services.
+- `uv run --locked pytest -q <changed-tests>`
 
 ## Full quality gate
 

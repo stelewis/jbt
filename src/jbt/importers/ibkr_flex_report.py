@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 EXCHANGE_TRADE = "ExchTrade"
 _RECORD_LIMIT = 500
+_MAX_DEPTH = 12
+_MAX_NODES = 8192
 _DATES = {r"[0-9]{8}": "%Y%m%d", r"[0-9]{4}-[0-9]{2}-[0-9]{2}": "%Y-%m-%d"}
 _TRADE_KEYS = "ibkr-trade-id"
 _CASH_KEYS = "ibkr-cash-transaction-id"
@@ -206,6 +208,26 @@ def _only(row: ET.Element, tag: str) -> ET.Element:
     return matches[0]
 
 
+class _GuardedTreeBuilder(ET.TreeBuilder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = self.nodes = 0
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
+        if self.depth >= _MAX_DEPTH:
+            raise ExtractionError("flex_depth_limit", "XML")
+        if self.nodes >= _MAX_NODES:
+            raise ExtractionError("flex_node_limit", "XML")
+        self.depth += 1
+        self.nodes += 1
+        return super().start(tag, attrs)
+
+    def end(self, tag: str) -> ET.Element:
+        node = super().end(tag)
+        self.depth -= 1
+        return node
+
+
 def _statement(data: bytes) -> ET.Element:
     try:
         xml = data.decode("utf-8-sig")
@@ -213,7 +235,7 @@ def _statement(data: bytes) -> ET.Element:
         raise ExtractionError("flex_encoding", "XML") from None
     _require("<!" not in xml and "\0" not in xml, "flex_xml_markup", "XML")
     try:
-        root = ET.fromstring(xml)  # noqa: S314  # nosec B314
+        root = ET.fromstring(xml, parser=ET.XMLParser(target=_GuardedTreeBuilder()))  # noqa: S314  # nosec B314
     except ET.ParseError:
         raise ExtractionError("flex_xml", "XML") from None
     _require(

@@ -21,22 +21,22 @@ A slice exits when its processor produces those expected results, with represent
 
 ## 2. Complete ingestion and the correction workflow
 
-**Complete.** Interpreter qualification remains the separate release-readiness gate below.
+Core local custody, ingestion, rules, guarded corrections, conserving splits, guarded internal cash-transfer linking (`transfers.json`), manual transactions (`manual.toml`), transaction inspection (`show`), balance reconciliation, and dual sinks are in place: Git-tracked `jbt.toml`, `rules.toml`, and `manual.toml`, immutable SHA-256 verified `vault/<sha256>` with `sources.json`, append-only expected-facts guarded `corrections.json` and `transfers.json`, the `init`/`import`/`build`/`review`/`show`/`fix`/`link`/`add` CLI workflow, automatic balance reconciliation (`ok` / `fail` / `unverified`), and atomic `out/` publication to Beancount and 8 DuckDB-ready Parquet tables.
 
-- Resolve overlapping-source authority, revisions, pending/posted states, multi-account files, bank and card statements, account and instrument aliases, account and event lifecycle, coverage, and authored records.
-- Extend rules beyond category assignment, with complete evaluation and typed field policies. Add the guarded correction journal, rendered-ID correction workflow, and replayable lineage.
-- Implement internal cash-transfer (including card payment) and evidence links. Extend summary review status and uncategorized-work reporting to these workflows.
-- Add exact decimal/time boundary cases and bound each importer. Exercise a synthetic external importer in a provisioned environment; require unique entry-point resolution, conformance, supported installed interpreter provenance, and strict version-pinned replay.
+Remaining near-term items in this slice:
 
-**Exit:** repeated evidence does not duplicate events; distinct identical purchases remain distinct; revised sources and changed correction targets produce the required review. Source and model checks run independently. Coverage uses the recorded horizon. Users can fix an output through its ID without editing generated files.
+- Add statement coverage-window checks over declared account expectation horizons and `as_of` dates.
+- Expand overlapping-source authority, revision handling, and multi-account statement bindings as real provider feeds require them.
 
-### Interpreter qualification: separate release-readiness gate
-
-Keep the importer interface experimental until upgrades can be qualified against a pinned generation. Implement this workflow after the ingestion model and correction workflow supply real comparison outputs, not as a prerequisite to Step 2. Compare the same retained financial inputs under the candidate interpreter set, report financial and review changes, and retain explicit acceptance. Missing or incomparable evidence is never an empty successful diff, and acceptance never waives financial invariants or missing recovery inputs. Provenance and strict replay establish what ran; they do not approve a reinterpretation of reviewed history.
+**Exit:** repeated evidence does not duplicate events; distinct identical purchases remain distinct; revised sources and changed correction targets produce explicit stale-correction review; coverage checks evaluate against the declared horizon; users can fix any output through its transaction ID without editing generated files.
 
 ## 3. Implement inventory and corporate actions
 
-The [inventory guide](../user/inventory.md) covers the working paths for cost booking and documented corporate actions. Model support does not imply provider evidence: the [IBKR](../user/ibkr-flex.md) and [Fidelity](../user/fidelity-history.md) profiles define what each feed supplies. The [deferred-scope register](../developer/deferred-scope.md) owns the remaining boundaries.
+The [inventory guide](../user/inventory.md) covers the working paths for individual-lot booking (FIFO, LIFO, specific-ID), average-cost pools, transfers, and documented corporate actions in `model/booking/`. Model support does not imply provider evidence: the [IBKR](../user/ibkr-flex.md) and [Fidelity](../user/fidelity-history.md) profiles define what each feed supplies. The [deferred-scope register](../developer/deferred-scope.md) owns the remaining boundaries.
+
+Remaining near-term item in this slice:
+
+- Expose corporate-action authoring directly in `jbt.toml` so splits, spin-offs, mergers, and return-of-capital terms can be declared cleanly alongside accounts and opening inventories.
 
 ## 4. Complete contract and on-chain event families
 

@@ -1,0 +1,92 @@
+---
+id: 0012
+title: "Local Vault Custody, Atomic Publication, and Guarded Corrections"
+status: accepted
+date: 2026-12-24
+tags: [custody, publication, corrections, durability]
+supersedes: null
+superseded_by: null
+---
+
+## Context
+
+A local financial build system must preserve raw institutional evidence without corruption, keep human policy and record-specific overrides durable across rebuilds, and publish complete outputs without exposing partial state to concurrent readers or writers.
+
+Editing generated ledger or table files loses human decisions on the next rebuild. Storing record-specific overrides inside standing configuration mixes two different lifecycles and forces CLI commands to rewrite hand-maintained policy. At the same time, applying an old override by identifier alone is unsafe: if a re-imported or revised source changes the underlying transaction facts, silently reattaching the prior edit corrupts the record.
+
+## Decision
+
+### Track standing inputs and manual entries in Git-friendly TOML
+
+Standing configuration, policy, and human-authored entries live in human-readable, Git-tracked TOML files:
+
+- `jbt.toml` owns entity metadata, accounts, instruments, opening inventories, booking policies, and sink paths.
+- `rules.toml` owns ordered, repeatable classification and enrichment rules.
+- `manual.toml` (optional, appended by `jbt add`) owns human-authored transactions for cash or accounts without downloadable feeds.
+
+Git tracks configuration, rules, manual entries, source bindings, corrections, and transfer links as ordinary text diffs rather than introducing a separate compiled-project or generation-manifest layer.
+
+### Preserve raw evidence in a SHA-256 verified vault
+
+Imported source files are copied byte-for-byte into an immutable content-addressed archive at `vault/<sha256>`, leaving original inbox files untouched. Each archived object is written via temporary file, `fsync`, and atomic rename.
+
+`sources.json` records each archived source reference, its SHA-256 digest, original filename, selected importer, scope, import timestamp, and confirmed section-to-account bindings. Every build reads raw bytes from `vault/<sha256>` and verifies the SHA-256 digest before extraction. A missing or corrupt vault object fails the build explicitly rather than silently skipping the source or falling back to surviving files.
+
+### Serialize writes and publish outputs atomically
+
+All mutating operations (`import`, `add`, `fix`, `link`, `build`) acquire an exclusive advisory lock on `.jbt.lock` so concurrent processes cannot interleave vault updates, file appends, or output publication.
+
+`build` renders all configured outputs (`out/ledger.beancount` and `out/tables/*.parquet`) into a staging directory on the same filesystem and swaps `out/` atomically. Readers see either the previous complete generation or the new complete generation, never a partial ledger or a mismatched ledger/Parquet pair.
+
+### Record human overrides in append-only guarded `corrections.json` and `transfers.json`
+
+Record-targeted human edits live in Git-tracked, append-only JSON files separate from standing policy in `jbt.toml` and `rules.toml`:
+
+- `corrections.json` (`jbt fix`) records category assignments, conserving category splits, payee/narration overrides, and tags for a target `txn_id`.
+- `transfers.json` (`jbt link`) records conserving internal cash-transfer links pairing an outgoing `txn_id` and an incoming `txn_id`.
+
+Each entry carries a stable ID, human reason, creation timestamp, and an `expected` guard snapshot of the reviewed source-derived facts:
+
+- `date`
+- `amount`
+- `commodity`
+- `description`
+
+Before applying a correction or transfer link during a build, `jbt` checks both that each target `txn_id` resolves in the merged event set and that every guarded field still matches the event's pre-correction facts. If a target is missing, any guarded fact has changed, or conservation no longer holds, the entry is not applied; it is surfaced explicitly as a stale correction or stale transfer for operator review.
+
+## Consequences
+
+- Raw evidence is immutable and tamper-evident on every read, while `out/` can always be deleted and rebuilt deterministically from `vault/` and the Git-tracked inputs.
+- Standing policy (`jbt.toml`, `rules.toml`) stays clean and human-edited, while `fix` only appends to `corrections.json`.
+- A re-import that alters a transaction's date, amount, commodity, or description never silently inherits an old override; the operator sees the exact stale correction and decides how to resolve it.
+- Concurrent CLI invocations serialize safely on `.jbt.lock`, and interrupted builds leave the previously published `out/` intact.
+- Historical comparison and auditability rely on Git history of the text inputs together with the retained `vault/` archive rather than a dedicated descriptor-pinned replay subsystem.
+
+## Alternatives considered
+
+### Edit generated Beancount files directly
+
+Manual edits in `out/ledger.beancount` are overwritten on rebuild and cannot propagate consistently to the analytical Parquet tables.
+
+### Store record-specific overrides inside `jbt.toml` or `rules.toml`
+
+CLI correction commands would have to rewrite hand-maintained configuration files, conflating standing household policy with one-off record decisions and obscuring review history.
+
+### Guard corrections by `txn_id` alone
+
+An importer upgrade, revised statement, or reused provider key can change the facts under an existing identifier. Checking expected source facts (`date`, `amount`, `commodity`, `description`) prevents silent misapplication.
+
+### Retain per-attempt review directories and wheel-pinned replay descriptors
+
+Maintaining immutable attempt directories, sealed review reports, digest-pinned `--attempt` CLI flags, and wheel-pinned replay manifests adds substantial operational ceremony and storage complexity for a single-user local workflow whose inputs are already versioned in Git and verified in `vault/`.
+
+### Write output files directly into `out/`
+
+Updating `out/ledger.beancount` and `out/tables/*.parquet` in place risks exposing truncated files or a ledger that disagrees with the Parquet tables if a build fails mid-write.
+
+## Related
+
+- [Correction identity](0001-correction-identity.md)
+- [Canonical economic identity](0008-canonical-economic-identity.md)
+- [Architecture](../developer/architecture.md)
+- [Target architecture](../design/target-architecture.md)

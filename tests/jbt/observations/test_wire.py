@@ -2,7 +2,6 @@ from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING
 
-from jbt.contracts.extraction import ValidatedExtraction
 from jbt.domain.actions import ActionKind
 from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal
@@ -158,7 +157,7 @@ def test_every_schema_variant_is_expressible() -> None:
         (UnsupportedContent(ref, "test:movement", "family", "reason"),),
     )
     wire = encode_extraction(context, extraction)
-    ValidatedExtraction(wire)
+
     assert decode_wire(wire) == BoundExtraction(context, extraction)
     assert [record["kind"] for record in wire["records"]] == [
         "transaction",

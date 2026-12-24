@@ -1,51 +1,53 @@
 # Architecture
 
-`jbt` turns retained source observations and authored facts into reconciled financial records. The local build books bank/card movements, individual lots, cost pools, transfers, and corporate actions on one financial timeline. Parquet is the shared record; summary and Beancount outputs are projections, not alternative booking engines.
+`jbt` turns archived source documents and Git-tracked TOML configuration, rules, and guarded corrections into reconciled financial records. A single deterministic pipeline produces both a standard Beancount ledger and 8 analytical Parquet tables.
 
-The [target architecture](../design/target-architecture.md) describes the full system. See [delivery](../plans/delivery.md) for what comes next and [deferred scope](deferred-scope.md) for unsupported workflows.
+## Package boundaries
 
-## Code boundaries
+Dependencies point strictly inward with zero cycles: `domain/` <- `observations/` + `importers/` <- `model/` + `checks/` <- `app/` (`config`, `vault`, `extract`, `corrections`, `transfers`, `manual`, `reconcile`, `build`) <- `sinks/` <- `app/` (`workflows`, `formatters`, `cli`). Core financial logic performs no I/O.
 
-| Boundary | Owns |
+| Package | Owns |
 | --- | --- |
-| `domain` | Exact arithmetic, civil time, identity, financial values, and decision guards |
-| `extraction` and `importers` | The source observation protocol and format adapters; extraction does not classify, deduplicate, or book |
-| `observations` | The typed, importer-independent source observation model and its single extraction wire codec |
-| `model` | Evidence authority, rules and decisions, economic ordering, and quantity and cost booking; no I/O. Value records sit below the merge, enrichment, and decision stages; `model.booking` replays their result |
-| `checks.source` and `checks.model` | Independent source and model equations; do not import `model` |
-| `contracts` and `artifacts` | Declaration and table contracts, row projection, snapshot validation and reading, and output rendering |
-| `storage` | Local writer exclusion, retained objects, journal and attempt custody, and atomic publication |
-| `runtime` and CLI | Adapt boundary values and run the fixed graph from input capture to publication or verification |
+| `domain/` | Exact bounded decimal/rational arithmetic and formatting, civil time, identity primitives, inventory/action/rule types |
+| `observations/` and `importers/` (`extraction.py`) | Typed importer-independent observation model, wire codec, source observation protocol, and format adapters (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`); adapters parse without classifying or booking |
+| `model/` (`model/booking/`) and `checks/` | Identity resolution/merge, standing rules, economic ordering, individual lots (FIFO/LIFO/specific-ID), average-cost pools, transfers, corporate actions, and source/model balance and coverage checks; pure Python, zero I/O |
+| `sinks/` | Direct Beancount rendering and validation (`sinks/beancount.py`) and 8-table analytical Parquet export (`sinks/parquet.py`) |
+| `app/` | Single-format TOML config (`config.py`), content-addressed vault and atomic I/O (`vault.py`), guarded corrections (`corrections.py`), guarded cash-transfer links (`transfers.py`), manual transactions (`manual.py`), observation extraction (`extract.py`), automatic balance reconciliation (`reconcile.py`), build orchestration (`build.py`), workspace workflows (`workflows.py`), terminal/JSON formatters (`formatters.py`), and thin `click` CLI (`cli.py`) |
 
-Use the owning module, not a package re-export. Keep financial choices in the model; projection may serialize determinations and add source provenance, but must not reinterpret them. The independent consumer uses the published contract and does not import `jbt`.
+## Build pipeline
 
-Runtime decodes each boundary once. Project reading turns every declaration into its typed variant, and each extract into typed observations; consumers never reread payload dictionaries. `runtime.resolution.prepare` composes declared policy, source evidence, authored facts and openings into model inputs, and projection publishes the resolved result.
+```text
+vault/<sha256> + sources.json + jbt.toml + rules.toml + manual.toml + corrections.json + transfers.json
+  -> extract                     (importers -> observations -> Movement / ObservedBalance / ObservedPrice)
+  -> model.merge.merge           (deduplicate keyed feeds; preserve keyless occurrences)
+  -> model.enrichment.enrich     (evaluate rules.toml in declared order)
+  -> app.corrections.apply       (apply guarded corrections.json & splits; flag stale targets)
+  -> app.transfers.apply         (apply guarded conserving transfers.json; flag stale links)
+  -> model.booking.engine.book   (proven economic order, lots/pools, corporate actions)
+  -> app.reconcile               (automatic balance checks: ok / fail / unverified)
+  -> BuildResult                 (single typed in-process result)
+       |-> sinks.beancount       (out/ledger.beancount, validated with Beancount)
+       |-> sinks.parquet         (out/tables/*.parquet, atomic swap)
+```
 
-An importer's entry-point name identifies one source export: `<provider>-<export>` (`fidelity-history`, `ibkr-flex`), or the format alone when it is provider-neutral (`ofx`). A provider may later supply other exports with different semantics, and receipts and sealed builds record the name, so a bare provider name would force a breaking rename.
+## Core invariants
 
-## Resolve evidence and book
+- **Observations are immutable.** Raw files live in `vault/<sha256>` and are SHA-256 verified on every read. Rules and corrections never overwrite raw source evidence.
+- **Occurrence vs. economic identity.** Keyed feeds (OFX `FITID`, IBKR `tradeID`) deduplicate across overlapping downloads; keyless CSVs (Fidelity, Vanguard) retain source-occurrence identity so identical purchases never silently collapse.
+- **Exact arithmetic.** All quantities, prices, costs, and proceeds use `ExactDecimal` / `BoundedRational`—never binary floats.
+- **Book once, project outward.** `model/booking/` performs all lot selection, average-cost pooling, fee allocation, and corporate-action transformations. Beancount renders already-booked weights and fails explicitly on unrepresentable shapes (uncategorized legs, pooled inventory, unknown basis, or non-terminating unit costs).
+- **Explicit reconciliation status.** Accounts with balance assertions report `ok` or `fail` (with exact expected, observed, and difference). Accounts whose sources supply no balance assertions (such as Fidelity activity CSVs) explicitly report `unverified`.
+- **Safe local custody.** Concurrent writes serialize on `.jbt.lock`, and `out/` is replaced atomically so a crash never exposes a mixed ledger/Parquet generation.
 
-Build and replay run the same graph from captured inputs: extraction → source checks → model → table validation → model checks → enabled outputs → sealing. Within the model, identity and source revisions precede rules and corrections; transfer and evidence links precede booking.
+## Analytical Parquet tables
 
-- **Evidence is not identity.** An accession records how bytes arrived. An occurrence identifies an observation within that evidence. An economic key can join compatible observations without making download time or authority part of the economic identity. Unresolved conflicting evidence blocks. See [source overlap and revision](../adr/0014-source-overlap-authority-and-revision.md) and the [OFX profile](ofx-profile.md).
-- **Policy is explicit.** Bind sections to accounts, resolve dated symbols and positions, and select effective declarations. The [declaration contract](../design/declarations.md) owns authored inputs; [coverage](coverage.md) owns civil time, account lifetimes, and coverage claims.
-- **Order is evidence, not iteration.** Booking uses effective time, comparable source order, causal dependencies, or reviewed precedence. Unordered steps can proceed only when the model can prove they are safe to commute. Inventory-sensitive ambiguity blocks rather than picking an arbitrary order.
-- **Book once.** `model.booking` commits a step only when its movements, inventory allocations, and monetary weights agree. Lots retain origin and remaining components; pools consume aggregate carrying values without selecting origins. Corporate actions transform holdings at the effective step, and transfers carry cost without realization. The [analysis boundary](../design/analysis-boundary.md) owns exact values and published semantics; the [decision body contract](../design/decision-bodies.md) owns reviewable booking operands.
+`out/tables/` contains 8 DuckDB-ready tables using `DECIMAL(38, 10)` for exact numeric aggregation:
 
-Source checks reconcile points and movements within a single covering extract; calculated movements and unions of downloads are not substitutes. Model checks read projected tables instead of model internals. Outputs that require a check are enabled only by a passing finding, not merely by running the check.
-
-## Review a blocked build
-
-Review and decision commands take an explicit attempt. A blocked interpretation remains inspectable without publishing partial results, and decisions seal the facts the user reviewed rather than rerunning the project. See [pinned review and journal custody](../adr/0013-decision-journal-and-review-basis.md) and the [command workflow](../user/quickstart.md#review-and-correct-a-record).
-
-## Publish and verify
-
-The writer lock covers capture through publication. A reader pins one exact file inventory; a writer installs and synchronizes a complete generation before atomically replacing the current reference. A failure before replacement leaves current unchanged. A failure after replacement but before durability acknowledgement can leave the new complete generation selected. Evidence and prior generations are retained.
-
-`verify` checks an explicit generation by rebuilding from its pinned inputs with the recorded published producer and importer identities. It compares financial meaning, decision applicability, and configured deterministic outputs, not Parquet or review-report bytes. A summary comparison pin supplies data only, not a recursive replay dependency. See [publication and checked replay](../adr/0012-retained-local-execution.md) for the execution and recovery contract.
-
-The Parquet writer and pinned reader validate the table contract at their respective boundaries. Beancount renders already-booked weights; it rejects unsupported shapes such as pooled inventory or lots it cannot represent exactly rather than picking lots, rounding away cost, or inserting a balancing plug. See the [release standards](standards/releases.md) for installed execution and publication of packages.
-
-## Contract conformance
-
-Use independently calculated histories to test financial transformations, and the independent reader to prove what can be reconstructed from published rows without rebooking. A hand-authored specimen can prove representation, not processor behavior. Use a full workflow for custody, publication, and replay claims that a direct test cannot establish; the [testing standards](standards/tests.md) define that split.
+1. `accounts.parquet` — entity, account key, name, kind, currency, basis, timezone, Beancount path
+2. `instruments.parquet` — entity, instrument key, name, kind, measurement, booking method, inventory mode
+3. `transactions.parquet` — entity, `txn_id`, effective/posted/traded dates, kind, state, payee, narration, sequence, source record ID
+4. `postings.parquet` — entity, `txn_id`, `posting_id`, leg key, kind, role, account, position, category, commodity, exact amount, monetary weight
+5. `lots.parquet` — entity, `lot_id`, `txn_id`, `posting_id`, position, account, commodity, currency, acquired date, origin, broker lot, operation, units, principal, capitalized fees, `inventory_kind` (`individual` or `pooled`)
+6. `disposals.parquet` — entity, `disposal_id`, `txn_id`, `lot_id`, account, commodity, acquired/disposed dates, units, principal/fee/total cost, proceeds, disposal fees, book gain
+7. `balances.parquet` — entity, source ref, account, commodity, date, basis, kind, amount, midnight flag
+8. `prices.parquet` — entity, source ref, date, commodity, quote commodity, rate

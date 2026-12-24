@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "Stephen Lewis", email = "31178492+stelewis@users.noreply.github.com" }
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 classifiers = [
@@ -14,18 +14,18 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Office/Business :: Financial :: Accounting",
 ]
 dependencies = [
     "beancount>=3.2.3",
-    "jsonschema>=4.26.0",
+    "click>=8.5.0",
     "pyarrow>=25.0.1",
     "tzdata>=2026.5",
 ]
 
 [project.scripts]
-jbt = "jbt.cli:main"
+jbt = "jbt.app.cli:main"
 
 [project.entry-points."jbt.importers"]
 fidelity-history = "jbt.importers.fidelity:importer"
@@ -96,10 +96,6 @@ ban-relative-imports = "all"
     "TC001",    # The wire decoder resolves these annotations at runtime.
     "TC003",    # The wire decoder resolves these annotations at runtime.
 ]
-"src/jbt/runtime/declarations.py" = [
-    "TC001",    # The decoder resolves these annotations at runtime.
-    "TC003",    # The decoder resolves these annotations at runtime.
-]
 "tests/**/*.py" = [
     "D",        # Test names and assertions document behavior better than documentation strings.
     "INP001",   # Tests stay outside a package to avoid import shadowing.
@@ -108,6 +104,7 @@ ban-relative-imports = "all"
 ]
 
 [tool.ruff.lint.pylint]
+max-args = 8
 max-returns = 10
 
 [tool.pytest.ini_options]

@@ -1,18 +1,18 @@
 # Target Architecture
 
-`jbt` is a reproducible build system for financial records. It turns archived evidence and versioned human inputs into a reconciled, booked record, then renders standard ledgers and analytical tables from that record.
+`jbt` is a reproducible build system for financial records. It turns archived evidence and Git-tracked human inputs into a reconciled, booked record, then renders standard ledgers and analytical tables from that record.
 
-Build, review and replay share one financial model for banking, brokerage, cost inventory and supported corporate actions. The [delivery plan](../plans/delivery.md) separates these workflows from contract and on-chain processing, consolidation and jurisdictional analysis. Future financial examples identify facts that must not be lost; they do not prescribe a production schema.
+Build and review share one financial model for banking, brokerage, cost inventory, and supported corporate actions. The [delivery plan](../plans/delivery.md) separates these workflows from contract and on-chain processing, consolidation, and jurisdictional analysis. Future financial examples identify facts that must not be lost; they do not prescribe a production schema.
 
 ## Product contract
 
-Original evidence, authored records, declarations, rules and corrections are inputs, not byproducts of a build. A working output can be rebuilt. A generation selected as a verification baseline and the evidence sealed with a reviewed decision have a different role: rebuilding from today's inputs does not replace what the operator selected or reviewed. Users can read the standard ledgers and documented tables without a running `jbt` service.
+Original evidence (`vault/<sha256>`), source bindings (`sources.json`), configuration (`jbt.toml`), standing rules (`rules.toml`), and guarded corrections (`corrections.json`) are durable inputs, not byproducts of a build. Derived outputs (`out/ledger.beancount` and `out/tables/*.parquet`) can always be deleted and rebuilt deterministically from those inputs. Users can read the standard ledgers and documented tables without a running `jbt` service.
 
-[Checked replay](../adr/0012-retained-local-execution.md) answers whether the recorded release and selected importers reproduce a pinned generation from its retained inputs. It does not restore an editable project or prove that the original financial result was correct.
+[ADR 0012](../adr/0012-local-vault-and-guarded-corrections.md) defines the local custody, atomic publication, and guarded-correction contract.
 
 The pipeline is local, single-user, and offline during builds. It owns extraction, identity resolution, reconciliation, enrichment, linking, and economic inventory booking. Downstream analysis owns valuation, performance, tax calculations, and consolidated reporting. Bank connectivity, statutory period closing, and a general workflow service are outside the product.
 
-`jbt` sends no telemetry, crash uploads, financial data, update checks, or other automatic network traffic, and never invokes a package manager. External provisioning through `uv` may fetch Python, packages, or advisory data before application startup. External evidence acquisition has an explicit destination and purpose and retains fetched bytes before processing. Local analysis, diagnostics, and suggestion tools obey the same privacy boundary; optional integrations do not imply consent to upload data. Processing denies supported Python socket and DNS operations and checks recorded attempts before publication authorization or verification success, including caught denials. This is an application guard, not a native-code sandbox.
+`jbt` sends no telemetry, crash uploads, financial data, update checks, or other automatic network traffic, and never invokes a package manager. External provisioning through `uv` may fetch Python or packages before application startup. Local analysis, diagnostics, and suggestion tools obey the same privacy boundary; optional integrations do not imply consent to upload data.
 
 A lifetime of records favors a sequential local build over distributed infrastructure. Prove the few shared distinctions that could invalidate the design; implement detailed representations when a real consumer needs them. Keep one owner for each contract and test meaningful semantics rather than exhaustive equivalent combinations. Measure rebuild time and peak memory with a realistic synthetic corpus; remove unnecessary work before optimizing artifact reuse, without changing financial semantics.
 
@@ -70,41 +70,39 @@ A source-local pass cannot certify a model that later dropped a transaction. An 
 
 | Input | Owner and lifetime |
 | --- | --- |
-| Acquired evidence | Original bytes in an immutable content-addressed vault |
-| Acquisition records | Retained accession facts and explicit source/account/importer bindings |
+| Acquired evidence (`vault/<sha256>`) | Original bytes in an immutable, SHA-256 verified content-addressed archive |
+| Source manifest (`sources.json`) | Git-tracked record of archived files, selected importers, scopes, and confirmed section-to-account bindings |
+| Configuration (`jbt.toml`) | Git-tracked entity, accounts, instruments, opening inventories, civil-time and balance conventions, booking policies, tolerances, and sink paths |
+| Rules (`rules.toml`) | Git-tracked repeatable classification and enrichment rules evaluated in declared order |
+| Corrections (`corrections.json`) | Git-tracked, append-only record-targeted edits guarded by expected source facts (`date`, `amount`, `commodity`, `description`) |
 | Authored records | Versioned manual transactions, opening inventories, prices, notes, and imported legacy evidence |
-| Declarations | Versioned identities, lifecycle, source conventions, tolerances, and standing policies |
-| Rules | Versioned repeatable classification and enrichment policy |
-| Corrections | Append-only record-targeted decisions, including explicit supersession or retraction |
-| Build configuration | Enabled outputs, coverage horizon, schema versions, and pinned execution inputs |
 
-A booking policy belongs in declarations; a decision about one disposal belongs in the journal. Rules classify repeatable patterns. All three are versioned inputs with explicit precedence.
+A booking policy belongs in `jbt.toml`; repeatable classification belongs in `rules.toml`; a decision about one particular transaction belongs in `corrections.json`. All three are Git-tracked inputs with explicit precedence.
 
-Declarations specify account/instrument identity, opening inventories, civil-time and balance conventions, primary rendering dates, expected coverage, tolerances per account and instrument, booking method, fee allocation, and sink naming. Applicable policy changes carry effective dates. Shared declaration composition is defined in [project topology](./project-topology.md).
+`jbt.toml` specifies account and instrument identity, opening inventories, civil-time and balance conventions, primary rendering dates, expected coverage, tolerances per account and instrument, booking method, fee allocation, and sink naming. Applicable policy changes carry effective dates. Shared configuration composition is defined in [project topology](./project-topology.md).
 
 | Derived artifact | Responsibility |
 | --- | --- |
-| Extracts | Source-scoped observations, without household rules or booking |
-| Model | Resolved identities, enriched movements, links, and supported booking results |
-| Checks | Scoped findings with evidence, applicability, and severity |
-| Outputs | Standard ledger files, typed tables, and a deterministic change summary |
-| Build manifest | Exact input/execution fingerprints, artifact digests, and check results |
+| Extracts | Source-scoped typed observations, without household rules or booking |
+| Model | Resolved identities, enriched movements, links, and booked inventory results |
+| Checks | Automatic balance reconciliation (`ok`, `fail`, `unverified`), stale-correction findings, coverage, and model invariants |
+| Outputs | Standard Beancount ledger (`out/ledger.beancount`) and demand-driven DuckDB-ready Parquet tables (`out/tables/*.parquet`) |
 
-The vault is an input. Generated artifacts can be deleted and rebuilt; retained historical outputs remain useful audit references.
+`vault/` is a durable input. Generated artifacts in `out/` can be deleted and rebuilt deterministically at any time.
 
 ## Acquisition and preservation
 
-Acquisition is a separate side-effecting operation, not a node executed during an offline rebuild. It copies bytes into the vault, verifies their digest, and durably records the accession before reporting success. Do not move or delete the inbox original automatically. An interrupted or repeated acquisition must not lose evidence or produce conflicting records.
+Importing (`jbt import`) is a separate side-effecting operation, not a step executed during an offline build. It copies bytes into `vault/<sha256>`, verifies their SHA-256 digest, and durably records the source entry and confirmed section bindings in `sources.json` before reporting success. It never moves or deletes the original inbox file automatically. An interrupted or repeated import must not lose evidence or produce conflicting records.
 
-A blob identifies bytes, not an account, statement, or acquisition occurrence. The same bytes may have several accessions or bindings. A binding carries a stable source namespace independent of its resolved model account and accession attempts. Repeated acquisition in one source scope does not create another source occurrence; identical bytes in genuinely different contexts need not collapse. A file containing several accounts is extracted once per bound importer; a reviewed source-account mapping resolves all its account sections. Do not select an importer by whichever plugin matches first.
+A blob identifies bytes, not an account, statement, or import occurrence. The same bytes may have several bindings. A binding carries a stable source namespace independent of its resolved model account. Repeated import in one source scope does not create another source occurrence; identical bytes in genuinely different contexts need not collapse. A file containing several accounts is extracted once per bound importer; a reviewed source-account mapping resolves all its account sections. Do not select an importer by whichever plugin matches first.
 
-Secrets may assist acquisition-time binding. Builds use the retained binding and require no keyring access. Importers process the original bytes, including any sensitive identifiers they contain.
+Secrets may assist import-time binding. Builds use the retained bindings in `sources.json` and require no keyring access. Importers process the original bytes, including any sensitive identifiers they contain.
 
-Authoritative storage consists of whole-file immutable objects and retained acquisition records, with no storage-service dependency. A browsable account/date view is generated from them. Paths and display names never identify evidence. Changing a view cannot reorganize or rewrite the authoritative objects.
+Authoritative storage consists of whole-file immutable objects in `vault/<sha256>` and `sources.json`, with no storage-service dependency. Paths and display names never identify evidence.
 
-Vaults, extracts, review evidence, and outputs are untracked by default. Private projects version authored inputs and the build manifest; their corrections, declarations, summaries, and references also require appropriate access controls. Committing financial output is an explicit private-project choice. Public fixtures contain synthetic data only.
+`vault/` and `out/` are untracked by default. Private projects version `jbt.toml`, `rules.toml`, `sources.json`, and `corrections.json` in Git with appropriate access controls. Committing financial output is an explicit private-project choice. Public fixtures contain synthetic data only.
 
-Require every snapshot object locally and verify its bytes before reuse; a digest-shaped filename proves neither integrity nor origin. Tooling never garbage-collects irreplaceable inputs. Repair may reconstruct derived views or indexes from authoritative records, but must not replace the expected recovery inventory with files currently present and hide evidence of loss.
+Every build reads every referenced vault object locally and verifies its SHA-256 digest before extraction; a digest-shaped filename proves neither integrity nor origin. Tooling never garbage-collects irreplaceable inputs, and missing or corrupt objects fail the build explicitly rather than silently disappearing from the source inventory.
 
 Unbound evidence such as receipts and policy documents can be archived without producing transactions; a typed evidence link associates it with records it supports.
 
@@ -222,97 +220,91 @@ Corporate actions apply to eligible inventory at their effective point. A later 
 
 ## Execution and publication
 
-Execute the stage graph sequentially from captured inputs. The manifest binds the financial input selection to the generation's artifacts and checks. Runtime timings and progress messages stay out of deterministic outputs.
+Execute the stage graph sequentially from `vault/<sha256>`, `sources.json`, `jbt.toml`, `rules.toml`, and `corrections.json`. Runtime timings and progress messages stay out of deterministic outputs.
 
-Separate three values:
+Separate two notions of equality:
 
 | Value | Meaning |
 | --- | --- |
-| Execution fingerprint | Which producer, execution record, retained selection, schemas, and writer settings produced the tabular generation |
-| Byte digest | Integrity of a stored file |
-| Logical content digest | Equality of a typed result independent of its container encoding |
+| Byte digest | Integrity of a stored vault object or output file |
+| Logical content equality | Equality of a typed financial result independent of Parquet container encoding |
 
-Parquet writer upgrades may change bytes without changing table contents or failing historical replay. Logical comparison must include schema, nulls, types, original decimal precision, declared row order, duplicate multiplicity, lineage, and financial provenance. Always retain byte digests for file integrity.
+Parquet writer upgrades may change bytes without changing table contents. Logical comparison includes schema, nulls, types, original decimal precision, declared row order, duplicate multiplicity, lineage, and financial provenance. Always verify SHA-256 byte digests for vault integrity.
 
-Canonical serialization specifies map ordering, number encoding, text normalization, encoding, and line endings. Normalize comparison keys deliberately; preserve original source text and never assume all visually similar Unicode strings are equal. Source timestamps are legitimate data. Volatile build timestamps, installation paths, locale, ambient timezone, hash seed, and random values are not financial inputs. Use explicit UTC semantics where required, locale-independent financial parsing/formatting, and canonical ordering. Require a quiescent installation during commands and quiescent source during developer experiments; neither metadata nor a checkout commit proves resistance to same-version file tampering.
+Canonical serialization specifies map ordering, number encoding, text normalization, encoding, and line endings. Normalize comparison keys deliberately; preserve original source text and never assume all visually similar Unicode strings are equal. Source timestamps are legitimate data. Volatile build timestamps, installation paths, locale, ambient timezone, hash seed, and random values are not financial inputs. Use explicit UTC semantics where required, locale-independent financial parsing and formatting, and canonical ordering.
 
-Acquisition, journal mutation, and publication share a project writer lock. Readers pin a complete immutable generation; a blocked attempt can supply review evidence but not partial financial output.
+Import, correction append, and publication share an exclusive project writer lock (`.jbt.lock`). Builds stage all outputs (`out/ledger.beancount` and `out/tables/*.parquet`) on the same filesystem and swap `out/` atomically so readers never observe a partial or mixed generation.
 
-Verification compares financial content, decision outcomes and configured deterministic outputs, not whole manifests. A summary comparison answers a narrower question: how position quantities changed since an explicitly selected prior summary. Without that selection there is no comparison.
-
-Build and booking always use the complete declared input snapshot. Account/date filters select what reports or diagnostic checks show; they cannot select a partial model for publication.
+Build and booking always use the complete declared input snapshot. Account or date filters select what reports or diagnostic views show; they cannot select a partial model for publication.
 
 ## Quality and output contracts
 
-Required checks cover source/model reconciliation, expected coverage, identity uniqueness, referential integrity, correction applicability, economic ordering, booking completeness, corporate-action continuity, schema conformance, and deterministic replay.
+Required checks cover source and model reconciliation, expected coverage, identity uniqueness, referential integrity, correction guard applicability, economic ordering, booking completeness, corporate-action continuity, schema conformance, and deterministic output.
 
-Every finding states the check, scope, observed and expected result, input references, and applicable policy. Distinguish pass, fail, and not evaluable. A missing price makes a valuation unavailable while leaving an otherwise valid quantity record usable.
+Every finding states the check, scope, observed and expected result, input references, and applicable policy. Distinguish `ok` (pass), `fail`, and `unverified` (not evaluable—for example, an account whose activity CSV supplies no balance assertions, or a valuation lacking a price).
 
-Not every finding prevents every output. The configuration declares required checks and supported capabilities, and the manifest exposes their status. Structural corruption, ambiguous identity, and invalid arithmetic cannot be waived. Coverage gaps or uncategorized records may be retained visibly in a working record; a consumer requiring complete coverage or categorization must reject it. Do not add a "skip all checks" publication path.
+Not every finding prevents every output. Structural corruption, missing or corrupt vault objects, ambiguous identity, and invalid arithmetic cannot be waived. Coverage gaps, stale corrections, or uncategorized records remain visible in review; downstream consumers requiring complete coverage or categorization reject incomplete records. Do not add a "skip all checks" publication path.
 
 Unused or fully shadowed rules produce warnings. Corrections that reproduce the rule-derived value produce informational findings while retaining the decision. Both checks use the rule-only result and field provenance, so they need no separate mutable review database.
 
-Every sink consumes the same resolved model and may degrade only at its boundary. It cannot select new lots, infer a missing fact, or silently drop an unsupported event. Report its fidelity limitations.
+Every sink consumes the same resolved model and may degrade only at its boundary. It cannot select new lots, infer a missing fact, or silently drop an unsupported event. Report its fidelity limitations explicitly.
 
 | Output | Contract |
 | --- | --- |
-| Beancount | Ordinary supported directives, explicit amounts and lot choices, deterministic naming and order, source/correction references, no required `jbt` plugin |
+| Beancount (`out/ledger.beancount`) | Ordinary supported directives, explicit amounts and already-booked lot choices, deterministic naming and order, source/correction references, validated by Beancount with no required `jbt` plugin |
+| Parquet (`out/tables/*.parquet`) | Demand-driven, DuckDB-ready tables preserving exact decimal precision, model semantics, and provenance under the analytical contract |
 | hledger (deferred) | Independent standard-ledger projection of the same booked model, with explicit capability/fidelity checks and no sink-specific rebooking |
-| Tabular | Versioned Parquet tables preserving model semantics and provenance under the analytical contract |
-| Summary | Deterministic monthly account/instrument quantities, category flows grouped by instrument, coverage, review status, and changes between builds |
-| Evidence view | Generated human-readable links to immutable objects |
 
 Opening positions are explicit declared movements, not automatic padding to make a later balance pass. Beancount closing assertions must be translated to its beginning-of-day convention. Intraday and complete-holdings assertions remain checked upstream when the format cannot express them.
 
 A sink can fold over an ordered stream for representation, but authoritative inventory decisions are already made. IDs on rendered records make a correction traceable back to its input without editing generated files.
 
-Directive ownership is fixed: declarations supply rendered account open/close and commodity directives; observations supply balances and prices; authored or extracted events supply transactions; evidence links supply documents; authored records supply notes. Position and category declarations map separately to ledger paths, so one brokerage account can render asset and liability holdings alongside a fee category without becoming several reconciliation accounts. A sink translates dates and names but creates no independent financial input. Reports that combine instruments into net worth apply explicit valuation and FX policy downstream.
+Directive ownership is fixed: `jbt.toml` supplies rendered account open/close and commodity directives; observations supply balances and prices; authored or extracted events supply transactions; evidence links supply documents; authored records supply notes. Position and category declarations map separately to ledger paths, so one brokerage account can render asset and liability holdings alongside a fee category without becoming several reconciliation accounts. A sink translates dates and names but creates no independent financial input. Reports that combine instruments into net worth apply explicit valuation and FX policy downstream.
 
 ## Software and extension boundaries
 
-Use one Python package with enforced dependency direction:
+Use one Python package with enforced inward dependency direction across five layers:
 
-- Pure domain types and calculations depend on no filesystem, environment, transport, or plugin loader.
-- Importer contracts receive explicit source bytes and validated context and return typed observations.
-- Model operations own merge, rules, links, and booking; they do not construct adapters.
-- Sink contracts receive model views and rendering policy and return output descriptions.
-- Application orchestration calls adapters, domain operations, checks, and publication.
-- CLI commands parse input and present results; domain code never imports the CLI.
+1. `domain/` — Pure domain types and exact arithmetic; depends on no filesystem, environment, transport, or plugin loader.
+2. `observations/` and `importers/` — Importer-independent observation model and format adapters; adapters receive explicit source bytes and validated context and return typed observations without classifying or booking.
+3. `model/` and `checks/` — Merge, rules, links, economic ordering, inventory booking, and balance/coverage checks; pure Python, zero I/O, no adapter construction.
+4. `sinks/` — Direct Beancount rendering (`sinks/beancount.py`) and Parquet export (`sinks/parquet.py`); consumes the resolved model directly without a ledger-specific intermediate for tabular output.
+5. `app/` — TOML config, vault custody and atomic publication, guarded corrections, extraction orchestration, reconciliation, build coordination, and CLI commands; domain and model code never import `app/`.
 
-The output contract exposes model concepts directly. The tabular sink does not pass through a ledger-specific intermediate. Import-contract and determinism checks run with the modules they protect. PDF/OCR and external engine/model assets require explicit execution contracts when their processor slice is implemented.
+PDF/OCR and external engine/model assets require explicit execution contracts when their processor slice is implemented.
 
-The extension design uses the same extraction contract and synthetic conformance tests for built-in and external importers. Python entry points in `jbt.importers` identify installed implementations; explicit source/account bindings select one unique entry point. Missing or duplicate bindings fail. A plugin receives bytes and validated context, returns typed observations, and has no mutable shared lifecycle with other plugins. Release-pinned importer execution does not authorize loading arbitrary paths or network-provisioned assets.
+The extension design uses the same extraction contract and synthetic conformance tests for built-in and external importers. Python entry points in `jbt.importers` identify installed implementations; explicit source/account bindings select one unique entry point. Missing or duplicate bindings fail. A plugin receives bytes and validated context, returns typed observations, and has no mutable shared lifecycle with other plugins.
 
-Plugins are reviewed executable code. Source files and declaration packs cannot name arbitrary import paths or download code. Public fixtures contain synthetic data; a general authoring template or testkit needs a concrete importer-author workflow.
+Plugins are reviewed executable code. Source files and configuration cannot name arbitrary import paths or download code. Public fixtures contain synthetic data; a general authoring template or testkit needs a concrete importer-author workflow.
 
 ## Operator workflow
 
-| Task | Operation and durable effect |
+| Task | Command and durable effect |
 | --- | --- |
-| Start or adopt | `init` and explicit opening facts establish the record; do not infer starting cost from a quantity point. |
-| Preserve evidence | `intake` retains the bytes; `accept` confirms each source-section binding before it supplies movements. |
-| Rebuild | `build` checks the complete selected record through the stated horizon; a blocked attempt stays inspectable without replacing current. |
-| Review or correct | `review` and `show` use an explicit attempt, not today's project. `correct` or `decide` appends against that attempt and the live journal head; stale review cannot authorize a different change. |
-| Verify | `verify` checks the selected descriptor and replays its pinned inputs; a mismatch is reported without modifying the baseline. |
+| Start or adopt | `jbt init` creates `jbt.toml`, `rules.toml`, `sources.json`, `corrections.json`, and `vault/`; opening inventories are declared explicitly in `jbt.toml` rather than inferred from a quantity point. |
+| Preserve evidence | `jbt import` copies raw bytes into `vault/<sha256>` and records confirmed account bindings in `sources.json` without deleting the original file. |
+| Rebuild | `jbt build` validates inputs, runs the full deterministic pipeline, reconciles balances, and atomically publishes `out/ledger.beancount` and `out/tables/*.parquet`. |
+| Review | `jbt review` surfaces uncategorized movements, stale corrections, reconciliation status (`ok` / `fail` / `unverified`), and unsupported source items. |
+| Correct | `jbt fix` appends a guarded entry to `corrections.json` targeting a transaction ID with its expected source facts (`date`, `amount`, `commodity`, `description`). |
 
-Financial policy lives in versioned inputs. Display flags change presentation only. Optional suggestion tools propose inputs for review without participating in deterministic builds.
+Financial policy lives in Git-tracked inputs (`jbt.toml`, `rules.toml`, `corrections.json`). Display flags change presentation only. Optional suggestion tools propose inputs for review without participating in deterministic builds.
 
 ## Evolution and downstream boundary
 
 Schema versions identify contracts. Publish machine-readable schemas alongside source so changes to fields, types, keys, and constraints are reviewable. Rebuild derived artifacts under the new schema and review intentional output changes against independently calculated expectations.
 
-A change to a supported durable input schema uses an explicit conversion that preserves originals, records the mapping, and requires review for ambiguous bindings. Readers never silently upgrade inputs. Historical verification uses its retained financial selection and recorded published version; current builds use the installed producer's supported schema.
+A change to a supported durable input format uses an explicit conversion that preserves originals, records the mapping, and requires review for ambiguous bindings. Readers never silently upgrade inputs.
 
-Backfill is not necessarily additive. An old acquisition, split, replacement statement, or corrected opening position can change later booking and every downstream output. The correct guarantee is unchanged source evidence and unaffected identities, with explainable changes to dependent results and explicit review where decision guards no longer hold.
+Backfill is not necessarily additive. An old acquisition, split, replacement statement, or corrected opening position can change later booking and every downstream output. The correct guarantee is unchanged source evidence and unaffected identities, with explainable changes to dependent results and explicit stale-correction review where expected-facts guards no longer hold.
 
-Analysis consumes artifacts without importing internal Python types or reading another project's vault during a ledger build. [The analysis boundary](./analysis-boundary.md) defines its tables, arithmetic, declarations, and reference models.
+Analysis consumes published Parquet artifacts without importing internal Python types or reading another project's vault during a ledger build. [The analysis boundary](./analysis-boundary.md) defines its tables, arithmetic, declarations, and reference models.
 
 One project records one natural or legal person and builds independently. Household and filing-group reports combine those records downstream. Joint accounts, beneficial attribution, and consolidation use explicit correspondence and authority. [Project topology](./project-topology.md) owns deployment and sharing.
 
-Rebuilding restates affected history. Retain the exact financial selection, producer/runtime provenance, pinned generation, and report used for a filing; statutory closing and amendment workflows operate downstream. Demonstrated archival obligations requiring exact historical dependencies trigger a separate design review rather than an unimplemented promise of strict reconstruction.
+Rebuilding restates affected history. Retain the Git commit of the inputs, the `vault/` archive, and the published outputs used for a filing; statutory closing and amendment workflows operate downstream.
 
 ## Contract validation
 
-Use [acceptance cases](./acceptance.md) to select evidence for a specific workflow. Cash and brokerage builds need independent source and model equations; inventory readers must recover exact holdings and cost from booked changes without choosing lots again. Review must refuse a stale basis, and replay must refuse missing authoritative inputs. A hand-populated table cannot establish any of these producer or custody guarantees by itself.
+Use [acceptance cases](./acceptance.md) to select evidence for a specific workflow. Cash and brokerage builds need independent source and model equations; inventory readers must recover exact holdings and cost from booked changes without choosing lots again. Guarded corrections must fail explicitly when underlying source facts change, and builds must fail explicitly on missing or corrupt vault objects. A hand-populated table cannot establish any of these producer or custody guarantees by itself.
 
 Before each processor slice, resolve its expected transformations and failure cases; completion requires the processor to produce them through the real boundaries. [Delivery](../plans/delivery.md) owns these gates. Reject hidden inputs, irreversible loss, sink-shaped identity, or generated results copied back as decisions. Extend a typed contract when new evidence requires it, keeping its rationale and expected behavior in the owning document.

@@ -24,11 +24,11 @@ Quantity meaning is checked as well as identity. An override selecting an entire
 
 ### Rebind transactions before inventory
 
-The correction journal is append-only as in [ADR 0001](0001-correction-identity.md). If an acquisition is reinterpreted, a transaction correction is resolved first; affected lot selections are then checked against the rebuilt inventory. A missing, ambiguous, already closed, or otherwise inapplicable selection **fails** the build. An unused selection after changing a policy is not silently dropped or replaced by a default method. Reviewed bindings, supersessions, or retractions are appended to the journal; generated old lot tables are not migrated, and a build never rebinds anything automatically.
+Record-targeted overrides are Git-tracked and guarded as in [ADR 0001](0001-correction-identity.md) and [ADR 0012](0012-local-vault-and-guarded-corrections.md). If an acquisition is reinterpreted, transaction corrections are resolved first; affected lot selections are then checked against the rebuilt inventory. A missing, ambiguous, already closed, or otherwise inapplicable selection **fails** the build. An unused selection after changing a policy is not silently dropped or replaced by a default method. Generated lot tables are rebuilt rather than migrated, and a build never rebinds a selection automatically.
 
 Lot review compares old and new origins, action branches, opening state, and available quantities over the affected accounts through each selected reduction. It exposes changes caused by upstream corrections and policy changes even when transaction identities themselves survived. The diff distinguishes identity relocation from a different economic selection; matching cost or date is only a candidate-finding aid.
 
-Failure diagnostics name the journal entry, target disposal, selected origin and quantity, inventory immediately before disposal, and whether the cause is absent origin, multiple branches, insufficient remaining quantity, wrong account, incompatible policy, or changed expected facts. Historical orphaned selections remain in the journal, including after a later retraction or supersession.
+Failure diagnostics name the override, target disposal, selected origin and quantity, inventory immediately before disposal, and whether the cause is absent origin, multiple branches, insufficient remaining quantity, wrong account, incompatible policy, or changed expected facts.
 
 ## Consequences
 

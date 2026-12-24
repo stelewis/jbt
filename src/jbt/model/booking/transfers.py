@@ -25,8 +25,13 @@ if TYPE_CHECKING:
 
     from jbt.domain.ids import RecordId
     from jbt.domain.numbers import ExactDecimal
-    from jbt.model.booking.records import CostLeg, Holding, Inventory, Selection
-    from jbt.model.booking.review import BookingReview
+    from jbt.model.booking.records import (
+        BookingOverrides,
+        CostLeg,
+        Holding,
+        Inventory,
+        Selection,
+    )
     from jbt.model.booking.steps import BalanceKey, Step
 
 
@@ -123,7 +128,7 @@ def transfer(
     pairs: tuple[Movement, ...],
     inventory: Inventory,
     transit: TransitLedger,
-    review: BookingReview,
+    overrides: BookingOverrides,
 ) -> tuple[tuple[CostLeg, CostResult], ...]:
     """Stage every pair before the booking owner can commit the step."""
     staged = inventory.staged(
@@ -134,7 +139,7 @@ def transfer(
     )
     individual = tuple(pair for pair in pairs if pair.source.pool is None)
     departures = tuple(pair for pair in individual if not pair.arrival)
-    phase = _Phase(step, staged, review)
+    phase = _Phase(step, staged, overrides)
     outgoing = phase.apply(departures, explicit=frozenset())
     departed: dict[SemanticKey, set[RecordId]] = defaultdict(set)
     for cost, effect in outgoing:
@@ -171,10 +176,12 @@ type _Plan = tuple[Movement, Selection | None, tuple[tuple[Holding, ExactDecimal
 class _Phase:
     """Select every pair against the pre-phase balances, then apply."""
 
-    def __init__(self, step: Step, staged: Inventory, review: BookingReview) -> None:
+    def __init__(
+        self, step: Step, staged: Inventory, overrides: BookingOverrides
+    ) -> None:
         self.step = step
         self.staged = staged
-        self.review = review
+        self.overrides = overrides
 
     def apply(
         self, pairs: tuple[Movement, ...], *, explicit: frozenset[SemanticKey]
@@ -231,10 +238,9 @@ class _Phase:
                     else ConsumeMode.TRANSIT
                 )
             try:
-                selected = self.review.select(
+                selected = self.overrides.select(
                     entry,
                     held,
-                    custody=(pair.source, pair.target),
                     automatic=mode == ConsumeMode.TRANSIT,
                 )
                 chosen = select_units(entry, held, selection=selected, mode=mode)

@@ -280,6 +280,18 @@ def _stored(coefficient: int, scale: int) -> ExactDecimal:
     return ExactDecimal(str(coefficient), scale, None)
 
 
+def format_decimal(value: ExactDecimal) -> str:
+    """Render an ExactDecimal as a clean decimal string."""
+    if value.scale == 0:
+        return value.coefficient
+    negative = value.coefficient.startswith("-")
+    digits = value.coefficient.removeprefix("-")
+    if len(digits) <= value.scale:
+        digits = digits.zfill(value.scale + 1)
+    whole, frac = digits[: -value.scale], digits[-value.scale :]
+    return f"{'-' if negative else ''}{whole}.{frac}"
+
+
 def allocate_residual(
     total: ExactDecimal, weights: tuple[ExactDecimal, ...], policy: RoundingPolicy
 ) -> tuple[ExactDecimal, ...]:

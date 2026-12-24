@@ -46,7 +46,6 @@ from jbt.model.policy import (
     Validity,
 )
 from jbt.model.resolution import Inputs
-from jbt.model.review import targets
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -101,7 +100,7 @@ def digest(label: str) -> str:
     return sha256(label.encode()).hexdigest()
 
 
-def movement(  # noqa: PLR0913 - independent synthetic source coordinates
+def movement(
     download: str,
     key: str | None,
     amount: int,
@@ -150,7 +149,7 @@ def movement(  # noqa: PLR0913 - independent synthetic source coordinates
     )
 
 
-def statement(  # noqa: PLR0913 - independent synthetic evidence coordinates
+def statement(
     download: str,
     movements: tuple[Movement, ...],
     *,
@@ -283,9 +282,6 @@ def test_future_source_event_retains_native_candidate_without_emitting_event() -
     assert candidate.identity == event_id(ENTITY, Occurrence(keyed(source), COMPONENT))
     assert candidate.when == date(2026, 2, 20)
     assert candidate.legs[0].amount.coefficient == "-5"
-    reviewed = targets(resolution)
-    assert len(reviewed) == 3
-    assert all(not target.active for target in reviewed)
 
 
 @pytest.mark.parametrize("key", [None, "shared-id"])

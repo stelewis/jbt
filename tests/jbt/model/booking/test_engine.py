@@ -4,15 +4,6 @@ from datetime import date, timedelta
 import pytest
 
 from jbt.domain.actions import ActionKind, CashEffect, CorporateAction, UnitsEffect
-from jbt.domain.decisions import (
-    LotSelectionBody,
-    LotSlice,
-    OrderBody,
-    ReviewBasisRef,
-    decision_kind,
-    structural_references,
-)
-from jbt.domain.guards import GuardOutcome
 from jbt.domain.identity import AuthoredAnchor, Occurrence, child_id, event_id
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 from jbt.domain.inventory import (
@@ -32,12 +23,10 @@ from jbt.domain.inventory import (
     StatedComponent,
     WeightKind,
 )
-from jbt.domain.journal import JournalEntry, JournalOperation, entry_digest
 from jbt.domain.numbers import ExactDecimal, RoundingMode, RoundingPolicy
 from jbt.domain.quantity import EventState, LegKind, ReviewState, equal, negate
-from jbt.domain.review import compound_target
 from jbt.domain.time import TimeRole
-from jbt.model.booking.engine import Book, book
+from jbt.model.booking.engine import book
 from jbt.model.booking.policy import (
     BookingPolicy,
     BookInputs,
@@ -46,7 +35,7 @@ from jbt.model.booking.policy import (
     OpeningLot,
     PositionPolicy,
 )
-from jbt.model.booking.records import Lot
+from jbt.model.booking.records import Lot, LotSelection, LotSlice, OrderConstraint
 from jbt.model.booking.steps import ConstraintKind, Dependency, ProofKind
 from jbt.model.events import (
     Determination,
@@ -58,7 +47,6 @@ from jbt.model.events import (
 from jbt.model.findings import FindingCode
 from jbt.model.policy import Position, PositionPurpose, Validity
 from jbt.model.resolution import Resolution
-from jbt.model.review import Decision
 
 ENTITY = EntityId("invented-owner")
 DECLARATION = RecordId(ENTITY, RecordKind.DECLARATION_REVISION, "d" * 64)
@@ -439,33 +427,8 @@ def test_cash_in_lieu_requires_known_released_principal_and_capitalized_fees(
     ]
 
 
-def booking_decision(
-    reviewed: Book, body: OrderBody | LotSelectionBody, *, prior: Decision | None = None
-) -> Decision:
-    entry = JournalEntry(
-        1 if prior is None else 2,
-        None if prior is None else entry_digest(prior.entry),
-        ENTITY,
-        SemanticKey("first" if prior is None else "second"),
-        decision_kind(body),
-        JournalOperation.RECORD,
-        None,
-        body.review.attempt_digest,
-        "Synthetic booking evidence",
-        "a" * 64,
-    )
-    references = structural_references(body)
-    return Decision(
-        entry,
-        body,
-        compound_target(
-            tuple(
-                target
-                for target in reviewed.review_targets
-                if target.reference in references
-            )
-        ),
-    )
+def _override_id(label: str) -> RecordId:
+    return RecordId(ENTITY, RecordKind.DECLARATION, label.ljust(64, "0")[:64])
 
 
 def test_same_day_disposal_requires_precedence_and_rejects_a_cycle() -> None:
@@ -481,23 +444,19 @@ def test_same_day_disposal_requires_precedence_and_rejects_a_cycle() -> None:
     assert result.changes == ()
     assert result.disposals == ()
     buy_step, sell_step = (step.identity for step in result.ordering.descriptors)
-    basis = ReviewBasisRef("b" * 64, "c" * 64)
-    forward = booking_decision(result, OrderBody(ENTITY, basis, buy_step, sell_step))
-    ordered = book(context, history, (forward,))
+    forward = OrderConstraint(buy_step, sell_step, _override_id("a"))
+    ordered = book(context, history, order_constraints=(forward,))
     assert [step.identity for step in ordered.ordering.steps] == [buy_step, sell_step]
-    assert ordered.receipts[0].evaluation.outcome == GuardOutcome.APPLIED
     assert len(ordered.disposals) == 1
-    back = booking_decision(
-        ordered, OrderBody(ENTITY, basis, sell_step, buy_step), prior=forward
-    )
-    cycle = book(context, history, (forward, back))
+    back = OrderConstraint(sell_step, buy_step, _override_id("b"))
+    cycle = book(context, history, order_constraints=(forward, back))
     assert {finding.code for finding in cycle.resolution.findings} == {
         FindingCode.ORDER_CYCLE
     }
     assert cycle.changes == cycle.disposals == ()
 
 
-def test_reviewed_lot_selection_uses_pre_step_holdings_and_fails_closed() -> None:
+def test_explicit_lot_selection_uses_pre_step_holdings_and_fails_closed() -> None:
     context = individual_inputs(BookingMethod.STRICT, TimeRole.POSTED)
     first = trade("first", "2", "-20", 0)
     second = trade("second", "2", "-40", 1)
@@ -511,25 +470,17 @@ def test_reviewed_lot_selection_uses_pre_step_holdings_and_fails_closed() -> Non
         for holding in issue.candidates
         if holding.asset.acquired == second.when
     )
-    basis = ReviewBasisRef("b" * 64, "c" * 64)
     slice_ = LotSlice(SHARES, picked.identity, ExactDecimal.parse("1"))
-    body = LotSelectionBody(ENTITY, basis, issue.posting, (slice_,))
-    decided = booking_decision(before, body)
-    result = book(context, history, (decided,))
-    assert result.receipts[0].evaluation.outcome == GuardOutcome.APPLIED
+    selection = LotSelection(issue.posting, (slice_,), _override_id("a"))
+    result = book(context, history, lot_selections=(selection,))
     (disposal,) = result.disposals
     assert disposal.change.asset == picked
     assert disposal.change.components.principal == ExactDecimal("-20", 0, None)
 
-    revised = trade("second", "2", "-60", 1)
-    changed = book(context, resolution((first, revised, sale)), (decided,))
-    assert changed.receipts[0].evaluation.outcome == GuardOutcome.CHANGED
-    assert changed.disposals == ()
-
-    invalid = booking_decision(
-        before, replace(body, slices=(replace(slice_, position=SemanticKey("cash")),))
+    invalid = replace(
+        selection, slices=(replace(slice_, position=SemanticKey("cash")),)
     )
-    rejected = book(context, history, (invalid,))
+    rejected = book(context, history, lot_selections=(invalid,))
     assert [item.code for item in rejected.issues] == [FindingCode.SELECTION_INVALID]
     assert rejected.disposals == ()
 
@@ -546,61 +497,18 @@ def test_reviewed_lot_selection_uses_pre_step_holdings_and_fails_closed() -> Non
         ),
     )
     stated = resolution((first, second, sale))
-    unused = book(context, stated, (booking_decision(book(context, stated), body),))
+    unused = book(context, stated, lot_selections=(selection,))
     assert [item.code for item in unused.issues] == [FindingCode.SELECTION_UNUSED]
     assert unused.disposals == ()
 
     inactive = book(
         context,
         resolution((first, second, replace(sale, state=EventState.CANCELLED))),
-        (decided,),
+        lot_selections=(selection,),
     )
-    assert inactive.receipts[0].evaluation.outcome == GuardOutcome.MISSING
     assert FindingCode.SELECTION_UNUSED in {
         finding.code for finding in inactive.resolution.findings
     }
-
-
-def test_order_guard_changes_when_the_source_selects_a_different_origin() -> None:
-    context = individual_inputs(BookingMethod.FIFO, TimeRole.POSTED)
-    first, second = (
-        replace(fill, legs=(fill.legs[0], replace(fill.legs[1], broker_lot=label)))
-        for label, units, cash, day in (
-            ("FIRST", "1", "-10", 0),
-            ("SECOND", "1", "-20", 1),
-        )
-        for fill in (trade(label, units, cash, day),)
-    )
-    sale = trade("sale", "-1", "25", 1)
-    history = resolution((first, second, sale))
-    reviewed = book(context, history)
-    steps = {step.event: step.identity for step in reviewed.ordering.descriptors}
-    body = OrderBody(
-        ENTITY,
-        ReviewBasisRef("b" * 64, "c" * 64),
-        steps[second.identity],
-        steps[sale.identity],
-    )
-    decision = booking_decision(reviewed, body)
-    (disposal,) = book(context, history, (decision,)).disposals
-    assert isinstance(disposal.change.asset, Lot)
-    assert disposal.change.asset.broker_lot == "FIRST"
-
-    revised = replace(
-        sale,
-        legs=(
-            sale.legs[0],
-            replace(
-                sale.legs[1], matches=(BrokerMatch("SECOND", ExactDecimal.parse("1")),)
-            ),
-        ),
-    )
-    changed = book(context, resolution((first, second, revised)), (decision,))
-    assert steps[sale.identity] in {
-        item.identity for item in changed.ordering.descriptors
-    }
-    assert changed.receipts[0].evaluation.outcome == GuardOutcome.CHANGED
-    assert not changed.disposals
 
 
 def _fill_with_capitalized_fee(
@@ -716,23 +624,22 @@ def test_fanout_requires_each_receipt_before_moving_any_cost_or_fees() -> None:
     )
     context = _transfer_inputs(*destinations)
     history = resolution((first, second, departure, arrival))
-    basis = ReviewBasisRef("b" * 64, "c" * 64)
     blocked = book(context, history)
     left, right = blocked.issues
     assert left.candidates == right.candidates
     assert not any(change.position in destinations for change in blocked.changes)
     held = {item.asset.broker_lot: item.asset.identity for item in left.candidates}
     selections = tuple(
-        LotSelectionBody(
-            ENTITY,
-            basis,
+        LotSelection(
             issue.posting,
             tuple(
                 LotSlice(TRANSIT, held[label], ExactDecimal.parse(units))
                 for label, units in requested
             ),
+            _override_id(label_key),
         )
-        for issue, requested in zip(
+        for label_key, issue, requested in zip(
+            ("a", "b"),
             (left, right),
             ((("FIRST", "2"), ("SECOND", "1")), (("SECOND", "3"),)),
             strict=True,
@@ -742,17 +649,12 @@ def test_fanout_requires_each_receipt_before_moving_any_cost_or_fees() -> None:
         issue.code == FindingCode.SELECTION_REQUIRED and issue.position == TRANSIT
         for issue in blocked.issues
     )
-    first_decision = booking_decision(blocked, selections[0])
-    partially_reviewed = book(context, history, (first_decision,))
+    partially_reviewed = book(context, history, lot_selections=(selections[0],))
     assert partially_reviewed.issues == (right,)
     assert not any(
         change.position in destinations for change in partially_reviewed.changes
     )
-    decisions = (
-        first_decision,
-        booking_decision(blocked, selections[1], prior=first_decision),
-    )
-    booked = book(context, history, decisions)
+    booked = book(context, history, lot_selections=selections)
     assert not booked.resolution.findings
     assert not booked.disposals
     assert len(booked.fees) == 2

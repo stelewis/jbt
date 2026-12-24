@@ -6,7 +6,15 @@ A reproducible build system for financial records.
 
 ## Usage
 
-`jbt` is pre-alpha and is not ready for real financial records. Follow the [quickstart](docs/user/quickstart.md) to create a fresh synthetic record, reconcile checking, card and brokerage evidence, and verify a retained build.
+`jbt` is pre-alpha. Follow the [quickstart](docs/user/quickstart.md) to initialize a workspace, import synthetic checking, card, and brokerage statements, reconcile balances, and build Beancount and analytical outputs.
+
+```bash
+jbt init --root ./finances
+jbt import --root ./finances ~/Downloads/statement.ofx
+jbt build  --root ./finances --beancount
+jbt review --root ./finances
+jbt fix <txn-id> --root ./finances --category expenses --reason "Checked receipt"
+```
 
 ## Documentation
 

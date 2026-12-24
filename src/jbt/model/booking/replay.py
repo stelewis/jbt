@@ -48,10 +48,10 @@ if TYPE_CHECKING:
     from jbt.model.booking.records import (
         Application,
         BookChange,
+        BookingOverrides,
         CostLeg,
         InventoryIssue,
     )
-    from jbt.model.booking.review import BookingReview
     from jbt.model.booking.settlement import Settlements
     from jbt.model.booking.steps import Step
     from jbt.model.events import Event
@@ -205,14 +205,14 @@ class Replay:
         description: Description,
         events: dict[RecordId, Event],
         settlements: Settlements,
-        review: BookingReview,
+        overrides: BookingOverrides,
     ) -> None:
         """Start from empty balances and the descriptors to book."""
         self.index = index
         self.description = description
         self.events = events
         self.settlements = settlements
-        self.review = review
+        self.overrides = overrides
         self.by_event = {step.event: step for step in description.steps}
         self.inventory = Inventory()
         self.transit = TransitLedger(description.transfers.values())
@@ -424,7 +424,7 @@ class Replay:
                 self.description.transfers[step.event],
                 self.inventory,
                 self.transit,
-                self.review,
+                self.overrides,
             )
         costs = self.description.costs[event.identity]
         if step.operation == OperationKind.OPENING:
@@ -442,7 +442,7 @@ class Replay:
             held = require_available(entry, self.inventory.pools.get(cost.location))
             return ((cost, reduce_pool(entry, event, held)),)
         available = self.inventory.lots_at(cost.location)
-        selected = self.review.select(entry, available, automatic=False)
+        selected = self.overrides.select(entry, available, automatic=False)
         return ((cost, reduce_lots(entry, event, available, selected)),)
 
     def _open(
