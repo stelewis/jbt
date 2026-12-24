@@ -11,12 +11,12 @@ The CI workflow enforces:
 - Markdown spelling through the pinned CSpell hook
 - formatting and lint through Ruff
 - type checking through `uv check` and Ty
-- the ordinary pytest suite, including contract conformance, on macOS and Linux
+- the ordinary pytest suite, including contract conformance, on Linux
 - security checks through Betterleaks, Bandit, and `uv audit`
 
 ## Workflow shape
 
-The [CI workflow](../../../.github/workflows/ci.yml) runs on pushes and pull requests to `main`, and through manual dispatch. Its test matrix runs on macOS and Linux with twenty minutes per platform. Superseded CI runs are cancelled.
+The [CI workflow](../../../.github/workflows/ci.yml) runs on pushes and pull requests to `main`, and through manual dispatch. Its test job runs on Linux with a twenty-minute timeout. Superseded CI runs are cancelled.
 
 Checkout steps in repository workflows set `persist-credentials: false` unless a later step actually needs authenticated Git operations. That keeps the runner from leaving `GITHUB_TOKEN` material in the checked-out repository config when jobs execute untrusted branch contents during normal pull-request CI.
 

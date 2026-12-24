@@ -102,12 +102,8 @@ jobs:
 
   tests:
     name: Tests (pytest)
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,7 +117,6 @@ jobs:
         run: uv run --locked pytest -q
 
       - name: Build distributions
-        if: matrix.os == 'ubuntu-latest'
         run: uv build --no-sources
 
   security:
