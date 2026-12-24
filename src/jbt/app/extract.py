@@ -36,12 +36,12 @@ from jbt.extraction import ExtractionContext, Importer, extract
 from jbt.model.evidence import Movement, SourceLeg
 from jbt.observations.model import (
     BalanceAssertion,
+    Extraction,
     PointEvidence,
     Price,
     Record,
     Transaction,
 )
-from jbt.observations.wire import BoundExtraction, decode_wire
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -91,7 +91,7 @@ class ExtractedSource:
     """One retained source file decoded into typed observations."""
 
     entry: SourceEntry
-    extraction: BoundExtraction
+    extraction: Extraction
 
 
 def resolve_importer(name: str) -> Importer:
@@ -114,15 +114,15 @@ def balance_within_horizon(when: date, *, is_midnight: bool, as_of: date) -> boo
 
 def extract_bytes(
     data: bytes, *, sha256: str, importer_name: str, scope: str
-) -> BoundExtraction:
-    """Run an importer on verified bytes and decode into typed observations."""
+) -> Extraction:
+    """Run an importer on verified bytes and return typed observations."""
     importer = resolve_importer(importer_name)
     context = ExtractionContext(
         source_scope_id=scope,
         source_blob_digest=sha256,
         importer_id=importer_name,
     )
-    return decode_wire(extract(importer, data, context))
+    return extract(importer, data, context)
 
 
 def extract_source(root: Path, entry: SourceEntry) -> ExtractedSource | None:
@@ -130,13 +130,13 @@ def extract_source(root: Path, entry: SourceEntry) -> ExtractedSource | None:
     if entry.importer is None or entry.scope is None:
         return None
     data = read_verified_bytes(root, entry.sha256)
-    bound = extract_bytes(
+    extraction = extract_bytes(
         data,
         sha256=entry.sha256,
         importer_name=entry.importer,
         scope=entry.scope,
     )
-    return ExtractedSource(entry=entry, extraction=bound)
+    return ExtractedSource(entry=entry, extraction=extraction)
 
 
 def _to_time_observation(raw: SourceTimeObservation, zone: str) -> TimeObservation:
@@ -387,7 +387,7 @@ def collect_observations(
 
     for item in extracted:
         entry = item.entry
-        ext = item.extraction.extraction
+        ext = item.extraction
         status_map = {(m.token, m.event): m.state for m in ext.status_mappings}
         unsupported.extend(
             UnsupportedItem(entry.reference, u.locator, u.family, u.reason)

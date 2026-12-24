@@ -1,10 +1,10 @@
 """The source adapter contract and validation of importer observations."""
 
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from jbt.domain.ids import SemanticKey, validate_digest
+from jbt.observations.model import Extraction
 
 CONTRACT_VERSION = 1
 
@@ -43,13 +43,13 @@ class Importer(Protocol):
     profile_version: int
     maximum_bytes: int
 
-    def extract(self, data: bytes, context: ExtractionContext) -> dict:
-        """Return observations, without financial interpretation."""
+    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
+        """Return typed observations, without financial interpretation."""
         ...
 
 
-def extract(importer: Importer, data: bytes, context: ExtractionContext) -> dict:
-    """Locate adapter failures and reject invalid or misbound output."""
+def extract(importer: Importer, data: bytes, context: ExtractionContext) -> Extraction:
+    """Locate adapter failures and reject oversized or invalid output."""
     if type(data) is not bytes:
         code = "source_bytes_required"
         raise ExtractionError(code, context.importer_id)
@@ -57,18 +57,13 @@ def extract(importer: Importer, data: bytes, context: ExtractionContext) -> dict
         code = "source_size_limit"
         raise ExtractionError(code, context.importer_id)
     try:
-        value = deepcopy(importer.extract(data, context))
+        value = importer.extract(data, context)
     except ExtractionError:
         raise
     except ValueError, TypeError, OverflowError:
         code = "importer_extraction"
         raise ExtractionError(code, context.importer_id) from None
-    if (
-        not isinstance(value, dict)
-        or value.get("source_scope_id") != context.source_scope_id
-        or value.get("source_blob_digest") != context.source_blob_digest
-        or value.get("importer_id") != context.importer_id
-    ):
-        code = "extraction_context_mismatch"
-        raise ExtractionError(code, "extraction")
+    if not isinstance(value, Extraction):
+        code = "extraction_type_required"
+        raise ExtractionError(code, context.importer_id)
     return value

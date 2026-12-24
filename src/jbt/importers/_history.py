@@ -22,13 +22,11 @@ from jbt.observations.model import (
     civil_date,
     ledger_dates,
 )
-from jbt.observations.wire import encode_extraction
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from jbt.domain.time import SourceTimeObservation
-    from jbt.extraction import ExtractionContext
     from jbt.observations.model import DateRole, Leg
 
 _STATUS = "history-row"
@@ -94,11 +92,10 @@ def _section(ref: SectionRef, institution: str, rows: list[HistoryRow]) -> Secti
 
 
 def keyless_history(
-    context: ExtractionContext,
     provider: str,
     institution: str,
     rows: Iterable[HistoryRow],
-) -> dict:
+) -> Extraction:
     """Keep row occurrences and observed bounds, never claim coverage."""
     accounts: dict[str, SectionRef] = {}
     members: dict[SectionRef, list[HistoryRow]] = defaultdict(list)
@@ -115,18 +112,14 @@ def keyless_history(
         section = accounts[row.account]
         members[section].append(row)
         records.append(_record(section, row))
-    return encode_extraction(
-        context,
-        Extraction(
-            (
-                StatusMapping(
-                    "source.status", _STATUS, "transaction", EventState.RECOGNIZED
-                ),
+    return Extraction(
+        (
+            StatusMapping(
+                "source.status", _STATUS, "transaction", EventState.RECOGNIZED
             ),
-            tuple(
-                _section(section, institution, items)
-                for section, items in members.items()
-            ),
-            tuple(records),
         ),
+        tuple(
+            _section(section, institution, items) for section, items in members.items()
+        ),
+        tuple(records),
     )

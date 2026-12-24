@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from datetime import date
 
     from jbt.domain.numbers import ExactDecimal
+    from jbt.observations.model import Extraction
 
 _HEADER = [
     "Account Number",
@@ -185,10 +186,10 @@ class VanguardHistoryImporter:
     profile_version = 1
     maximum_bytes = 1_048_576
 
-    def extract(self, data: bytes, context: ExtractionContext) -> dict:
+    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
         """Return account-scoped USD cash and security movements."""
+        _ = context
         return keyless_history(
-            context,
             "vanguard",
             "Vanguard",
             (_activity(location, row) for location, row in _rows(data)),

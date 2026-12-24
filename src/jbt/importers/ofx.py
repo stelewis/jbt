@@ -25,7 +25,6 @@ from jbt.observations.model import (
     ledger_dates,
     source_observation,
 )
-from jbt.observations.wire import encode_extraction
 
 if TYPE_CHECKING:
     from jbt.extraction import ExtractionContext
@@ -263,8 +262,9 @@ class OfxImporter:
     profile_version = 2
     maximum_bytes = MAX_BYTES
 
-    def extract(self, data: bytes, context: ExtractionContext) -> dict:
+    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
         """Preserve exact source evidence for every stated account."""
+        _ = context
         sections, records = [], []
         for stated in parse(data):
             section, section_records = _section(stated)
@@ -277,9 +277,7 @@ class OfxImporter:
                 (_PENDING, EventState.PENDING),
             )
         )
-        return encode_extraction(
-            context, Extraction(statuses, tuple(sections), tuple(records))
-        )
+        return Extraction(statuses, tuple(sections), tuple(records))
 
 
 importer = OfxImporter()

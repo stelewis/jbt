@@ -218,14 +218,14 @@ def import_file(
             if existing.sha256 == digest:
                 if not provided:
                     return existing, [f"already imported as {existing.reference!r}"]
-                bound = extract_bytes(
+                extracted = extract_bytes(
                     data,
                     sha256=digest,
                     importer_name=existing.importer or resolved_importer,
                     scope=existing.scope or resolved_scope,
                 )
                 updated_bindings, section_ids, notes = _bind_sections(
-                    bound.extraction,
+                    extracted,
                     config=config,
                     provided=provided,
                     remembered=remembered_bindings(
@@ -241,14 +241,14 @@ def import_file(
                 save_sources(root, new_entries)
                 return updated, notes
 
-        bound = extract_bytes(
+        extracted = extract_bytes(
             data,
             sha256=digest,
             importer_name=resolved_importer,
             scope=resolved_scope,
         )
         resolved_bindings, section_ids, notes = _bind_sections(
-            bound.extraction,
+            extracted,
             config=config,
             provided=provided,
             remembered=remembered_bindings(entries, scope=resolved_scope),

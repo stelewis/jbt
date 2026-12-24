@@ -5,6 +5,7 @@ import pytest
 from jbt.app.vault import sha256_bytes
 from jbt.extraction import ExtractionContext, ExtractionError, extract
 from jbt.importers.fidelity import importer
+from jbt.observations.model import Transaction
 
 _REPORT = Path(__file__).parents[3] / "examples/brokerage/fidelity-history.csv"
 
@@ -12,8 +13,12 @@ _REPORT = Path(__file__).parents[3] / "examples/brokerage/fidelity-history.csv"
 def test_history_retains_reported_settlement_dates() -> None:
     data = _REPORT.read_bytes()
     context = ExtractionContext("brokerage", sha256_bytes(data), "fidelity-history")
-    records = extract(importer, data, context)["records"]
-    assert [r["payload"]["date_settled"] for r in records] == [
+    records = extract(importer, data, context).records
+    assert [
+        r.payload.dates.get("settled")
+        for r in records
+        if isinstance(r.payload, Transaction)
+    ] == [
         None,
         "2026-01-06",
         "2026-01-07",

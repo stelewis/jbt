@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from datetime import date
 
     from jbt.domain.numbers import ExactDecimal
-    from jbt.observations.model import Component, ComponentKind
+    from jbt.observations.model import Component, ComponentKind, Extraction
 
 _HEADER = [
     "Run Date",
@@ -190,10 +190,10 @@ class FidelityHistoryImporter:
     profile_version = 3
     maximum_bytes = 1_048_576
 
-    def extract(self, data: bytes, context: ExtractionContext) -> dict:
+    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
         """Return account-scoped activity and its observed date bounds."""
+        _ = context
         return keyless_history(
-            context,
             "fidelity",
             "Fidelity",
             (_activity(line, row) for line, row in _rows(data)),

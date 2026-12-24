@@ -5,11 +5,12 @@ import pytest
 from jbt.app.vault import sha256_bytes
 from jbt.extraction import ExtractionContext, ExtractionError, extract
 from jbt.importers.vanguard import importer
+from jbt.observations.model import Extraction, Transaction
 
 _REPORT = Path(__file__).parents[3] / "examples/brokerage/vanguard-history.csv"
 
 
-def _wire(raw: bytes) -> dict:
+def _extract(raw: bytes) -> Extraction:
     return extract(
         importer,
         raw,
@@ -19,18 +20,17 @@ def _wire(raw: bytes) -> dict:
 
 def test_history_preserves_reported_settlement_and_separates_accounts() -> None:
     report = _REPORT.read_bytes().replace(b"00000017,1/8", b"00000018,1/8")
-    wire = _wire(report.replace(b"Commissions and Fees", b"Commission Fees"))
-    records = wire["records"]
-    purchase, dividend, reinvestment = records
-    payload = purchase["payload"]
-    assert payload["date_traded"] == "2026-01-05"
-    assert payload["date_settled"] == "2026-01-06"
+    extracted = _extract(report.replace(b"Commissions and Fees", b"Commission Fees"))
+    purchase, dividend, reinvestment = extracted.records
+    assert isinstance(purchase.payload, Transaction)
+    assert purchase.payload.dates["traded"] == "2026-01-05"
+    assert purchase.payload.dates["settled"] == "2026-01-06"
     assert (
-        dividend["source_section"]
-        == reinvestment["source_section"]
-        != purchase["source_section"]
+        dividend.section.section_id
+        == reinvestment.section.section_id
+        != purchase.section.section_id
     )
-    assert all(record["source_key"] is None for record in records)
+    assert all(record.source_key is None for record in extracted.records)
 
 
 @pytest.mark.parametrize(
@@ -48,4 +48,4 @@ def test_history_rejects_unbalanced_or_unsupported_movements(
     old: bytes, new: bytes, code: str
 ) -> None:
     with pytest.raises(ExtractionError, match=code):
-        _wire(_REPORT.read_bytes().replace(old, new))
+        _extract(_REPORT.read_bytes().replace(old, new))

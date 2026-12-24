@@ -92,10 +92,6 @@ ignore = [
 ban-relative-imports = "all"
 
 [tool.ruff.lint.per-file-ignores]
-"src/jbt/observations/model.py" = [
-    "TC001",    # The wire decoder resolves these annotations at runtime.
-    "TC003",    # The wire decoder resolves these annotations at runtime.
-]
 "tests/**/*.py" = [
     "D",        # Test names and assertions document behavior better than documentation strings.
     "INP001",   # Tests stay outside a package to avoid import shadowing.

@@ -6,16 +6,19 @@ classified or booked. Records name their section and locator; their
 record identity is derived from those and the source binding.
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
-from jbt.domain.actions import ActionKind
-from jbt.domain.inventory import PostingRole
-from jbt.domain.numbers import ExactDecimal
-from jbt.domain.quantity import EventState
 from jbt.domain.time import Precision, SourceTimeObservation
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from datetime import date
+
+    from jbt.domain.actions import ActionKind
+    from jbt.domain.inventory import PostingRole
+    from jbt.domain.numbers import ExactDecimal
+    from jbt.domain.quantity import EventState
 
 type LedgerDate = Literal["authorized", "traded", "posted", "settled", "value"]
 type DateRole = LedgerDate | Literal["occurred", "initiated", "expires"]
@@ -220,19 +223,6 @@ class DateValue:
     """An observed source date, distinct from text."""
 
     date: str
-
-
-def value_type(
-    value: str | ExactDecimal | DateValue,
-) -> Literal["text", "decimal", "date"]:
-    """Name the wire type of an observed value."""
-    match value:
-        case ExactDecimal():
-            return "decimal"
-        case DateValue():
-            return "date"
-        case _:
-            return "text"
 
 
 @dataclass(frozen=True, slots=True)

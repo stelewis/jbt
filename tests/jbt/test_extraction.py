@@ -5,6 +5,7 @@ from typing import cast
 import pytest
 
 from jbt.extraction import CONTRACT_VERSION, ExtractionContext, ExtractionError, extract
+from jbt.observations.model import Extraction
 
 _DIGEST = "a" * 64
 
@@ -16,35 +17,24 @@ class _StubImporter:
     maximum_bytes = 16
 
     def __init__(
-        self, result: dict | None = None, *, error: Exception | None = None
+        self, result: object = None, *, error: Exception | None = None
     ) -> None:
         self._result = result
         self._error = error
 
-    def extract(self, data: bytes, context: ExtractionContext) -> dict:
-        _ = data
+    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
+        _ = (data, context)
         if self._error is not None:
             raise self._error
         if self._result is not None:
-            return self._result
-        return {
-            "source_scope_id": context.source_scope_id,
-            "source_blob_digest": context.source_blob_digest,
-            "importer_id": context.importer_id,
-        }
+            return cast("Extraction", self._result)
+        return Extraction((), (), ())
 
 
-def test_extract_returns_isolated_copy_for_matching_context() -> None:
+def test_extract_returns_typed_extraction() -> None:
     ctx = ExtractionContext("bank-feed", _DIGEST, "stub")
-    shared = {
-        "source_scope_id": "bank-feed",
-        "source_blob_digest": _DIGEST,
-        "importer_id": "stub",
-        "records": [],
-    }
-    output = extract(_StubImporter(shared), b"ok", ctx)
-    output["records"].append("mutated")
-    assert shared["records"] == []
+    expected = Extraction((), (), ())
+    assert extract(_StubImporter(expected), b"ok", ctx) is expected
 
 
 def test_extract_rejects_non_bytes_and_oversized_input() -> None:
@@ -55,14 +45,9 @@ def test_extract_rejects_non_bytes_and_oversized_input() -> None:
         extract(_StubImporter(), b"x" * 17, ctx)
 
 
-def test_extract_rejects_mismatched_context_and_wraps_adapter_errors() -> None:
+def test_extract_rejects_wrong_return_type_and_wraps_adapter_errors() -> None:
     ctx = ExtractionContext("bank-feed", _DIGEST, "stub")
-    bad = {
-        "source_scope_id": "other-scope",
-        "source_blob_digest": _DIGEST,
-        "importer_id": "stub",
-    }
-    with pytest.raises(ExtractionError, match="extraction_context_mismatch"):
-        extract(_StubImporter(bad), b"ok", ctx)
+    with pytest.raises(ExtractionError, match="extraction_type_required"):
+        extract(_StubImporter({"not": "an-extraction"}), b"ok", ctx)
     with pytest.raises(ExtractionError, match="importer_extraction"):
         extract(_StubImporter(error=ValueError("bad format")), b"ok", ctx)

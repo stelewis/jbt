@@ -38,7 +38,6 @@ from jbt.observations.model import (
     ledger_dates,
     source_observation,
 )
-from jbt.observations.wire import encode_extraction
 
 if TYPE_CHECKING:
     from jbt.domain.time import SourceTimeObservation
@@ -259,9 +258,10 @@ class IbkrFlexImporter:
     profile_version = 5
     maximum_bytes = 1_048_576
 
-    def extract(self, data: bytes, context: ExtractionContext) -> dict:
+    def extract(self, data: bytes, context: ExtractionContext) -> Extraction:
         """Return independent cash and quantity points and observed activity."""
-        return encode_extraction(context, _extraction(parse_report(data)))
+        _ = context
+        return _extraction(parse_report(data))
 
 
 importer = IbkrFlexImporter()
