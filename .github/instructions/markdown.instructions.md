@@ -5,8 +5,7 @@ applyTo: "**/*.md"
 ---
 
 - Do not hard-wrap Markdown source.
-- Write for a fresh reader: state the intended contract, not drafting or reviewer history.
-- Remove drafting history and repeated or generic disclaimers.
+- Write for a fresh reader: state the intended contract, not drafting or reviewer history, and remove repeated or generic disclaimers.
 - State unresolved decisions beside the affected contract, with resolving evidence and blocked work.
 - Preserve behavior-affecting distinctions, non-obvious rationale, failure modes, and contracts needed by later stages when shortening.
 - Rewrite obsolete explanations instead of appending caveats.
