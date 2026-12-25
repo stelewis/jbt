@@ -9,13 +9,19 @@ from click.testing import CliRunner
 
 from jbt.app.build import run_build
 from jbt.app.cli import cli
+from jbt.app.config import ConfigError, load_config
 from jbt.app.corrections import CorrectionError, load_corrections
-from jbt.app.formatters import format_build_summary
+from jbt.app.formatters import build_json, format_build_summary, format_review
 from jbt.app.reconcile import ReconciliationStatus
+from jbt.app.transfers import TransferError
 from jbt.app.vault import VaultError, load_sources, vault_path
-from jbt.app.workflows import fix_transaction, import_file, init_project
+from jbt.app.workflows import fix_transaction, import_file, init_project, link_transfer
+from jbt.checks.coverage import CoverageReason, Period
+from jbt.checks.results import CheckStatus
 from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import EventState
+from jbt.model.findings import FindingCode
+from jbt.sinks.beancount import render_beancount
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "checking-card"
 
@@ -287,3 +293,515 @@ def test_cli_interactive_import_and_json_build(tmp_path: Path) -> None:
     assert payload["ok"] is True
     assert payload["accounts"]["checking:USD"] == "108"
     assert payload["accounts"]["card:USD"] == "6"
+
+
+_FID_HEADER = (
+    "Run Date,Account,Account Number,Action,Symbol,Description,Type,"
+    "Exchange Quantity,Exchange Currency,Currency,Price,Quantity,"
+    "Exchange Rate,Commission,Fees,Accrued Interest,Amount,Settlement Date\n"
+)
+
+
+def _fid_buy(run_date: str, settle_date: str) -> str:
+    return (
+        f"{run_date},Individual,Z1,YOU BOUGHT ACME CORP (ACME) (Cash),"
+        f"ACME,ACME CORP,Cash,,,USD,100.00,1,,0.00,0.00,,-100.00,{settle_date}\n"
+    )
+
+
+def _ofx_bank(
+    start: str,
+    end: str,
+    txns: str,
+    *,
+    bal_amt: str = "100.00",
+    bal_dt: str | None = None,
+    acct_id: str = "CHK-1",
+) -> str:
+    dtasof = bal_dt or end
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" '
+        'OLDFILEUID="NONE" NEWFILEUID="NONE"?>\n'
+        "<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID>"
+        "<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS><STMTRS>"
+        "<CURDEF>USD</CURDEF>"
+        f"<BANKACCTFROM><BANKID>0001</BANKID><ACCTID>{acct_id}</ACCTID>"
+        "<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
+        f"<BANKTRANLIST><DTSTART>{start}</DTSTART><DTEND>{end}</DTEND>"
+        f"{txns}"
+        "</BANKTRANLIST>"
+        f"<LEDGERBAL><BALAMT>{bal_amt}</BALAMT><DTASOF>{dtasof}</DTASOF></LEDGERBAL>"
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>\n"
+    )
+
+
+def test_source_stated_revisions_replace_delete_and_stale_corrections(
+    tmp_path: Path,
+) -> None:
+    init_project(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
+        "\n"
+        "[accounts.savings]\n"
+        'name = "Savings"\n'
+        'kind = "savings"\n'
+        'currency = "USD"\n'
+        'opening = { date = 2026-01-01, amount = "0.00" }\n'
+        "\n"
+        "[categories]\n"
+        'expenses = { type = "expense" }\n',
+        encoding="utf-8",
+    )
+
+    orig_path = tmp_path / "jan-v1.ofx"
+    orig_path.write_text(
+        _ofx_bank(
+            "20260101",
+            "20260201",
+            (
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
+                "<TRNAMT>-20.00</TRNAMT><FITID>orig-1</FITID><NAME>Cafe</NAME></STMTTRN>"
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260112</DTPOSTED>"
+                "<TRNAMT>-10.00</TRNAMT><FITID>orig-2</FITID>"
+                "<NAME>Erroneous Transfer</NAME></STMTTRN>"
+            ),
+            bal_amt="70.00",
+            bal_dt="20260131",
+        ),
+        encoding="utf-8",
+    )
+    sav_path = tmp_path / "sav-v1.ofx"
+    sav_path.write_text(
+        _ofx_bank(
+            "20260101",
+            "20260201",
+            (
+                "<STMTTRN><TRNTYPE>CREDIT</TRNTYPE><DTPOSTED>20260112</DTPOSTED>"
+                "<TRNAMT>10.00</TRNAMT><FITID>sav-in</FITID>"
+                "<NAME>Transfer In</NAME></STMTTRN>"
+            ),
+            bal_amt="10.00",
+            bal_dt="20260131",
+            acct_id="SAV-1",
+        ),
+        encoding="utf-8",
+    )
+    import_file(tmp_path, orig_path, scope="bank", bindings={"1": "checking"})
+    import_file(tmp_path, sav_path, scope="sav", bindings={"1": "savings"})
+    initial = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert initial.ok
+    assert format_decimal(initial.account_totals["checking", "USD"]) == "70"
+
+    by_desc = {
+        e.description: e.identity.value
+        for e in initial.book.resolution.events
+        if e.description is not None
+    }
+    fix_transaction(tmp_path, by_desc["Cafe"], category="expenses")
+    fix_transaction(tmp_path, by_desc["Erroneous Transfer"], category="expenses")
+    link_transfer(tmp_path, by_desc["Erroneous Transfer"], by_desc["Transfer In"])
+
+    # Revised statement replaces orig-1 (-20 -> -25) and deletes orig-2 (retracted).
+    rev_path = tmp_path / "jan-v2.ofx"
+    rev_path.write_text(
+        _ofx_bank(
+            "20260101",
+            "20260201",
+            (
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
+                "<TRNAMT>-25.00</TRNAMT><FITID>rev-1</FITID>"
+                "<CORRECTFITID>orig-1</CORRECTFITID>"
+                "<CORRECTACTION>REPLACE</CORRECTACTION><NAME>Cafe</NAME></STMTTRN>"
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260112</DTPOSTED>"
+                "<TRNAMT>0.00</TRNAMT><FITID>del-2</FITID>"
+                "<CORRECTFITID>orig-2</CORRECTFITID>"
+                "<CORRECTACTION>DELETE</CORRECTACTION>"
+                "<NAME>Erroneous Transfer</NAME></STMTTRN>"
+            ),
+            bal_amt="75.00",
+            bal_dt="20260201000000[0:GMT]",
+        ),
+        encoding="utf-8",
+    )
+    import_file(tmp_path, rev_path, scope="bank")
+
+    revised = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert not revised.ok
+    # Canonical balance reflects 100 - 25 = 75 (orig-2 is retracted).
+    assert format_decimal(revised.account_totals["checking", "USD"]) == "75"
+    events_by_id = {e.identity.value: e for e in revised.book.resolution.events}
+    assert events_by_id[by_desc["Cafe"]].state == EventState.RECOGNIZED
+    assert events_by_id[by_desc["Erroneous Transfer"]].state == EventState.RETRACTED
+    stale_by_txn = {s.txn_id: s.reason for s in revised.stale_corrections}
+    assert set(stale_by_txn) == {by_desc["Cafe"], by_desc["Erroneous Transfer"]}
+    assert "target changed" in stale_by_txn[by_desc["Cafe"]]
+    assert "retracted" in stale_by_txn[by_desc["Erroneous Transfer"]]
+    assert len(revised.stale_transfers) == 1
+    assert "retracted" in revised.stale_transfers[0].reason
+
+    # Authoring new fixes or transfer links against a retracted event is rejected.
+    with pytest.raises(CorrectionError, match="retracted"):
+        fix_transaction(tmp_path, by_desc["Erroneous Transfer"], category="expenses")
+    with pytest.raises(TransferError, match="retracted"):
+        link_transfer(tmp_path, by_desc["Erroneous Transfer"], by_desc["Transfer In"])
+
+
+def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(
+    tmp_path: Path,
+) -> None:
+    init_project(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "investor"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.fid]\n"
+        'name = "Fidelity"\n'
+        'kind = "brokerage"\n'
+        'currency = "USD"\n'
+        'basis = "trade_date"\n'
+        'opening = { date = 2026-01-01, amount = "1000.00" }\n'
+        "\n"
+        "[instruments.ACME]\n"
+        'name = "Acme Corp"\n'
+        'aliases = ["ticker:ACME"]\n'
+        'measurement = "cost"\n',
+        encoding="utf-8",
+    )
+    csv1 = tmp_path / "fid-1.csv"
+    csv1.write_text(
+        _FID_HEADER
+        + _fid_buy("01/05/2026", "01/06/2026")
+        + _fid_buy("01/20/2026", "01/21/2026"),
+        encoding="utf-8",
+    )
+    csv2_non_overlap = tmp_path / "fid-2.csv"
+    csv2_non_overlap.write_text(
+        _FID_HEADER + _fid_buy("01/25/2026", "01/26/2026"),
+        encoding="utf-8",
+    )
+    import_file(tmp_path, csv1, scope="fidelity")
+    import_file(tmp_path, csv2_non_overlap, scope="fidelity")
+    clean = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert clean.ok
+    assert format_decimal(clean.account_totals["fid", "ACME"]) == "3"
+
+    # Overlapping CSV (Jan 15..Jan 22 overlaps csv1's Jan 5..Jan 20 window) must block.
+    csv3_overlap = tmp_path / "fid-3.csv"
+    csv3_overlap.write_text(
+        _FID_HEADER
+        + _fid_buy("01/15/2026", "01/16/2026")
+        + _fid_buy("01/22/2026", "01/23/2026"),
+        encoding="utf-8",
+    )
+    import_file(tmp_path, csv3_overlap, scope="fidelity")
+    blocked = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert not blocked.ok
+    assert any(
+        f.code == FindingCode.OVERLAP and f.blocking
+        for f in blocked.book.resolution.findings
+    )
+
+
+def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> None:
+    init_project(tmp_path)
+    _write_checking_card_config(tmp_path, opening_mode="explicit")
+
+    import_file(
+        tmp_path,
+        EXAMPLES / "main.ofx",
+        scope="bank-feed",
+        bindings={"1": "checking"},
+    )
+    unbound_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert not unbound_res.ok
+    assert len(unbound_res.unbound_sections) == 1
+    assert unbound_res.unbound_sections[0].provider_account == "INVENTED-CARD"
+    assert "Unbound source sections:" in format_build_summary(unbound_res)
+    assert "Unbound source sections:" in format_review(unbound_res)
+
+    # Explicitly ignoring section 2 clears the unbound-section block.
+    import_file(
+        tmp_path,
+        EXAMPLES / "main.ofx",
+        scope="bank-feed",
+        bindings={"1": "checking", "2": None},
+    )
+    ignored_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert ignored_res.ok
+    assert not ignored_res.unbound_sections
+
+
+def test_coverage_window_checks_monthly_cycle_and_partial_csv(
+    tmp_path: Path,
+) -> None:
+    init_project(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
+        'coverage = { cadence = "monthly", lag_days = 5 }\n'
+        "\n"
+        "[accounts.card]\n"
+        'name = "Card"\n'
+        'kind = "card"\n'
+        'currency = "USD"\n'
+        'opening = { date = 2026-01-16, amount = "0.00" }\n'
+        'coverage = { cadence = "monthly_cycle", start = 2026-01-16, '
+        "cycle_end_day = 15, tolerance_days = 2, lag_days = 3 }\n"
+        "\n"
+        "[accounts.fid]\n"
+        'name = "Fidelity"\n'
+        'kind = "brokerage"\n'
+        'currency = "USD"\n'
+        'basis = "trade_date"\n'
+        'opening = { date = 2026-01-01, amount = "500.00" }\n'
+        'coverage = { cadence = "monthly", start = 2026-01-01 }\n'
+        "\n"
+        "[instruments.ACME]\n"
+        'name = "Acme Corp"\n',
+        encoding="utf-8",
+    )
+
+    jan = tmp_path / "jan.ofx"
+    jan.write_text(
+        _ofx_bank("20260101", "20260201", "", bal_amt="100.00"), encoding="utf-8"
+    )
+    mar = tmp_path / "mar.ofx"
+    mar.write_text(
+        _ofx_bank("20260301", "20260401", "", bal_amt="100.00"), encoding="utf-8"
+    )
+    card_cycle = tmp_path / "card-feb.ofx"
+    # Closes 1 day early (Feb 14 -> exclusive end Feb 15), within tolerance_days = 2.
+    card_cycle.write_text(
+        _ofx_bank("20260116", "20260215", "", bal_amt="0.00", acct_id="CARD-9"),
+        encoding="utf-8",
+    )
+    fid_csv = tmp_path / "fid-jan.csv"
+    fid_csv.write_text(
+        _FID_HEADER
+        + _fid_buy("01/01/2026", "01/02/2026")
+        + _fid_buy("01/31/2026", "02/01/2026"),
+        encoding="utf-8",
+    )
+
+    import_file(tmp_path, jan, scope="bank", bindings={"1": "checking"})
+    import_file(tmp_path, mar, scope="bank", bindings={"1": "checking"})
+    import_file(tmp_path, card_cycle, scope="card", bindings={"1": "card"})
+    import_file(tmp_path, fid_csv, scope="fidelity", bindings={"1": "fid"})
+
+    # Through 2026-02-20:
+    # - checking Jan is due (2026-02-05) and PASS; Feb not due yet.
+    # - card Jan 16..Feb 15 cycle is due (2026-02-20) and PASS (within tolerance).
+    # - fid Jan is due (2026-01-31) and FAIL because Fidelity CSV is partial!
+    feb_res = run_build(tmp_path, as_of=date(2026, 2, 20))
+    assert not feb_res.ok
+    by_acc_start = {(c.account.value, c.period.start): c for c in feb_res.coverage}
+    assert by_acc_start["checking", date(2026, 1, 1)].status == CheckStatus.PASS
+    assert by_acc_start["card", date(2026, 1, 16)].status == CheckStatus.PASS
+    assert by_acc_start["card", date(2026, 1, 16)].reason == CoverageReason.CYCLE
+    assert by_acc_start["fid", date(2026, 1, 1)].status == CheckStatus.FAIL
+
+    # Through 2026-04-10: checking Feb is missing -> FAIL with exact gap.
+    apr_res = run_build(tmp_path, as_of=date(2026, 4, 10))
+    assert not apr_res.ok
+    apr_checking = {
+        c.period.start: c for c in apr_res.coverage if c.account.value == "checking"
+    }
+    assert apr_checking[date(2026, 1, 1)].status == CheckStatus.PASS
+    assert apr_checking[date(2026, 2, 1)].status == CheckStatus.FAIL
+    assert apr_checking[date(2026, 2, 1)].reason == CoverageReason.INTERVAL_UNION
+    assert apr_checking[date(2026, 2, 1)].gaps == (
+        Period(date(2026, 2, 1), date(2026, 3, 1)),
+    )
+    assert apr_checking[date(2026, 3, 1)].status == CheckStatus.PASS
+    assert "Coverage gaps:" in format_build_summary(apr_res)
+    assert "Coverage gaps:" in format_review(apr_res)
+    cov_json = build_json(apr_res)["coverage"]
+    assert isinstance(cov_json, list)
+    assert any(
+        item["account"] == "checking" and item["status"] == "fail" for item in cov_json
+    )
+
+    # Importing an empty February OFX closes the gap for checking.
+    feb = tmp_path / "feb.ofx"
+    feb.write_text(
+        _ofx_bank("20260201", "20260301", "", bal_amt="100.00"), encoding="utf-8"
+    )
+    import_file(tmp_path, feb, scope="bank", bindings={"1": "checking"})
+    closed_res = run_build(tmp_path, as_of=date(2026, 4, 10))
+    assert all(
+        c.status == CheckStatus.PASS
+        for c in closed_res.coverage
+        if c.account.value == "checking"
+    )
+    assert "Note: --as-of not set" not in format_build_summary(closed_res)
+
+    # Without explicit --as-of, summary notes the derived horizon for coverage.
+    implicit_res = run_build(tmp_path)
+    assert "Note: --as-of not set" in format_build_summary(implicit_res)
+
+
+def test_account_opened_closed_lifecycle_checks(tmp_path: Path) -> None:
+    init_project(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        "opened = 2026-01-05\n"
+        "closed = 2026-01-25\n"
+        'coverage = { cadence = "monthly", start = 2026-01-05 }\n',
+        encoding="utf-8",
+    )
+
+    jan = tmp_path / "jan.ofx"
+    jan.write_text(
+        _ofx_bank(
+            "20260101",
+            "20260201",
+            (
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260103</DTPOSTED>"
+                "<TRNAMT>-5.00</TRNAMT><FITID>before-open</FITID>"
+                "<NAME>Too Early</NAME></STMTTRN>"
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260115</DTPOSTED>"
+                "<TRNAMT>-10.00</TRNAMT><FITID>in-range</FITID>"
+                "<NAME>Valid</NAME></STMTTRN>"
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260128</DTPOSTED>"
+                "<TRNAMT>-2.00</TRNAMT><FITID>after-close</FITID>"
+                "<NAME>Too Late</NAME></STMTTRN>"
+            ),
+            bal_amt="-17.00",
+            bal_dt="20260131",
+        ),
+        encoding="utf-8",
+    )
+    import_file(tmp_path, jan, scope="bank")
+
+    res = run_build(tmp_path, as_of=date(2026, 3, 15))
+    assert not res.ok
+    # Coverage stops after closed=2026-01-25, so Feb is not expected.
+    assert len(res.coverage) == 1
+    assert res.coverage[0].status == CheckStatus.PASS
+    # Both out-of-lifetime transactions fail lifecycle checks.
+    assert len(res.lifecycle_violations) == 2
+    assert {v.when for v in res.lifecycle_violations} == {
+        date(2026, 1, 3),
+        date(2026, 1, 28),
+    }
+    assert "Lifecycle violations:" in format_build_summary(res)
+    assert "Lifecycle violations:" in format_review(res)
+    lv_json = build_json(res)["lifecycle_violations"]
+    assert isinstance(lv_json, list)
+    assert len(lv_json) == 2
+
+    # Account config rejects opened > closed.
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        "[accounts.checking]\n"
+        'kind = "checking"\n'
+        "opened = 2026-02-01\n"
+        "closed = 2026-01-01\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="cannot be after closed"):
+        load_config(tmp_path)
+
+
+def test_beancount_emits_close_directive_after_closed_date(tmp_path: Path) -> None:
+    init_project(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'beancount = "Assets:Bank:Checking"\n'
+        "opened = 2026-01-01\n"
+        "closed = 2026-01-25\n"
+        'opening = { date = 2026-01-01, amount = "10.00" }\n'
+        "\n"
+        "[categories]\n"
+        'expenses = { type = "expense", beancount = "Expenses:General" }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "rules.toml").write_text(
+        "[[rule]]\n"
+        'id = "exp"\n'
+        'contains = { description = "Final" }\n'
+        'set = { category = "expenses" }\n',
+        encoding="utf-8",
+    )
+    jan = tmp_path / "jan.ofx"
+    jan.write_text(
+        _ofx_bank(
+            "20260101",
+            "20260201",
+            (
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260120</DTPOSTED>"
+                "<TRNAMT>-10.00</TRNAMT><FITID>final-1</FITID>"
+                "<NAME>Final</NAME></STMTTRN>"
+            ),
+            bal_amt="0.00",
+            bal_dt="20260125",
+        ),
+        encoding="utf-8",
+    )
+    import_file(tmp_path, jan, scope="bank")
+
+    res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert res.ok
+    ledger = render_beancount(res, validate=True)
+    assert "2026-01-26 balance Assets:Bank:Checking  0 USD" in ledger
+    assert "2026-01-26 close Assets:Bank:Checking" in ledger
+    assert ledger.index("2026-01-26 balance") < ledger.index("2026-01-26 close")
+
+
+@pytest.mark.parametrize(
+    ("coverage_toml", "match"),
+    [
+        ('cadence = "monthly", opened = 2026-01-01', "unknown key"),
+        ('cadence = "monthly"', "required when account has no opening date"),
+        ('cadence = "monthly", start = 2026-01-01, lag_days = -1', "non-negative"),
+        ('cadence = "monthly_cycle", start = 2026-01-01', "cycle_end_day"),
+        (
+            'cadence = "monthly", start = 2026-01-01, tolerance_days = 2',
+            "only valid for monthly_cycle",
+        ),
+        ('cadence = "irregular", start = 2026-01-01', "periods"),
+    ],
+)
+def test_coverage_config_validation(
+    tmp_path: Path, coverage_toml: str, match: str
+) -> None:
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        "[accounts.checking]\n"
+        'kind = "checking"\n'
+        f"coverage = {{ {coverage_toml} }}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path)

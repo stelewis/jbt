@@ -13,6 +13,7 @@ from jbt.app.config import (
     DEFAULT_OPENING_CATEGORY,
     DEFAULT_RESULT_CATEGORY,
     DEFAULT_TRANSFER_CATEGORY,
+    AccountKind,
 )
 from jbt.app.extract import balance_within_horizon
 from jbt.domain.errors import ArithmeticDomainError, NumericLimitError
@@ -237,6 +238,10 @@ def _render_leg(
     return [f"  {cat_path}  {format_decimal(leg.amount)} {sym}"], None
 
 
+_BEFORE_EVENTS = -1
+_AFTER_EVENTS = 1_000_000
+
+
 def _directive_blocks(
     result: BuildResult,
     used_accounts: set[str],
@@ -263,7 +268,7 @@ def _directive_blocks(
         blocks.append(
             (
                 bal_date,
-                -1,
+                _BEFORE_EVENTS,
                 f"bal:{path}:{sym}",
                 [f"{bal_date.isoformat()} balance {path}  {amt} {sym}"],
             )
@@ -279,10 +284,34 @@ def _directive_blocks(
         blocks.append(
             (
                 price.when,
-                -1,
+                _BEFORE_EVENTS,
                 f"price:{sym}:{quote}",
                 [f"{price.when.isoformat()} price {sym}  {rate} {quote}"],
             )
+        )
+
+    for acc in result.config.accounts:
+        if acc.closed is None or acc.closed > result.as_of:
+            continue
+        close_date = acc.closed + timedelta(days=1)
+        candidate_commodities = list(acc.all_currencies)
+        if acc.kind == AccountKind.BROKERAGE:
+            candidate_commodities.extend(inst.key for inst in result.config.instruments)
+        closed_paths = sorted(
+            {
+                path
+                for comm in candidate_commodities
+                if (path := _account_path(result, acc.key, comm)) in used_accounts
+            }
+        )
+        blocks.extend(
+            (
+                close_date,
+                _AFTER_EVENTS,
+                f"close:{path}",
+                [f"{close_date.isoformat()} close {path}"],
+            )
+            for path in closed_paths
         )
     return blocks
 

@@ -1,4 +1,4 @@
-"""Check outcomes shared by the independent source and model equations."""
+"""Check outcomes shared by model, coverage, and lifecycle checks."""
 
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -28,7 +28,6 @@ class Measurement(StrEnum):
 class CheckKind(StrEnum):
     """Independent check selectors; running a stage does not imply a pass."""
 
-    SOURCE = "source_reconciliation"
     MODEL = "model_reconciliation"
     OCCURRENCE = "occurrence_accounting"
     CLASSIFICATION = "classification"

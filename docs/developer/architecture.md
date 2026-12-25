@@ -10,7 +10,7 @@ Dependencies point strictly inward with zero cycles: `domain/` <- `observations/
 | --- | --- |
 | `domain/` | Exact bounded decimal/rational arithmetic and formatting, civil time, identity primitives, inventory/action/rule types |
 | `observations/` and `importers/` (`extraction.py`) | Typed importer-independent observation model, source adapter protocol, and format adapters (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`); adapters parse into typed `Extraction` records without classifying or booking |
-| `model/` (`model/booking/`) and `checks/` | Identity resolution/merge, standing rules, economic ordering, individual lots (FIFO/LIFO/specific-ID), average-cost pools, transfers, corporate actions, and source/model balance and coverage checks; pure Python, zero I/O |
+| `model/` (`model/booking/`) and `checks/` | Identity resolution/merge, standing rules, economic ordering, individual lots (FIFO/LIFO/specific-ID), average-cost pools, transfers, corporate actions, and model balance, lifecycle, and coverage checks; pure Python, zero I/O |
 | `sinks/` | Direct Beancount rendering and validation (`sinks/beancount.py`) and 8-table analytical Parquet export (`sinks/parquet.py`) |
 | `app/` | Single-format TOML config (`config.py`), content-addressed vault and atomic I/O (`vault.py`), guarded corrections (`corrections.py`), guarded cash-transfer links (`transfers.py`), manual transactions (`manual.py`), observation extraction (`extract.py`), automatic balance reconciliation (`reconcile.py`), build orchestration (`build.py`), workspace workflows (`workflows.py`), terminal/JSON formatters (`formatters.py`), and thin `click` CLI (`cli.py`) |
 
@@ -18,13 +18,13 @@ Dependencies point strictly inward with zero cycles: `domain/` <- `observations/
 
 ```text
 vault/<sha256> + sources.json + jbt.toml + rules.toml + manual.toml + corrections.json + transfers.json
-  -> extract                     (importers -> observations -> Movement / ObservedBalance / ObservedPrice)
-  -> model.merge.merge           (deduplicate keyed feeds; preserve keyless occurrences)
+  -> extract                     (importers -> observations -> Movement / SourceRevision / Claim / ObservedBalance / ObservedPrice)
+  -> model.merge.merge           (deduplicate keyed feeds; apply source revisions; block keyless/cross-scope overlaps)
   -> model.enrichment.enrich     (evaluate rules.toml in declared order)
-  -> app.corrections.apply       (apply guarded corrections.json & splits; flag stale targets)
-  -> app.transfers.apply         (apply guarded conserving transfers.json; flag stale links)
+  -> app.corrections.apply       (apply guarded corrections.json & splits; flag stale/retracted targets)
+  -> app.transfers.apply         (apply guarded conserving transfers.json; flag stale/retracted links)
   -> model.booking.engine.book   (proven economic order, lots/pools, corporate actions)
-  -> app.reconcile               (automatic balance checks: ok / fail / unverified)
+  -> app.reconcile + checks.coverage (automatic balance checks + statement coverage-window checks)
   -> BuildResult                 (single typed in-process result)
        |-> sinks.beancount       (out/ledger.beancount, validated with Beancount)
        |-> sinks.parquet         (out/tables/*.parquet, atomic swap)
@@ -36,7 +36,7 @@ vault/<sha256> + sources.json + jbt.toml + rules.toml + manual.toml + correction
 - **Occurrence vs. economic identity.** Keyed feeds (OFX `FITID`, IBKR `tradeID`) deduplicate across overlapping downloads; keyless CSVs (Fidelity, Vanguard) retain source-occurrence identity so identical purchases never silently collapse.
 - **Exact arithmetic.** All quantities, prices, costs, and proceeds use `ExactDecimal` / `BoundedRational`—never binary floats.
 - **Book once, project outward.** `model/booking/` performs all lot selection, average-cost pooling, fee allocation, and corporate-action transformations. Beancount renders already-booked weights and fails explicitly on unrepresentable shapes (uncategorized legs, pooled inventory, unknown basis, or non-terminating unit costs).
-- **Explicit reconciliation status.** Accounts with balance assertions report `ok` or `fail` (with exact expected, observed, and difference). Accounts whose sources supply no balance assertions (such as Fidelity activity CSVs) explicitly report `unverified`.
+- **Explicit reconciliation and coverage status.** Accounts with balance assertions report `ok` or `fail` (with exact expected, observed, and difference); accounts without balance assertions report `unverified`. Accounts with a declared `coverage` schedule block publication when a due period is missing or gapped; partial activity CSVs never satisfy coverage.
 - **Safe local custody.** Concurrent writes serialize on `.jbt.lock`, and `out/` is replaced atomically so a crash never exposes a mixed ledger/Parquet generation.
 
 ## Analytical Parquet tables

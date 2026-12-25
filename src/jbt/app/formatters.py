@@ -8,12 +8,15 @@ import click
 
 from jbt.app.reconcile import ReconciliationResult, ReconciliationStatus
 from jbt.app.workflows import find_event
+from jbt.checks.results import CheckStatus
 from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import LegKind
 from jbt.model.booking.policy import Pool
 
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
+    from jbt.app.extract import UnboundSection, UnsupportedItem
+    from jbt.checks.coverage import CoverageOutcome, LifecycleViolation
     from jbt.model.events import Event
 
 
@@ -30,12 +33,51 @@ def _recon_badge(recon: ReconciliationResult | None, *, styled: bool = False) ->
     return click.style(text, fg="red", bold=True) if styled else text
 
 
+def _format_coverage_failure(item: CoverageOutcome) -> str:
+    period = f"{item.period.start.isoformat()}..{item.period.end.isoformat()}"
+    if item.gaps:
+        gap_text = ", ".join(
+            f"{gap.start.isoformat()}..{gap.end.isoformat()}" for gap in item.gaps
+        )
+        return (
+            f"  {item.account.value} ({period}): {item.reason.value} [gaps: {gap_text}]"
+        )
+    if item.matching_statements is not None:
+        return (
+            f"  {item.account.value} ({period}): {item.reason.value} "
+            f"[matching_statements={item.matching_statements}]"
+        )
+    return f"  {item.account.value} ({period}): {item.reason.value}"
+
+
+def _format_lifecycle_violation(item: LifecycleViolation) -> str:
+    when = item.when.isoformat() if item.when is not None else "unknown_date"
+    return (
+        f"  {item.account.value} ({item.identity.value}): "
+        f"date {when} outside declared opened/closed interval"
+    )
+
+
 def _blocking_findings(result: BuildResult) -> tuple[str, ...]:
     return tuple(
         f"{f.code.value} ({f.scope.value})"
         for f in result.book.resolution.findings
         if f.blocking
     )
+
+
+def _append_sections(
+    lines: list[str],
+    sections: tuple[tuple[str, list[str]], ...],
+    *,
+    blank_before: bool,
+) -> None:
+    for header, rows in sections:
+        if rows:
+            if blank_before:
+                lines.append("")
+            lines.append(header)
+            lines.extend(rows)
 
 
 def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
@@ -61,7 +103,6 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
             badge = _recon_badge(recon_by_key.get(key), styled=styled)
             lines.append(f"  {acc.name:<20} {'0':>12} {acc.currency:<6} {badge}")
 
-    blocking_findings = _blocking_findings(result)
     lines.append("")
     lines.append(
         f"Events: {len(result.book.resolution.events)}  |  "
@@ -70,70 +111,159 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
         f"Stale fixes: {len(result.stale_corrections)}  |  "
         f"Stale transfers: {len(result.stale_transfers)}"
     )
-    if result.stale_corrections:
-        lines.extend(["", "Stale corrections:"])
+    _append_sections(
+        lines,
+        (
+            (
+                "Stale corrections:",
+                [
+                    f"  {stale.correction_id} ({stale.txn_id}): {stale.reason}"
+                    for stale in result.stale_corrections
+                ],
+            ),
+            (
+                "Stale transfers:",
+                [
+                    f"  {stale.transfer_id}: {stale.reason}"
+                    for stale in result.stale_transfers
+                ],
+            ),
+            (
+                "Unsupported source items:",
+                [
+                    f"  {item.source_ref} ({item.locator}): "
+                    f"{item.family} - {item.reason}"
+                    for item in result.unsupported
+                ],
+            ),
+            (
+                "Unbound source sections:",
+                [
+                    f"  {item.source_ref} ({item.section_id}, "
+                    f"account={item.provider_account or '?'}): "
+                    "re-import with --bind SECTION=ACCOUNT or SECTION=ignore"
+                    for item in result.unbound_sections
+                ],
+            ),
+            (
+                "Coverage gaps:",
+                [
+                    _format_coverage_failure(item)
+                    for item in result.coverage
+                    if item.status == CheckStatus.FAIL
+                ],
+            ),
+            (
+                "Lifecycle violations:",
+                [
+                    _format_lifecycle_violation(item)
+                    for item in result.lifecycle_violations
+                ],
+            ),
+            (
+                "Blocking findings:",
+                [f"  {finding}" for finding in _blocking_findings(result)],
+            ),
+        ),
+        blank_before=True,
+    )
+    if not result.as_of_explicit and any(
+        acc.coverage is not None for acc in result.config.accounts
+    ):
         lines.extend(
-            f"  {stale.correction_id} ({stale.txn_id}): {stale.reason}"
-            for stale in result.stale_corrections
+            [
+                "",
+                (
+                    "Note: --as-of not set; coverage evaluated through latest data "
+                    f"date {result.as_of.isoformat()}. Pass --as-of YYYY-MM-DD to "
+                    "check trailing missing statements."
+                ),
+            ]
         )
-    if result.stale_transfers:
-        lines.extend(["", "Stale transfers:"])
-        lines.extend(
-            f"  {stale.transfer_id}: {stale.reason}" for stale in result.stale_transfers
-        )
-    if result.unsupported:
-        lines.extend(["", "Unsupported source items:"])
-        lines.extend(
-            f"  {item.source_ref} ({item.locator}): {item.family} - {item.reason}"
-            for item in result.unsupported
-        )
-    if blocking_findings:
-        lines.extend(["", "Blocking findings:"])
-        lines.extend(f"  {finding}" for finding in blocking_findings)
     return "\n".join(lines)
+
+
+def _format_uncategorized(events: tuple[Event, ...]) -> list[str]:
+    if not events:
+        return []
+    lines = [f"Uncategorized transactions ({len(events)}):"]
+    for event in events:
+        pos = next(
+            (leg for leg in event.legs if leg.kind == LegKind.POSITION),
+            event.legs[0],
+        )
+        desc = event.narration or event.description or ""
+        acc = pos.account.value if pos.account else "?"
+        amt = format_decimal(pos.amount)
+        lines.append(
+            f"  {event.identity.value}  {event.when.isoformat()}  "
+            f"{acc:<12} {amt:>10} {pos.commodity.value:<4}  {desc}"
+        )
+    return lines
 
 
 def format_review(result: BuildResult) -> str:
     """Render all items needing review, correction, or resolution."""
     lines: list[str] = []
-    if result.stale_corrections:
-        lines.append("Stale corrections:")
-        lines.extend(
-            f"  {stale.correction_id}  {stale.txn_id}  {stale.reason}"
-            for stale in result.stale_corrections
-        )
-    if result.stale_transfers:
-        lines.append("Stale transfers:")
-        lines.extend(
-            f"  {stale.transfer_id}  {stale.reason}" for stale in result.stale_transfers
-        )
-    if result.unsupported:
-        lines.append("Unsupported source items:")
-        lines.extend(
-            f"  {item.source_ref}  {item.locator}  {item.family}: {item.reason}"
-            for item in result.unsupported
-        )
-    blocking_findings = _blocking_findings(result)
-    if blocking_findings:
-        lines.append("Blocking findings:")
-        lines.extend(f"  {finding}" for finding in blocking_findings)
-    if result.blocked:
-        lines.append("Blocked events:")
-        lines.extend(f"  {det.identity.value}" for det in result.blocked)
-    if result.uncategorized:
-        lines.append(f"Uncategorized transactions ({len(result.uncategorized)}):")
-        for event in result.uncategorized:
-            pos = next(
-                (leg for leg in event.legs if leg.kind == LegKind.POSITION),
-                event.legs[0],
-            )
-            desc = event.narration or event.description or ""
-            acc = pos.account.value if pos.account else "?"
-            amt = format_decimal(pos.amount)
-            lines.append(
-                f"  {event.identity.value}  {event.when.isoformat()}  "
-                f"{acc:<12} {amt:>10} {pos.commodity.value:<4}  {desc}"
-            )
+    _append_sections(
+        lines,
+        (
+            (
+                "Stale corrections:",
+                [
+                    f"  {stale.correction_id}  {stale.txn_id}  {stale.reason}"
+                    for stale in result.stale_corrections
+                ],
+            ),
+            (
+                "Stale transfers:",
+                [
+                    f"  {stale.transfer_id}  {stale.reason}"
+                    for stale in result.stale_transfers
+                ],
+            ),
+            (
+                "Unsupported source items:",
+                [
+                    f"  {item.source_ref}  {item.locator}  {item.family}: {item.reason}"
+                    for item in result.unsupported
+                ],
+            ),
+            (
+                "Unbound source sections:",
+                [
+                    f"  {item.source_ref}  {item.section_id}  "
+                    f"account={item.provider_account or '?'}"
+                    for item in result.unbound_sections
+                ],
+            ),
+            (
+                "Coverage gaps:",
+                [
+                    _format_coverage_failure(item)
+                    for item in result.coverage
+                    if item.status == CheckStatus.FAIL
+                ],
+            ),
+            (
+                "Lifecycle violations:",
+                [
+                    _format_lifecycle_violation(item)
+                    for item in result.lifecycle_violations
+                ],
+            ),
+            (
+                "Blocking findings:",
+                [f"  {finding}" for finding in _blocking_findings(result)],
+            ),
+            (
+                "Blocked events:",
+                [f"  {det.identity.value}" for det in result.blocked],
+            ),
+        ),
+        blank_before=False,
+    )
+    lines.extend(_format_uncategorized(result.uncategorized))
     if not lines:
         return "All clear: no uncategorized, blocked, or stale items."
     return "\n".join(lines)
@@ -220,6 +350,67 @@ def format_show(result: BuildResult, txn_id: str) -> str:
     return "\n".join(lines)
 
 
+def _serialize_unsupported(
+    items: tuple[UnsupportedItem, ...],
+) -> list[dict[str, str]]:
+    return [
+        {
+            "source_ref": u.source_ref,
+            "locator": u.locator,
+            "family": u.family,
+            "reason": u.reason,
+        }
+        for u in items
+    ]
+
+
+def _serialize_unbound(
+    items: tuple[UnboundSection, ...],
+) -> list[dict[str, str | None]]:
+    return [
+        {
+            "source_ref": u.source_ref,
+            "section_id": u.section_id,
+            "provider_account": u.provider_account,
+        }
+        for u in items
+    ]
+
+
+def _serialize_coverage(
+    item: CoverageOutcome, *, include_status: bool
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "account": item.account.value,
+        "basis": item.basis.value,
+        "start": item.period.start.isoformat(),
+        "end": item.period.end.isoformat(),
+    }
+    if include_status:
+        payload["status"] = item.status.value
+    payload["reason"] = item.reason.value
+    payload["gaps"] = [
+        {"start": gap.start.isoformat(), "end": gap.end.isoformat()}
+        for gap in item.gaps
+    ]
+    payload["matching_statements"] = item.matching_statements
+    return payload
+
+
+def _serialize_lifecycle(
+    items: tuple[LifecycleViolation, ...],
+) -> list[dict[str, str | None]]:
+    return [
+        {
+            "account": item.account.value,
+            "txn_id": item.identity.value,
+            "when": item.when.isoformat() if item.when is not None else None,
+            "status": item.status.value,
+        }
+        for item in items
+    ]
+
+
 def build_json(result: BuildResult) -> dict[str, object]:
     """Serialize BuildResult into a machine-readable JSON object."""
     return {
@@ -251,15 +442,12 @@ def build_json(result: BuildResult) -> dict[str, object]:
         "stale_transfers": [
             {"id": s.transfer_id, "reason": s.reason} for s in result.stale_transfers
         ],
-        "unsupported": [
-            {
-                "source_ref": u.source_ref,
-                "locator": u.locator,
-                "family": u.family,
-                "reason": u.reason,
-            }
-            for u in result.unsupported
+        "unsupported": _serialize_unsupported(result.unsupported),
+        "unbound_sections": _serialize_unbound(result.unbound_sections),
+        "coverage": [
+            _serialize_coverage(c, include_status=True) for c in result.coverage
         ],
+        "lifecycle_violations": _serialize_lifecycle(result.lifecycle_violations),
         "blocking_findings": list(_blocking_findings(result)),
     }
 
@@ -271,14 +459,13 @@ def review_json(result: BuildResult) -> dict[str, object]:
         "blocked": [d.identity.value for d in result.blocked],
         "stale_corrections": [s.correction_id for s in result.stale_corrections],
         "stale_transfers": [s.transfer_id for s in result.stale_transfers],
-        "unsupported": [
-            {
-                "source_ref": u.source_ref,
-                "locator": u.locator,
-                "family": u.family,
-                "reason": u.reason,
-            }
-            for u in result.unsupported
+        "unsupported": _serialize_unsupported(result.unsupported),
+        "unbound_sections": _serialize_unbound(result.unbound_sections),
+        "coverage_failures": [
+            _serialize_coverage(c, include_status=False)
+            for c in result.coverage
+            if c.status == CheckStatus.FAIL
         ],
+        "lifecycle_violations": _serialize_lifecycle(result.lifecycle_violations),
         "blocking_findings": list(_blocking_findings(result)),
     }

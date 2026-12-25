@@ -19,16 +19,11 @@ Before implementing a processor, select small conformance examples covering its 
 
 A slice exits when its processor produces those expected results, with representative integration proof through the affected boundaries. Test transformations directly; do not publish or replay every fixture merely to assert financial meaning. Reuse conformance fixtures as independently calculated expectations, not self-generated snapshots. Representation proof does not certify an unimplemented processor; unsupported families must fail explicitly.
 
-## 2. Complete ingestion and the correction workflow
+## 2. Complete ingestion and the correction workflow — Completed
 
-Core local custody, ingestion, rules, guarded corrections, conserving splits, guarded internal cash-transfer linking (`transfers.json`), manual transactions (`manual.toml`), transaction inspection (`show`), balance reconciliation, and dual sinks are in place: Git-tracked `jbt.toml`, `rules.toml`, and `manual.toml`, immutable SHA-256 verified `vault/<sha256>` with `sources.json`, append-only expected-facts guarded `corrections.json` and `transfers.json`, the `init`/`import`/`build`/`review`/`show`/`fix`/`link`/`add` CLI workflow, automatic balance reconciliation (`ok` / `fail` / `unverified`), and atomic `out/` publication to Beancount and 8 DuckDB-ready Parquet tables.
+Local custody, format ingestion, ordered rules, expected-facts guarded corrections and splits, guarded conserving cash transfers, manual entries, transaction inspection (`show`), source-stated revisions (`replace`/`delete`), keyless and cross-scope overlap blocking, unbound-section checks, automatic balance reconciliation (`ok` / `fail` / `unverified`), blocking statement coverage checks (`coverage` in `jbt.toml` evaluated against `--as-of`), and atomic publication to Beancount and 8 DuckDB-ready Parquet tables are implemented. Multi-feed overlapping-source authority and manual statement replacement remain in the [deferred-scope register](../developer/deferred-scope.md).
 
-Remaining near-term items in this slice:
-
-- Add statement coverage-window checks over declared account expectation horizons and `as_of` dates.
-- Expand overlapping-source authority, revision handling, and multi-account statement bindings as real provider feeds require them.
-
-**Exit:** repeated evidence does not duplicate events; distinct identical purchases remain distinct; revised sources and changed correction targets produce explicit stale-correction review; coverage checks evaluate against the declared horizon; users can fix any output through its transaction ID without editing generated files.
+**Exit (met):** repeated evidence does not duplicate events; distinct identical purchases remain distinct; revised sources and changed or retracted correction targets produce explicit stale-correction review; coverage checks evaluate against the declared horizon; users can fix any output through its transaction ID without editing generated files.
 
 ## 3. Implement inventory and corporate actions
 

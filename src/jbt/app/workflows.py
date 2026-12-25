@@ -18,6 +18,7 @@ from jbt.app.config import (
 from jbt.app.corrections import (
     CORRECTIONS_FILENAME,
     Correction,
+    CorrectionError,
     SplitItem,
     append_correction,
     load_corrections,
@@ -55,6 +56,7 @@ from jbt.app.vault import (
     write_text_atomic,
 )
 from jbt.domain.inventory import MeasurementKind
+from jbt.domain.quantity import EventState
 from jbt.observations.model import BalanceAssertion, Transaction
 from jbt.sinks.beancount import render_beancount
 from jbt.sinks.parquet import render_parquet_tables
@@ -303,6 +305,9 @@ def fix_transaction(
             message = f"unknown category {category!r}; declare it in {CONFIG_FILENAME}"
             raise ConfigError(message)
         target = find_event(result, txn_id)
+        if target.state == EventState.RETRACTED:
+            message = f"cannot fix retracted transaction {target.identity.value}"
+            raise CorrectionError(message)
         if splits:
             for sp in splits:
                 if sp.category not in known_cats:

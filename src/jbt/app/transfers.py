@@ -10,7 +10,7 @@ from jbt.app.config import DEFAULT_TRANSFER_CATEGORY, decl_record_id
 from jbt.app.corrections import ExpectedFacts, snapshot_expected
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
-from jbt.domain.quantity import LegKind
+from jbt.domain.quantity import EventState, LegKind
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -160,6 +160,9 @@ def validate_transfer_pair(
     cost_instruments: frozenset[str] = frozenset(),
 ) -> None:
     """Validate that two events form a conserving non-cost internal transfer."""
+    if EventState.RETRACTED in {out_event.state, in_event.state}:
+        message = "cannot link a retracted transaction as a transfer"
+        raise TransferError(message)
     if out_event.identity == in_event.identity:
         message = "cannot link a transaction to itself"
         raise TransferError(message)
@@ -228,6 +231,13 @@ def apply_transfers(
         in_event = by_id.get(link.incoming_txn_id)
         if out_event is None or in_event is None:
             stale.append(StaleTransfer(link.id, "linked transaction no longer exists"))
+            continue
+        if EventState.RETRACTED in {out_event.state, in_event.state}:
+            stale.append(
+                StaleTransfer(
+                    link.id, "linked transaction was retracted by a source revision"
+                )
+            )
             continue
         if (
             snapshot_expected(out_event) != link.expected_outgoing

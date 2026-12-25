@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import tomllib
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from jbt.checks.coverage import Cadence, ExpectedPeriod, Period
 from jbt.domain.assignments import (
     EventReviewAssignment,
     EventTagsAssignment,
@@ -103,6 +104,18 @@ class OpeningLotConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageConfig:
+    """Statement coverage expectation schedule for one account."""
+
+    cadence: Cadence
+    start: date
+    lag_days: int
+    cycle_end_day: int | None
+    tolerance_days: int
+    periods: tuple[ExpectedPeriod, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AccountConfig:
     """One financial account declared in jbt.toml."""
 
@@ -113,7 +126,10 @@ class AccountConfig:
     basis: AccountBasis
     timezone: str
     beancount: str | None = None
+    opened: date | None = None
+    closed: date | None = None
     opening: OpeningConfig | None = None
+    coverage: CoverageConfig | None = None
     cash_currencies: tuple[str, ...] = ()
     opening_lots: tuple[OpeningLotConfig, ...] = ()
     beancount_holdings: dict[str, str] | None = None
@@ -328,6 +344,140 @@ def _parse_opening_lots(raw: object, location: str) -> tuple[OpeningLotConfig, .
     return tuple(lots)
 
 
+def _parse_non_negative_int(raw: object, location: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        message = f"{location}: expected non-negative integer"
+        raise ConfigError(message)
+    return raw
+
+
+_COVERAGE_KEYS = frozenset(
+    {
+        "cadence",
+        "start",
+        "lag_days",
+        "cycle_end_day",
+        "tolerance_days",
+        "periods",
+    }
+)
+
+
+def _parse_coverage_periods(
+    raw: object, location: str, *, lag_days: int
+) -> tuple[ExpectedPeriod, ...]:
+    if not isinstance(raw, list) or not raw:
+        message = f"{location}: expected non-empty list of tables"
+        raise ConfigError(message)
+    periods: list[ExpectedPeriod] = []
+    for idx, item in enumerate(raw):
+        ploc = f"{location}[{idx}]"
+        if not isinstance(item, dict):
+            message = f"{ploc}: expected table"
+            raise ConfigError(message)
+        unknown = set(item) - {"start", "end", "due"}
+        if unknown:
+            message = f"{ploc}: unknown key(s): {', '.join(sorted(unknown))}"
+            raise ConfigError(message)
+        start = parse_date(item.get("start"), f"{ploc}.start")
+        end = parse_date(item.get("end"), f"{ploc}.end")
+        try:
+            period = Period(start, end)
+        except ValueError:
+            message = f"{ploc}: start ({start}) must be before end ({end})"
+            raise ConfigError(message) from None
+        due = (
+            parse_date(item["due"], f"{ploc}.due")
+            if "due" in item
+            else end - timedelta(days=1) + timedelta(days=lag_days)
+        )
+        periods.append(ExpectedPeriod(period, due))
+    return tuple(periods)
+
+
+_MAX_CYCLE_DAY = 31
+
+
+def _parse_cycle_options(
+    raw: Mapping[str, object], cadence: Cadence, location: str
+) -> tuple[int | None, int]:
+    if cadence != Cadence.MONTHLY_CYCLE:
+        for key in ("cycle_end_day", "tolerance_days"):
+            if key in raw:
+                message = f"{location}.{key}: only valid for monthly_cycle cadence"
+                raise ConfigError(message)
+        return None, 0
+    if "cycle_end_day" not in raw:
+        message = f"{location}.cycle_end_day: required for monthly_cycle cadence (1-31)"
+        raise ConfigError(message)
+    day = raw["cycle_end_day"]
+    if (
+        isinstance(day, bool)
+        or not isinstance(day, int)
+        or not 1 <= day <= _MAX_CYCLE_DAY
+    ):
+        message = f"{location}.cycle_end_day: expected integer 1..{_MAX_CYCLE_DAY}"
+        raise ConfigError(message)
+    tolerance_days = (
+        _parse_non_negative_int(raw["tolerance_days"], f"{location}.tolerance_days")
+        if "tolerance_days" in raw
+        else 0
+    )
+    return day, tolerance_days
+
+
+def _parse_coverage(
+    raw: object, location: str, *, opening: OpeningConfig | None
+) -> CoverageConfig:
+    if not isinstance(raw, dict):
+        message = f"{location}: expected table"
+        raise ConfigError(message)
+    unknown = set(raw) - _COVERAGE_KEYS
+    if unknown:
+        message = f"{location}: unknown key(s): {', '.join(sorted(unknown))}"
+        raise ConfigError(message)
+    cadence_raw = _require_str(raw, "cadence", location)
+    try:
+        cadence = Cadence(cadence_raw)
+    except ValueError:
+        message = f"{location}.cadence: unsupported cadence {cadence_raw!r}"
+        raise ConfigError(message) from None
+    if "start" in raw:
+        start = parse_date(raw["start"], f"{location}.start")
+    elif opening is not None:
+        start = opening.when
+    else:
+        message = f"{location}.start: required when account has no opening date"
+        raise ConfigError(message)
+    lag_days = (
+        _parse_non_negative_int(raw["lag_days"], f"{location}.lag_days")
+        if "lag_days" in raw
+        else 0
+    )
+
+    cycle_end_day, tolerance_days = _parse_cycle_options(raw, cadence, location)
+    periods: tuple[ExpectedPeriod, ...] = ()
+    if cadence == Cadence.IRREGULAR:
+        if "periods" not in raw:
+            message = f"{location}.periods: required for irregular cadence"
+            raise ConfigError(message)
+        periods = _parse_coverage_periods(
+            raw["periods"], f"{location}.periods", lag_days=lag_days
+        )
+    elif "periods" in raw:
+        message = f"{location}.periods: only valid for irregular cadence"
+        raise ConfigError(message)
+
+    return CoverageConfig(
+        cadence=cadence,
+        start=start,
+        lag_days=lag_days,
+        cycle_end_day=cycle_end_day,
+        tolerance_days=tolerance_days,
+        periods=periods,
+    )
+
+
 def _parse_account(
     key: str, body: object, *, default_currency: str, default_tz: str
 ) -> AccountConfig:
@@ -357,8 +507,18 @@ def _parse_account(
     currency = _optional_str(body, "currency", loc, default=default_currency)
     timezone = _optional_str(body, "timezone", loc, default=default_tz)
     beancount = _nullable_str(body, "beancount", loc)
+    opened = parse_date(body["opened"], f"{loc}.opened") if "opened" in body else None
+    closed = parse_date(body["closed"], f"{loc}.closed") if "closed" in body else None
+    if opened is not None and closed is not None and opened > closed:
+        message = f"{loc}: opened ({opened}) cannot be after closed ({closed})"
+        raise ConfigError(message)
     opening = (
         _parse_opening(body["opening"], f"{loc}.opening") if "opening" in body else None
+    )
+    coverage = (
+        _parse_coverage(body["coverage"], f"{loc}.coverage", opening=opening)
+        if "coverage" in body
+        else None
     )
     extra_currencies = body.get("cash_currencies", [])
     if not isinstance(extra_currencies, list) or not all(
@@ -385,7 +545,10 @@ def _parse_account(
         basis=basis,
         timezone=timezone,
         beancount=beancount,
+        opened=opened,
+        closed=closed,
         opening=opening,
+        coverage=coverage,
         cash_currencies=tuple(c.strip() for c in extra_currencies),
         opening_lots=opening_lots,
         beancount_holdings=bc_holdings,

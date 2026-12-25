@@ -32,6 +32,7 @@ kind = "checking"
 currency = "USD"
 beancount = "Assets:Bank:Checking"
 opening = { date = 2026-01-01, from_source = "prior" }
+coverage = { cadence = "monthly", lag_days = 5 }
 
 [accounts.card]
 name = "Card"
@@ -39,6 +40,8 @@ kind = "card"
 currency = "USD"
 beancount = "Liabilities:Card"
 opening = { date = 2026-01-01, from_source = "prior" }
+# For billing-cycle cards, use:
+# coverage = { cadence = "monthly_cycle", start = 2026-01-16, cycle_end_day = 15, tolerance_days = 2, lag_days = 5 }
 
 [categories]
 income = { type = "income", beancount = "Income:General" }
@@ -76,7 +79,7 @@ For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
 jbt build --root "$ROOT" --as-of 2026-01-31 --beancount
 ```
 
-`jbt build` deterministically replays all sources, rules, and corrections, automatically reconciles every account against its latest source balance assertion (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points), and atomically writes:
+`jbt build` deterministically replays all sources, rules, and corrections, and reconciles every account against its latest source balance assertion (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). Any account with a `coverage` schedule (`monthly`, `quarterly`, `annual`, `monthly_cycle`, or `irregular`) is checked through `--as-of`, blocking publication if a due period is missing or gapped. On a clean build, `jbt` atomically writes:
 
 - `out/ledger.beancount` — validated with Beancount at zero tolerance, with `txn_id` metadata on every transaction
 - `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, and `prices`

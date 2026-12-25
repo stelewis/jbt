@@ -10,7 +10,7 @@ from jbt.app.config import ConfigError, decl_record_id, parse_decimal
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
 from jbt.domain.numbers import ExactDecimal, format_decimal
-from jbt.domain.quantity import LegKind, total
+from jbt.domain.quantity import EventState, LegKind, total
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -322,6 +322,15 @@ def apply_corrections(
                     correction.id,
                     correction.txn_id,
                     "target transaction no longer exists",
+                )
+            )
+            continue
+        if event.state == EventState.RETRACTED:
+            stale.append(
+                StaleCorrection(
+                    correction.id,
+                    correction.txn_id,
+                    "target transaction was retracted by a source revision",
                 )
             )
             continue

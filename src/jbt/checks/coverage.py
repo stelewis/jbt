@@ -27,6 +27,16 @@ class Cadence(StrEnum):
     MONTHLY_CYCLE = "monthly_cycle"
 
 
+class CoverageReason(StrEnum):
+    """Closed vocabulary of coverage evaluation outcomes."""
+
+    INTERVAL_UNION = "interval_union"
+    CYCLE = "cycle"
+    CYCLE_COUNT = "cycle_count"
+    CYCLE_FRAGMENT = "cycle_fragment"
+    CYCLE_OVERLAP = "cycle_overlap"
+
+
 _MONTHS = {Cadence.MONTHLY: 1, Cadence.QUARTERLY: 3, Cadence.ANNUAL: 12}
 
 
@@ -162,6 +172,43 @@ def _wire(periods: tuple[Period, ...]) -> list[dict[str, str]]:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageOutcome:
+    """One evaluated due coverage period."""
+
+    account: SemanticKey
+    declaration: SemanticKey
+    basis: SemanticKey
+    period: Period
+    status: CheckStatus
+    reason: CoverageReason
+    gaps: tuple[Period, ...]
+    matching_statements: int | None
+
+    def to_check(self) -> Check:
+        """Project this typed outcome into the generic Check wire shape."""
+        return Check(
+            SemanticKey(
+                f"coverage:{self.account.value}:{self.basis.value}:"
+                f"{self.period.start}:{self.period.end}:{self.declaration.value}"
+            ),
+            CheckKind.COVERAGE,
+            self.status,
+            json_text({"basis": self.basis.value, "period": _wire((self.period,))[0]}),
+            json_text(
+                {
+                    "gaps": _wire(self.gaps),
+                    "reason": self.reason.value,
+                    "matching_statements": self.matching_statements,
+                }
+            ),
+            None,
+            self.account,
+            (),
+            policies=(self.declaration,),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _Expectation:
     """One due period of one account basis."""
 
@@ -169,32 +216,29 @@ class _Expectation:
     basis: SemanticKey
     period: Period
 
-    def check(
-        self, missing: tuple[Period, ...], reason: str, matches: int | None = None
-    ) -> Check:
+    def outcome(
+        self,
+        missing: tuple[Period, ...],
+        reason: CoverageReason,
+        matches: int | None = None,
+    ) -> CoverageOutcome:
         """Pass only a gap-free period with at most one matching cycle."""
-        policy, basis, period = self.policy, self.basis, self.period
-        return Check(
-            SemanticKey(
-                f"coverage:{policy.account.value}:{basis.value}:"
-                f"{period.start}:{period.end}:{policy.declaration.value}"
-            ),
-            CheckKind.COVERAGE,
+        status = (
             CheckStatus.PASS
-            if not missing and matches in {None, 1} and reason != "cycle_overlap"
-            else CheckStatus.FAIL,
-            json_text({"basis": basis.value, "period": _wire((period,))[0]}),
-            json_text(
-                {
-                    "gaps": _wire(missing),
-                    "reason": reason,
-                    "matching_statements": matches,
-                }
-            ),
-            None,
-            policy.account,
-            (),
-            policies=(policy.declaration,),
+            if not missing
+            and matches in {None, 1}
+            and reason != CoverageReason.CYCLE_OVERLAP
+            else CheckStatus.FAIL
+        )
+        return CoverageOutcome(
+            account=self.policy.account,
+            declaration=self.policy.declaration,
+            basis=self.basis,
+            period=self.period,
+            status=status,
+            reason=reason,
+            gaps=missing,
+            matching_statements=matches,
         )
 
 
@@ -213,7 +257,7 @@ def _statement_windows(claims: tuple[Claim, ...]) -> tuple[Period, ...]:
 
 def _cycle_result(
     expectation: _Expectation, chain: Period, claims: tuple[Claim, ...]
-) -> Check:
+) -> CoverageOutcome:
     period = expectation.period
     windows = _statement_windows(claims)
     fragment = period.end < chain.end
@@ -233,22 +277,25 @@ def _cycle_result(
         if window.start < latest and window.end > chain.start
     )
     overlaps = any(left.end > right.start for left, right in pairwise(overlapping))
-    return expectation.check(
-        continuity,
-        "cycle_overlap"
+    reason = (
+        CoverageReason.CYCLE_OVERLAP
         if overlaps
-        else "cycle_fragment"
+        else CoverageReason.CYCLE_FRAGMENT
         if fragment
-        else "cycle"
+        else CoverageReason.CYCLE
         if len(candidates) == 1
-        else "cycle_count",
+        else CoverageReason.CYCLE_COUNT
+    )
+    return expectation.outcome(
+        continuity,
+        reason,
         None if fragment else len(candidates),
     )
 
 
 def _cycles(
     policy: Policy, basis: SemanticKey, claims: tuple[Claim, ...], horizon: date
-) -> tuple[Check, ...]:
+) -> tuple[CoverageOutcome, ...]:
     if policy.coverage_start is None or policy.cycle_end_day is None:
         message = "cycle_policy_required"
         raise ValueError(message)
@@ -288,11 +335,11 @@ def _vacuous_pass(
     )
 
 
-def coverage_checks(
+def evaluate_coverage(
     policies: tuple[Policy, ...], claims: tuple[Claim, ...], *, horizon: date
-) -> tuple[Check, ...]:
-    """Report each due expectation; missing evidence is an evaluable failure."""
-    results = []
+) -> tuple[CoverageOutcome, ...]:
+    """Evaluate each due expectation; missing evidence fails explicitly."""
+    results: list[CoverageOutcome] = []
     for policy in policies:
         if policy.cadence is None:
             continue
@@ -308,21 +355,54 @@ def coverage_checks(
                 continue
             covered = tuple(c.period for c in selected)
             results.extend(
-                _Expectation(policy, basis, expected.period).check(
-                    gaps(expected.period, covered), "interval_union"
+                _Expectation(policy, basis, expected.period).outcome(
+                    gaps(expected.period, covered), CoverageReason.INTERVAL_UNION
                 )
                 for expected in _calendar(policy, horizon)
             )
-    return tuple(results) or _vacuous_pass(
-        "coverage:no_due_periods", CheckKind.COVERAGE, policies
-    )
+    return tuple(results)
 
 
-def lifecycle_checks(
-    policies: tuple[Policy, ...], movements: tuple[Movement, ...]
+def coverage_checks(
+    policies: tuple[Policy, ...], claims: tuple[Claim, ...], *, horizon: date
 ) -> tuple[Check, ...]:
+    """Report each due expectation; missing evidence is an evaluable failure."""
+    outcomes = evaluate_coverage(policies, claims, horizon=horizon)
+    if not outcomes:
+        return _vacuous_pass("coverage:no_due_periods", CheckKind.COVERAGE, policies)
+    return tuple(outcome.to_check() for outcome in outcomes)
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleViolation:
+    """One movement falling outside its account's declared open interval."""
+
+    identity: SemanticKey
+    account: SemanticKey
+    when: date | None
+    status: CheckStatus
+    policies: tuple[SemanticKey, ...]
+
+    def to_check(self) -> Check:
+        """Project this violation into the generic Check wire shape."""
+        return Check(
+            SemanticKey(f"lifecycle:{self.identity.value}"),
+            CheckKind.LIFECYCLE,
+            self.status,
+            "movement within the applicable account open interval",
+            self.when.isoformat() if self.when is not None else "unknown_date",
+            None,
+            self.account,
+            (),
+            policies=self.policies,
+        )
+
+
+def evaluate_lifecycle(
+    policies: tuple[Policy, ...], movements: tuple[Movement, ...]
+) -> tuple[LifecycleViolation, ...]:
     """Never waive missing applicable policy or an out-of-lifetime movement."""
-    failures = []
+    failures: list[LifecycleViolation] = []
     for movement in movements:
         applicable = tuple(
             policy
@@ -340,19 +420,15 @@ def lifecycle_checks(
             ):
                 continue
         failures.append(
-            Check(
-                SemanticKey(f"lifecycle:{movement.identity.value}"),
-                CheckKind.LIFECYCLE,
-                CheckStatus.FAIL
-                if movement.when is not None
-                else CheckStatus.NOT_EVALUABLE,
-                "movement within the applicable account open interval",
-                movement.when.isoformat()
-                if movement.when is not None
-                else "unknown_date",
-                None,
-                movement.account,
-                (),
+            LifecycleViolation(
+                identity=movement.identity,
+                account=movement.account,
+                when=movement.when,
+                status=(
+                    CheckStatus.FAIL
+                    if movement.when is not None
+                    else CheckStatus.NOT_EVALUABLE
+                ),
                 policies=tuple(
                     policy.declaration
                     for policy in policies
@@ -360,4 +436,14 @@ def lifecycle_checks(
                 ),
             )
         )
-    return tuple(failures) or _vacuous_pass("lifecycle", CheckKind.LIFECYCLE, policies)
+    return tuple(failures)
+
+
+def lifecycle_checks(
+    policies: tuple[Policy, ...], movements: tuple[Movement, ...]
+) -> tuple[Check, ...]:
+    """Never waive missing applicable policy or an out-of-lifetime movement."""
+    violations = evaluate_lifecycle(policies, movements)
+    if not violations:
+        return _vacuous_pass("lifecycle", CheckKind.LIFECYCLE, policies)
+    return tuple(violation.to_check() for violation in violations)

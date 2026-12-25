@@ -11,6 +11,7 @@ from jbt.app.config import (
     DEFAULT_OPENING_CATEGORY,
     DEFAULT_RESULT_CATEGORY,
     DEFAULT_TRANSFER_CATEGORY,
+    AccountConfig,
     AccountKind,
     ProjectConfig,
     decl_record_id,
@@ -25,6 +26,7 @@ from jbt.app.extract import (
     ExtractedSource,
     ObservedBalance,
     ObservedPrice,
+    UnboundSection,
     UnsupportedItem,
     collect_observations,
     extract_source,
@@ -37,6 +39,16 @@ from jbt.app.reconcile import (
 )
 from jbt.app.transfers import StaleTransfer, apply_transfers, load_transfers
 from jbt.app.vault import SourceEntry, load_sources
+from jbt.checks.coverage import (
+    Claim,
+    CoverageOutcome,
+    LifecycleViolation,
+    Policy,
+    evaluate_coverage,
+    evaluate_lifecycle,
+)
+from jbt.checks.coverage import Movement as CoverageMovement
+from jbt.checks.results import CheckStatus
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, RecordId, SemanticKey
 from jbt.domain.inventory import (
@@ -87,6 +99,7 @@ class BuildResult:
 
     config: ProjectConfig
     as_of: date
+    as_of_explicit: bool
     sources: tuple[SourceEntry, ...]
     book: Book
     balances: tuple[ObservedBalance, ...]
@@ -96,23 +109,30 @@ class BuildResult:
     uncategorized: tuple[Event, ...]
     blocked: tuple[Determination, ...]
     stale_corrections: tuple[StaleCorrection, ...]
-    stale_transfers: tuple[StaleTransfer, ...] = ()
-    unsupported: tuple[UnsupportedItem, ...] = ()
+    stale_transfers: tuple[StaleTransfer, ...]
+    unsupported: tuple[UnsupportedItem, ...]
+    coverage: tuple[CoverageOutcome, ...]
+    lifecycle_violations: tuple[LifecycleViolation, ...]
+    unbound_sections: tuple[UnboundSection, ...]
 
     @property
     def ok(self) -> bool:
         """True when there are no blocking findings, failed checks, or stale edits."""
         has_blocking = any(f.blocking for f in self.book.resolution.findings)
-        has_failed = any(
+        has_failed_recon = any(
             r.status == ReconciliationStatus.FAIL for r in self.reconciliations
         )
+        has_failed_coverage = any(c.status == CheckStatus.FAIL for c in self.coverage)
         return not (
             has_blocking
-            or has_failed
+            or has_failed_recon
+            or has_failed_coverage
+            or self.lifecycle_violations
             or self.blocked
             or self.stale_corrections
             or self.stale_transfers
             or self.unsupported
+            or self.unbound_sections
         )
 
 
@@ -122,7 +142,7 @@ def _position_key(account: str, commodity: str) -> SemanticKey:
 
 def _opening_events_and_lots(
     config: ProjectConfig,
-    balances: list[ObservedBalance],
+    balances: tuple[ObservedBalance, ...],
 ) -> tuple[tuple[Event, ...], tuple[OpeningLot, ...]]:
     entity = config.entity
     instruments = config.instrument_map()
@@ -520,6 +540,75 @@ def _build_policies(
     return bindings, ignored, symbols, tuple(positions), book_inputs
 
 
+def _account_policy(acc: AccountConfig) -> Policy:
+    cov = acc.coverage
+    return Policy(
+        account=SemanticKey(acc.key),
+        declaration=SemanticKey(f"policy-{acc.key}"),
+        valid_from=None,
+        valid_to=None,
+        opened=acc.opened,
+        closed=acc.closed,
+        coverage_start=cov.start if cov is not None else None,
+        cadence=cov.cadence if cov is not None else None,
+        bases=((SemanticKey(acc.basis.value), acc.date_role),)
+        if cov is not None
+        else (),
+        lag_days=cov.lag_days if cov is not None else 0,
+        explicit=cov.periods if cov is not None else (),
+        cycle_end_day=cov.cycle_end_day if cov is not None else None,
+        tolerance_days=cov.tolerance_days if cov is not None else 0,
+    )
+
+
+def _evaluate_coverage(
+    config: ProjectConfig,
+    claims: tuple[Claim, ...],
+    as_of: date,
+) -> tuple[CoverageOutcome, ...]:
+    policies = tuple(
+        _account_policy(acc) for acc in config.accounts if acc.coverage is not None
+    )
+    if not policies:
+        return ()
+    return evaluate_coverage(policies, claims, horizon=as_of)
+
+
+def _evaluate_lifecycle(
+    config: ProjectConfig,
+    events: tuple[Event, ...],
+) -> tuple[LifecycleViolation, ...]:
+    policies = tuple(
+        _account_policy(acc)
+        for acc in config.accounts
+        if acc.opened is not None or acc.closed is not None
+    )
+    if not policies:
+        return ()
+    checked_accounts = {policy.account for policy in policies}
+    movements: list[CoverageMovement] = []
+    for event in events:
+        if event.state != EventState.RECOGNIZED:
+            continue
+        seen_accounts: set[SemanticKey] = set()
+        for leg in event.legs:
+            if (
+                leg.kind == LegKind.POSITION
+                and leg.account is not None
+                and leg.account in checked_accounts
+                and leg.account not in seen_accounts
+            ):
+                seen_accounts.add(leg.account)
+                movements.append(
+                    CoverageMovement(
+                        identity=SemanticKey(event.identity.value),
+                        account=leg.account,
+                        when=event.when,
+                    )
+                )
+    return evaluate_lifecycle(policies, tuple(movements))
+
+
 def _compute_totals(events: tuple[Event, ...]) -> dict[tuple[str, str], ExactDecimal]:
     grouped: dict[tuple[str, str], list[ExactDecimal]] = defaultdict(list)
     for event in events:
@@ -542,16 +631,16 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     extracted = tuple(
         item for entry in sources if (item := extract_source(root, entry)) is not None
     )
-    movements, balances, prices, unsupported = collect_observations(config, extracted)
-    openings, opening_lots = _opening_events_and_lots(config, balances)
+    collected = collect_observations(config, extracted)
+    openings, opening_lots = _opening_events_and_lots(config, collected.balances)
     authored_all = (*openings, *authored_manual)
 
     horizon = as_of
     if horizon is None:
         all_dates = [
-            *(m.when for m in movements),
+            *(m.when for m in collected.movements),
             *(o.when for o in authored_all),
-            *(b.when for b in balances),
+            *(b.when for b in collected.balances),
         ]
         horizon = max(all_dates) if all_dates else datetime.now(tz=UTC).date()
 
@@ -573,11 +662,12 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
         symbols=symbols,
         positions=positions,
         rules=config.rules,
-        movements=tuple(movements),
+        movements=collected.movements,
         authored=authored_all,
         findings=(),
         blocked=(),
         categories=categories,
+        source_revisions=collected.source_revisions,
     )
 
     merged = merge(inputs)
@@ -594,7 +684,9 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     booked = book(book_inputs, transferred)
 
     events = booked.resolution.events
-    reconciliations = reconcile_balances(config, events, tuple(balances), horizon)
+    reconciliations = reconcile_balances(config, events, collected.balances, horizon)
+    coverage = _evaluate_coverage(config, collected.coverage_claims, horizon)
+    lifecycle_violations = _evaluate_lifecycle(config, events)
     account_totals = _compute_totals(events)
     uncategorized = tuple(
         event
@@ -610,15 +702,19 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     return BuildResult(
         config=config,
         as_of=horizon,
+        as_of_explicit=as_of is not None,
         sources=sources,
         book=booked,
-        balances=tuple(balances),
-        prices=tuple(prices),
+        balances=collected.balances,
+        prices=collected.prices,
         reconciliations=reconciliations,
         account_totals=account_totals,
         uncategorized=uncategorized,
         blocked=blocked,
         stale_corrections=stale,
         stale_transfers=stale_transfers,
-        unsupported=tuple(unsupported),
+        unsupported=collected.unsupported,
+        coverage=coverage,
+        lifecycle_violations=lifecycle_violations,
+        unbound_sections=collected.unbound_sections,
     )
