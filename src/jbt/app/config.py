@@ -741,11 +741,16 @@ def _parse_action_outputs(
         basis_per_unit = _optional_decimal(table, "basis_per_unit", oloc)
         basis_total = _optional_decimal(table, "basis_total", oloc)
         explicit_basis_ccy = _nullable_str(table, "basis_currency", oloc)
-        has_basis = (
-            basis_fraction is not None
-            or basis_per_unit is not None
-            or basis_total is not None
+        basis_terms = sum(
+            term is not None for term in (basis_fraction, basis_per_unit, basis_total)
         )
+        if basis_terms > 1:
+            message = (
+                f"{oloc}: specify at most one of 'basis_fraction', "
+                "'basis_per_unit', or 'basis_total'"
+            )
+            raise ConfigError(message)
+        has_basis = basis_terms == 1
         if explicit_basis_ccy is not None and not has_basis:
             message = (
                 f"{oloc}.basis_currency: requires basis_fraction, basis_per_unit, "
@@ -799,6 +804,9 @@ def _parse_action_cash(
     total = _optional_decimal(table, "total", location)
     if per_unit is None and total is None:
         message = f"{location}: specify 'per_unit' or 'total'"
+        raise ConfigError(message)
+    if per_unit is not None and total is not None:
+        message = f"{location}: specify either 'per_unit' or 'total', not both"
         raise ConfigError(message)
     return ActionCashConfig(currency=currency, per_unit=per_unit, total=total)
 
@@ -854,6 +862,9 @@ def _parse_corporate_action(
         if "cash" in table
         else None
     )
+    if not outputs and cash is None:
+        message = f"{loc}: specify at least one output or cash effect"
+        raise ConfigError(message)
     return CorporateActionConfig(
         id=action_id,
         account=acc_key,

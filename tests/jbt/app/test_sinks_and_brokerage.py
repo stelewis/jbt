@@ -735,6 +735,31 @@ def test_quantity_only_split_succeeds_in_parquet_and_rejects_beancount(
             ),
             "unknown key",
         ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "spinoff"\ndate = 2026-01-05\n'
+                'outputs = [{ id = "r", instrument = "parent", numerator = "1", '
+                'denominator = "1", basis_fraction = "0.5", basis_total = "10" }]\n'
+            ),
+            "specify at most one of 'basis_fraction'",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "return_of_capital"\n'
+                "date = 2026-01-05\n"
+                'cash = { currency = "USD", per_unit = "1.00", total = "5.00" }\n'
+            ),
+            "specify either 'per_unit' or 'total', not both",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "split"\ndate = 2026-01-05\n'
+            ),
+            "specify at least one output or cash effect",
+        ),
     ],
 )
 def test_corporate_action_config_validation_rejects_invalid_entries(
