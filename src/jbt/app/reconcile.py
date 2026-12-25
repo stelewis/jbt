@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from jbt.app.extract import ObservedBalance, balance_within_horizon
+from jbt.app.extract import ObservedBalance, active_balance_points
 from jbt.checks.model import (
     ModelEvidence,
     ProjectedAssertion,
@@ -24,6 +22,8 @@ from jbt.domain.quantity import EventState, LegKind
 from jbt.domain.time import TimeRole
 
 if TYPE_CHECKING:
+    from datetime import date
+
     from jbt.app.config import ProjectConfig
     from jbt.model.events import Event
 
@@ -78,72 +78,43 @@ def _projected_postings(events: tuple[Event, ...]) -> tuple[ProjectedPosting, ..
 
 def _build_assertions(
     config: ProjectConfig,
-    balances: tuple[ObservedBalance, ...],
-    as_of: date,
-) -> tuple[list[ProjectedAssertion], dict[str, ObservedBalance], set[tuple[str, str]]]:
+    active: tuple[ObservedBalance, ...],
+) -> tuple[tuple[ProjectedAssertion, ...], set[tuple[str, str]]]:
     accounts = config.account_map()
-    by_account: dict[tuple[str, str], list[ObservedBalance]] = defaultdict(list)
-    for point in balances:
-        acc = accounts.get(point.account)
-        if acc is None or point.basis != acc.basis:
-            continue
-        if balance_within_horizon(
-            point.when, is_midnight=point.is_midnight, as_of=as_of
-        ):
-            by_account[point.account, point.commodity].append(point)
-
     assertions: list[ProjectedAssertion] = []
-    meta: dict[str, ObservedBalance] = {}
     checked: set[tuple[str, str]] = set()
-    for (acc_key, commodity), points in sorted(by_account.items()):
-        acc = accounts[acc_key]
-        latest_date = max(p.when for p in points)
-        latest_points = [p for p in points if p.when == latest_date]
-        if len({p.amount for p in latest_points}) > 1:
-            message = (
-                f"conflicting balance assertions for {acc_key}:{commodity} "
-                f"on {latest_date.isoformat()}"
-            )
-            raise ValueError(message)
-        latest = latest_points[-1]
-        if acc.opening is not None and latest.when <= acc.opening.when:
-            continue
-        checked.add((acc_key, commodity))
-        pos_id = SemanticKey(f"{acc_key}:{commodity}")
-        # checks.model uses half-open `when < assertion.when`; date-only closing
-        # points include their stated day, so shift the boundary by +1 day.
-        boundary = (
-            latest.when if latest.is_midnight else latest.when + timedelta(days=1)
-        )
-        aid = f"{acc_key}:{commodity}"
-        meta[aid] = latest
+    for idx, point in enumerate(active):
+        acc = accounts[point.account]
+        checked.add((point.account, point.commodity))
+        pos_id = SemanticKey(f"{point.account}:{point.commodity}")
+        aid = f"{point.account}:{point.commodity}:{point.boundary.isoformat()}:{idx}"
         assertions.append(
             ProjectedAssertion(
                 identity=SemanticKey(aid),
-                account=SemanticKey(acc_key),
+                account=SemanticKey(point.account),
                 scope_kind=ScopeKind.POSITIONS,
                 measurement=Measurement.UNITS,
-                when=boundary,
+                when=point.boundary,
                 complete=True,
                 positions=(
                     ProjectedPosition(
                         identity=pos_id,
-                        account=SemanticKey(acc_key),
-                        commodity=SemanticKey(commodity),
+                        account=SemanticKey(point.account),
+                        commodity=SemanticKey(point.commodity),
                     ),
                 ),
                 balances=(
                     ProjectedBalance(
                         position=pos_id,
-                        commodity=SemanticKey(commodity),
-                        amount=latest.amount,
+                        commodity=SemanticKey(point.commodity),
+                        amount=point.amount,
                     ),
                 ),
                 evaluable=True,
                 date_role=acc.date_role,
             )
         )
-    return assertions, meta, checked
+    return tuple(assertions), checked
 
 
 def _expected_pairs(
@@ -170,22 +141,19 @@ def reconcile_balances(
     balances: tuple[ObservedBalance, ...],
     as_of: date,
 ) -> tuple[ReconciliationResult, ...]:
-    """Reconcile each account/commodity's latest assertion; flag unverified ones."""
-    assertions, meta, checked = _build_assertions(config, balances, as_of)
+    """Reconcile every historical assertion per account/commodity; flag unverified."""
+    active = active_balance_points(config, balances, as_of)
+    assertions, checked = _build_assertions(config, active)
     results: list[ReconciliationResult] = []
     if assertions:
         evidence = ModelEvidence(
-            assertions=tuple(assertions),
+            assertions=assertions,
             postings=_projected_postings(events),
             required_occurrences=(),
             supported_occurrences=(),
         )
-        for check in model_checks(evidence, frozenset({CheckKind.MODEL})):
-            if check.account is None or check.commodity is None:
-                continue
-            latest = meta.get(f"{check.account.value}:{check.commodity.value}")
-            if latest is None:
-                continue
+        checks = model_checks(evidence, frozenset({CheckKind.MODEL}))
+        for point, check in zip(active, checks, strict=True):
             expected = (
                 check.expected if isinstance(check.expected, ExactDecimal) else None
             )
@@ -204,14 +172,14 @@ def reconcile_balances(
             )
             results.append(
                 ReconciliationResult(
-                    account=latest.account,
-                    commodity=latest.commodity,
-                    as_of=latest.when,
+                    account=point.account,
+                    commodity=point.commodity,
+                    as_of=point.when,
                     status=status,
                     expected=expected,
                     observed=observed,
                     difference=diff,
-                    source_ref=latest.source_ref,
+                    source_ref=point.source_ref,
                 )
             )
 

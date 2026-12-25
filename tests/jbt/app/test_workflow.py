@@ -11,7 +11,12 @@ from jbt.app.build import run_build
 from jbt.app.cli import cli
 from jbt.app.config import ConfigError, load_config
 from jbt.app.corrections import CorrectionError, load_corrections
-from jbt.app.formatters import build_json, format_build_summary, format_review
+from jbt.app.formatters import (
+    build_json,
+    format_build_summary,
+    format_review,
+    review_json,
+)
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.transfers import TransferError
 from jbt.app.vault import VaultError, load_sources, vault_path
@@ -805,3 +810,61 @@ def test_coverage_config_validation(
     )
     with pytest.raises(ConfigError, match=match):
         load_config(tmp_path)
+
+
+def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
+        "\n"
+        "[categories]\n"
+        'expenses = { type = "expense" }\n',
+        encoding="utf-8",
+    )
+    jan = tmp_path / "jan.ofx"
+    jan.write_text(
+        _ofx_bank("20260101", "20260201", "", bal_amt="100.00", bal_dt="20260131"),
+        encoding="utf-8",
+    )
+    # Feb OFX is missing a -$10 transaction (claims bal=90 with no rows).
+    feb = tmp_path / "feb.ofx"
+    feb.write_text(
+        _ofx_bank("20260201", "20260301", "", bal_amt="90.00", bal_dt="20260228"),
+        encoding="utf-8",
+    )
+    # manual.toml supplies the missing -$10, masking it from model reconciliation.
+    (tmp_path / "manual.toml").write_text(
+        "[[transaction]]\n"
+        'id = "patch-1"\n'
+        "date = 2026-02-15\n"
+        'account = "checking"\n'
+        'amount = "-10.00"\n'
+        'category = "expenses"\n'
+        'narration = "Manual patch"\n',
+        encoding="utf-8",
+    )
+    import_file(tmp_path, jan, scope="bank", bindings={"1": "checking"})
+    import_file(tmp_path, feb, scope="bank")
+
+    res = run_build(tmp_path, as_of=date(2026, 2, 28))
+    assert all(r.status == ReconciliationStatus.OK for r in res.reconciliations)
+    assert not res.ok
+    failed_sources = [c for c in res.source_checks if c.status == CheckStatus.FAIL]
+    assert len(failed_sources) == 1
+    assert failed_sources[0].source_ref == "feb"
+    assert failed_sources[0].difference is not None
+    assert format_decimal(failed_sources[0].difference) == "10"
+    assert "Source check failures:" in format_build_summary(res)
+    assert "Source check failures:" in format_review(res)
+    payload = review_json(res)
+    assert isinstance(payload["source_check_failures"], list)
+    assert len(payload["source_check_failures"]) == 1

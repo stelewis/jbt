@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from jbt.app.extract import balance_within_horizon
 from jbt.domain.inventory import OperationKind
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.time import DATE_ROLES, TimeRole
@@ -397,12 +396,12 @@ def _balances_table(result: BuildResult) -> pa.Table:
             "commodity_id": b.commodity,
             "date": b.when,
             "basis": b.basis.value,
-            "kind": b.kind,
+            "kind": b.kind.value,
             "amount": _dec(b.amount),
             "is_midnight": b.is_midnight,
         }
         for b in result.balances
-        if balance_within_horizon(b.when, is_midnight=b.is_midnight, as_of=result.as_of)
+        if b.within_horizon(result.as_of)
     ]
     schema = pa.schema(
         [

@@ -79,7 +79,7 @@ For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
 jbt build --root "$ROOT" --as-of 2026-01-31 --beancount
 ```
 
-`jbt build` deterministically replays all sources, rules, and corrections, and reconciles every account against its latest source balance assertion (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). Any account with a `coverage` schedule (`monthly`, `quarterly`, `annual`, `monthly_cycle`, or `irregular`) is checked through `--as-of`, blocking publication if a due period is missing or gapped. On a clean build, `jbt` atomically writes:
+`jbt build` deterministically replays all sources, rules, and corrections, checks each retained extract's own movements against its opening and closing balance points, and reconciles every account against all historical source balance assertions (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). Any account with a `coverage` schedule (`monthly`, `quarterly`, `annual`, `monthly_cycle`, or `irregular`) is checked through `--as-of`, blocking publication if a due period is missing or gapped. On a clean build, `jbt` atomically writes:
 
 - `out/ledger.beancount` — validated with Beancount at zero tolerance, with `txn_id` metadata on every transaction
 - `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, and `prices`

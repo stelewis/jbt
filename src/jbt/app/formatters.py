@@ -17,7 +17,54 @@ if TYPE_CHECKING:
     from jbt.app.build import BuildResult
     from jbt.app.extract import UnboundSection, UnsupportedItem
     from jbt.checks.coverage import CoverageOutcome, LifecycleViolation
+    from jbt.checks.source import SourceCheckOutcome
     from jbt.model.events import Event
+
+
+def _summary_reconciliations(
+    reconciliations: tuple[ReconciliationResult, ...],
+) -> dict[tuple[str, str], ReconciliationResult]:
+    summary: dict[tuple[str, str], ReconciliationResult] = {}
+    for item in reconciliations:
+        key = (item.account, item.commodity)
+        current = summary.get(key)
+        if current is None:
+            summary[key] = item
+        elif current.status == ReconciliationStatus.FAIL:
+            continue
+        elif item.status == ReconciliationStatus.FAIL or (
+            item.as_of is not None
+            and (current.as_of is None or item.as_of >= current.as_of)
+        ):
+            summary[key] = item
+    return summary
+
+
+def _format_reconciliation_failure(item: ReconciliationResult) -> str:
+    when = item.as_of.isoformat() if item.as_of else "?"
+    exp = format_decimal(item.expected) if item.expected is not None else "?"
+    obs = format_decimal(item.observed) if item.observed is not None else "?"
+    diff = format_decimal(item.difference) if item.difference is not None else "?"
+    src = f", source={item.source_ref}" if item.source_ref else ""
+    return (
+        f"  {item.account} ({item.commodity}, as_of={when}{src}): "
+        f"expected {exp}, observed {obs}, diff {diff}"
+    )
+
+
+def _format_source_check_failure(item: SourceCheckOutcome) -> str:
+    span = (
+        f"{item.opening_date.isoformat()}..{item.closing_date.isoformat()}"
+        if item.opening_date is not None
+        else item.closing_date.isoformat()
+    )
+    exp = format_decimal(item.expected)
+    obs = format_decimal(item.observed) if item.observed is not None else "?"
+    diff = format_decimal(item.difference) if item.difference is not None else "?"
+    return (
+        f"  {item.account.value} ({item.symbol}, {item.source_ref}, {span}): "
+        f"expected {exp}, observed {obs}, diff {diff}"
+    )
 
 
 def _recon_badge(recon: ReconciliationResult | None, *, styled: bool = False) -> str:
@@ -87,7 +134,7 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
         "",
         "Accounts:",
     ]
-    recon_by_key = {(r.account, r.commodity): r for r in result.reconciliations}
+    recon_by_key = _summary_reconciliations(result.reconciliations)
     accounts = result.config.account_map()
     shown: set[tuple[str, str]] = set()
     for (acc_key, commodity), amount in sorted(result.account_totals.items()):
@@ -143,6 +190,22 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
                     f"account={item.provider_account or '?'}): "
                     "re-import with --bind SECTION=ACCOUNT or SECTION=ignore"
                     for item in result.unbound_sections
+                ],
+            ),
+            (
+                "Source check failures:",
+                [
+                    _format_source_check_failure(item)
+                    for item in result.source_checks
+                    if item.status == CheckStatus.FAIL
+                ],
+            ),
+            (
+                "Reconciliation failures:",
+                [
+                    _format_reconciliation_failure(item)
+                    for item in result.reconciliations
+                    if item.status == ReconciliationStatus.FAIL
                 ],
             ),
             (
@@ -235,6 +298,22 @@ def format_review(result: BuildResult) -> str:
                     f"  {item.source_ref}  {item.section_id}  "
                     f"account={item.provider_account or '?'}"
                     for item in result.unbound_sections
+                ],
+            ),
+            (
+                "Source check failures:",
+                [
+                    _format_source_check_failure(item)
+                    for item in result.source_checks
+                    if item.status == CheckStatus.FAIL
+                ],
+            ),
+            (
+                "Reconciliation failures:",
+                [
+                    _format_reconciliation_failure(item)
+                    for item in result.reconciliations
+                    if item.status == ReconciliationStatus.FAIL
                 ],
             ),
             (
@@ -411,6 +490,43 @@ def _serialize_lifecycle(
     ]
 
 
+def _serialize_source_check(item: SourceCheckOutcome) -> dict[str, object]:
+    return {
+        "source_ref": item.source_ref,
+        "account": item.account.value,
+        "symbol": item.symbol,
+        "opening_date": item.opening_date.isoformat() if item.opening_date else None,
+        "closing_date": item.closing_date.isoformat(),
+        "status": item.status.value,
+        "expected": format_decimal(item.expected),
+        "observed": format_decimal(item.observed)
+        if item.observed is not None
+        else None,
+        "difference": (
+            format_decimal(item.difference) if item.difference is not None else None
+        ),
+    }
+
+
+def _serialize_reconciliation(item: ReconciliationResult) -> dict[str, object]:
+    return {
+        "account": item.account,
+        "commodity": item.commodity,
+        "as_of": item.as_of.isoformat() if item.as_of else None,
+        "status": item.status.value,
+        "expected": format_decimal(item.expected)
+        if item.expected is not None
+        else None,
+        "observed": format_decimal(item.observed)
+        if item.observed is not None
+        else None,
+        "difference": (
+            format_decimal(item.difference) if item.difference is not None else None
+        ),
+        "source_ref": item.source_ref,
+    }
+
+
 def build_json(result: BuildResult) -> dict[str, object]:
     """Serialize BuildResult into a machine-readable JSON object."""
     return {
@@ -422,17 +538,9 @@ def build_json(result: BuildResult) -> dict[str, object]:
             for (acc, comm), amt in result.account_totals.items()
         },
         "reconciliations": [
-            {
-                "account": r.account,
-                "commodity": r.commodity,
-                "as_of": r.as_of.isoformat() if r.as_of else None,
-                "status": r.status.value,
-                "expected": format_decimal(r.expected) if r.expected else None,
-                "observed": format_decimal(r.observed) if r.observed else None,
-                "difference": format_decimal(r.difference) if r.difference else None,
-            }
-            for r in result.reconciliations
+            _serialize_reconciliation(r) for r in result.reconciliations
         ],
+        "source_checks": [_serialize_source_check(c) for c in result.source_checks],
         "uncategorized_count": len(result.uncategorized),
         "blocked_count": len(result.blocked),
         "stale_corrections": [
@@ -461,6 +569,16 @@ def review_json(result: BuildResult) -> dict[str, object]:
         "stale_transfers": [s.transfer_id for s in result.stale_transfers],
         "unsupported": _serialize_unsupported(result.unsupported),
         "unbound_sections": _serialize_unbound(result.unbound_sections),
+        "source_check_failures": [
+            _serialize_source_check(c)
+            for c in result.source_checks
+            if c.status == CheckStatus.FAIL
+        ],
+        "reconciliation_failures": [
+            _serialize_reconciliation(r)
+            for r in result.reconciliations
+            if r.status == ReconciliationStatus.FAIL
+        ],
         "coverage_failures": [
             _serialize_coverage(c, include_status=False)
             for c in result.coverage

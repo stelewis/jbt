@@ -10,6 +10,12 @@ from typing import TYPE_CHECKING
 from jbt.app.config import AccountBasis, AccountConfig, ConfigError, ProjectConfig
 from jbt.app.vault import SourceEntry, read_verified_bytes
 from jbt.checks.coverage import Claim, Period
+from jbt.checks.source import (
+    AssertionKind,
+    SourceInterval,
+    SourceMovement,
+    SourcePoint,
+)
 from jbt.domain.identity import (
     AcquiredAnchor,
     SourceKeyAnchor,
@@ -51,7 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from jbt.domain.numbers import ExactDecimal
+    from jbt.domain.numbers import BoundedRational, ExactDecimal
     from jbt.observations.model import Leg as ObsLeg
 
 
@@ -64,9 +70,24 @@ class ObservedBalance:
     commodity: str
     when: date
     basis: AccountBasis
-    kind: str
+    kind: AssertionKind
     amount: ExactDecimal
     is_midnight: bool
+
+    @property
+    def boundary(self) -> date:
+        """Exclusive half-open date boundary for this balance point.
+
+        Midnight timestamps and opening assertions apply at the start of
+        ``when``; date-only closing and point assertions apply at the end.
+        """
+        if self.is_midnight or self.kind == AssertionKind.OPENING:
+            return self.when
+        return self.when + timedelta(days=1)
+
+    def within_horizon(self, as_of: date) -> bool:
+        """Return True when this balance point falls at or before ``as_of``."""
+        return self.boundary <= as_of + timedelta(days=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +131,8 @@ class CollectedObservations:
     source_revisions: tuple[SourceRevision, ...]
     coverage_claims: tuple[Claim, ...]
     unbound_sections: tuple[UnboundSection, ...]
+    source_intervals: tuple[SourceInterval, ...]
+    source_points: tuple[SourcePoint, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,9 +156,30 @@ def resolve_importer(name: str) -> Importer:
     return loaded
 
 
-def balance_within_horizon(when: date, *, is_midnight: bool, as_of: date) -> bool:
-    """Return True when a balance point falls at or before the as_of horizon."""
-    return when <= as_of or (is_midnight and (when - as_of).days == 1)
+def active_balance_points(
+    config: ProjectConfig,
+    balances: tuple[ObservedBalance, ...],
+    as_of: date,
+) -> tuple[ObservedBalance, ...]:
+    """Return deduplicated in-horizon balance points after each account's opening."""
+    accounts = config.account_map()
+    limit = as_of + timedelta(days=1)
+    grouped: dict[tuple[str, str, date], dict[BoundedRational, ObservedBalance]] = {}
+    for point in balances:
+        acc = accounts.get(point.account)
+        if acc is None or point.basis != acc.basis:
+            continue
+        boundary = point.boundary
+        if boundary > limit or (
+            acc.opening is not None and boundary <= acc.opening.when
+        ):
+            continue
+        grouped.setdefault((point.account, point.commodity, boundary), {})[
+            point.amount.rational()
+        ] = point
+    return tuple(
+        point for _, distinct in sorted(grouped.items()) for point in distinct.values()
+    )
 
 
 def extract_bytes(data: bytes, *, importer_name: str) -> Extraction:
@@ -344,35 +388,54 @@ def _balance_observations(
     record: Record,
     account: AccountConfig,
     point_meaning: Mapping[str, str],
-) -> list[ObservedBalance]:
+) -> tuple[list[ObservedBalance], list[SourcePoint]]:
     payload = record.payload
     if not isinstance(payload, BalanceAssertion) or payload.measurement != "units":
-        return []
+        return [], []
     meaning = point_meaning.get(record.locator, "settled_position")
     if meaning in {"available_funds", "available_credit", "pending"}:
-        return []
+        return [], []
     when = _resolve_civil_date(payload.time, payload.date, account.timezone)
     if when is None:
-        return []
+        return [], []
     is_mid = _is_midnight_time(payload.time)
-    basis = (
-        AccountBasis.TRADE_DATE
-        if meaning == "trade_date_position"
-        else AccountBasis.POSTED
-    )
-    return [
-        ObservedBalance(
+    kind = AssertionKind(payload.kind)
+    is_trade_date = meaning == "trade_date_position"
+    basis = AccountBasis.TRADE_DATE if is_trade_date else AccountBasis.POSTED
+    date_role = TimeRole.TRADED if is_trade_date else TimeRole.POSTED
+    scope_key = SemanticKey(entry.scope or entry.reference)
+    sec_key = SemanticKey(record.section.section_id)
+    acc_key = SemanticKey(account.key)
+    observed: list[ObservedBalance] = []
+    source_pts: list[SourcePoint] = []
+    for holding in payload.holdings:
+        bal = ObservedBalance(
             source_ref=entry.reference,
             account=account.key,
             commodity=_resolve_commodity(config, entry.scope, holding.commodity),
             when=when,
             basis=basis,
-            kind=payload.kind,
+            kind=kind,
             amount=holding.amount,
             is_midnight=is_mid,
         )
-        for holding in payload.holdings
-    ]
+        observed.append(bal)
+        source_pts.append(
+            SourcePoint(
+                source_ref=entry.reference,
+                scope=scope_key,
+                section=sec_key,
+                account=acc_key,
+                symbol=holding.commodity,
+                when=when,
+                boundary=bal.boundary,
+                amount=holding.amount,
+                basis=SemanticKey(payload.basis),
+                date_role=date_role,
+                kind=kind,
+            )
+        )
+    return observed, source_pts
 
 
 def _resolve_bound_account(
@@ -400,6 +463,7 @@ class _SectionEvidence:
     locator_intervals: dict[tuple[str, str], Validity]
     claims: tuple[Claim, ...]
     unbound: tuple[UnboundSection, ...]
+    intervals: tuple[tuple[str, MovementInterval, Period], ...]
 
 
 def _collect_section_evidence(
@@ -412,6 +476,7 @@ def _collect_section_evidence(
     locator_intervals: dict[tuple[str, str], Validity] = {}
     claims: list[Claim] = []
     unbound: list[UnboundSection] = []
+    intervals: list[tuple[str, MovementInterval, Period]] = []
     for section in item.extraction.sections:
         sec_id = section.ref.section_id
         if sec_id not in entry.bindings:
@@ -434,6 +499,7 @@ def _collect_section_evidence(
             for locator in part.locators:
                 locator_intervals.setdefault((sec_id, locator), validity)
             if part.completeness != "partial":
+                intervals.append((sec_id, part, period))
                 claims.append(
                     Claim(
                         statement=SemanticKey(f"{entry.sha256}:{sec_id}"),
@@ -449,6 +515,103 @@ def _collect_section_evidence(
         locator_intervals=locator_intervals,
         claims=tuple(claims),
         unbound=tuple(unbound),
+        intervals=tuple(intervals),
+    )
+
+
+def _source_intervals_for_extract(
+    entry: SourceEntry,
+    scope_key: SemanticKey,
+    evidence: _SectionEvidence,
+    records: tuple[Record, ...],
+    status_map: Mapping[tuple[str, str], EventState],
+    section_points: Mapping[str, list[SourcePoint]],
+) -> list[SourceInterval]:
+    if not evidence.intervals:
+        return []
+    tx_by_key: dict[tuple[str, str], Record] = {
+        (record.section.section_id, record.locator): record
+        for record in records
+        if isinstance(record.payload, Transaction)
+    }
+    built: list[SourceInterval] = []
+    for sec_id, part, period in evidence.intervals:
+        account = evidence.bound_accounts[sec_id]
+        role = TimeRole(part.date_role)
+        interval_records = [
+            record
+            for locator in part.locators
+            if (record := tx_by_key.get((sec_id, locator))) is not None
+        ]
+        superseded = {
+            record.correction.target
+            for record in interval_records
+            if record.correction is not None
+        }
+        sec_movements: list[SourceMovement] = []
+        for record in interval_records:
+            payload = record.payload
+            if not isinstance(payload, Transaction):
+                continue
+            if record.source_key is not None and record.source_key in superseded:
+                continue
+            when = _resolve_civil_date(
+                payload.times.get(part.date_role),
+                payload.dates.get(part.date_role),
+                account.timezone,
+            )
+            if when is None:
+                continue
+            is_delete = (
+                record.correction is not None and record.correction.action == "delete"
+            )
+            if (
+                is_delete
+                or _event_state(payload.status, record.event, status_map)
+                != EventState.RECOGNIZED
+            ):
+                continue
+            sec_movements.extend(
+                SourceMovement(when=when, symbol=leg.commodity, amount=leg.amount)
+                for leg in payload.legs
+            )
+        pts = section_points.get(sec_id, [])
+        opening = tuple(p for p in pts if p.kind == AssertionKind.OPENING)
+        closing = tuple(p for p in pts if p.kind != AssertionKind.OPENING)
+        built.append(
+            SourceInterval(
+                source_ref=entry.reference,
+                scope=scope_key,
+                section=SemanticKey(sec_id),
+                account=SemanticKey(account.key),
+                start=period.start,
+                end=period.end,
+                date_role=role,
+                movements=tuple(sec_movements),
+                closing=closing,
+                opening=opening,
+            )
+        )
+    return built
+
+
+def _price_observation(
+    config: ProjectConfig,
+    entry: SourceEntry,
+    payload: Price,
+    account: AccountConfig,
+) -> ObservedPrice | None:
+    when = _resolve_civil_date(payload.time, payload.date, account.timezone)
+    if when is None:
+        return None
+    return ObservedPrice(
+        source_ref=entry.reference,
+        when=when,
+        commodity=_resolve_commodity(config, entry.scope, payload.commodity),
+        quote_commodity=_resolve_commodity(
+            config, entry.scope, payload.quote_commodity
+        ),
+        rate=payload.rate,
     )
 
 
@@ -465,6 +628,8 @@ def collect_observations(
     source_revisions: list[SourceRevision] = []
     coverage_claims: list[Claim] = []
     unbound_sections: list[UnboundSection] = []
+    source_intervals: list[SourceInterval] = []
+    source_points: list[SourcePoint] = []
 
     for item in extracted:
         entry = item.entry
@@ -478,6 +643,7 @@ def collect_observations(
         evidence = _collect_section_evidence(accounts, item)
         coverage_claims.extend(evidence.claims)
         unbound_sections.extend(evidence.unbound)
+        section_points: dict[str, list[SourcePoint]] = {}
         for record in ext.records:
             sec_id = record.section.section_id
             account = evidence.bound_accounts.get(sec_id)
@@ -511,27 +677,21 @@ def collect_observations(
                             )
                         )
             elif isinstance(payload, BalanceAssertion):
-                balances.extend(
-                    _balance_observations(
-                        config, entry, record, account, evidence.point_meaning
-                    )
+                obs_balances, src_points = _balance_observations(
+                    config, entry, record, account, evidence.point_meaning
                 )
+                balances.extend(obs_balances)
+                source_points.extend(src_points)
+                section_points.setdefault(sec_id, []).extend(src_points)
             elif isinstance(payload, Price):
-                when = _resolve_civil_date(payload.time, payload.date, account.timezone)
-                if when is not None:
-                    prices.append(
-                        ObservedPrice(
-                            source_ref=entry.reference,
-                            when=when,
-                            commodity=_resolve_commodity(
-                                config, entry.scope, payload.commodity
-                            ),
-                            quote_commodity=_resolve_commodity(
-                                config, entry.scope, payload.quote_commodity
-                            ),
-                            rate=payload.rate,
-                        )
-                    )
+                price_obs = _price_observation(config, entry, payload, account)
+                if price_obs is not None:
+                    prices.append(price_obs)
+        source_intervals.extend(
+            _source_intervals_for_extract(
+                entry, scope_key, evidence, ext.records, status_map, section_points
+            )
+        )
     return CollectedObservations(
         movements=tuple(movements),
         balances=tuple(balances),
@@ -540,4 +700,6 @@ def collect_observations(
         source_revisions=tuple(source_revisions),
         coverage_claims=tuple(coverage_claims),
         unbound_sections=tuple(unbound_sections),
+        source_intervals=tuple(source_intervals),
+        source_points=tuple(source_points),
     )

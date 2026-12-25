@@ -15,7 +15,7 @@ from jbt.app.config import (
     DEFAULT_TRANSFER_CATEGORY,
     AccountKind,
 )
-from jbt.app.extract import balance_within_horizon
+from jbt.app.extract import active_balance_points
 from jbt.domain.errors import ArithmeticDomainError, NumericLimitError
 from jbt.domain.inventory import FeeTreatment, PostingRole
 from jbt.domain.numbers import ExactDecimal, format_decimal
@@ -255,29 +255,19 @@ _BEFORE_EVENTS = -1
 _AFTER_EVENTS = 1_000_000
 
 
-def _directive_blocks(
+def _balance_blocks(
     result: BuildResult,
     used_accounts: set[str],
     used_commodities: set[str],
 ) -> list[tuple[date, int, str, list[str]]]:
     blocks: list[tuple[date, int, str, list[str]]] = []
-    accounts = result.config.account_map()
-    for point in result.balances:
-        acc = accounts.get(point.account)
-        if acc is None or point.basis != acc.basis:
-            continue
-        if acc.opening is not None and point.when <= acc.opening.when:
-            continue
-        if not balance_within_horizon(
-            point.when, is_midnight=point.is_midnight, as_of=result.as_of
-        ):
-            continue
-        bal_date = point.when if point.is_midnight else point.when + timedelta(days=1)
+    for point in active_balance_points(result.config, result.balances, result.as_of):
+        bal_date = point.boundary
         path = _account_path(result, point.account, point.commodity)
         sym = _symbol(result, point.commodity)
+        amt = format_decimal(point.amount)
         used_accounts.add(path)
         used_commodities.add(sym)
-        amt = format_decimal(point.amount)
         blocks.append(
             (
                 bal_date,
@@ -286,6 +276,15 @@ def _directive_blocks(
                 [f"{bal_date.isoformat()} balance {path}  {amt} {sym}"],
             )
         )
+    return blocks
+
+
+def _directive_blocks(
+    result: BuildResult,
+    used_accounts: set[str],
+    used_commodities: set[str],
+) -> list[tuple[date, int, str, list[str]]]:
+    blocks = _balance_blocks(result, used_accounts, used_commodities)
 
     for price in result.prices:
         if price.when > result.as_of:

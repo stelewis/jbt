@@ -176,6 +176,13 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     recon = {(r.account, r.commodity): r for r in result.reconciliations}
     assert recon["ibkr", "USD"].status == ReconciliationStatus.OK
     assert recon["ibkr", "example"].status == ReconciliationStatus.OK
+    passed_sources = {
+        (c.source_ref, c.symbol)
+        for c in result.source_checks
+        if c.status.value == "pass"
+    }
+    assert ("flex-activity", "USD") in passed_sources
+    assert ("flex-activity", "conid:70001") in passed_sources
 
     out_dir = publish_build(tmp_path, result, beancount=True)
     ledger_text = (out_dir / "ledger.beancount").read_text(encoding="utf-8")

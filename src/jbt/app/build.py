@@ -50,6 +50,12 @@ from jbt.checks.coverage import (
 )
 from jbt.checks.coverage import Movement as CoverageMovement
 from jbt.checks.results import CheckStatus
+from jbt.checks.source import (
+    SourceCheckOutcome,
+    SourceInterval,
+    SourcePoint,
+    evaluate_source_checks,
+)
 from jbt.domain.actions import (
     BasisEffect,
     CashEffect,
@@ -123,6 +129,7 @@ class BuildResult:
     coverage: tuple[CoverageOutcome, ...]
     lifecycle_violations: tuple[LifecycleViolation, ...]
     unbound_sections: tuple[UnboundSection, ...]
+    source_checks: tuple[SourceCheckOutcome, ...]
 
     @property
     def ok(self) -> bool:
@@ -131,10 +138,14 @@ class BuildResult:
         has_failed_recon = any(
             r.status == ReconciliationStatus.FAIL for r in self.reconciliations
         )
+        has_failed_source = any(
+            c.status == CheckStatus.FAIL for c in self.source_checks
+        )
         has_failed_coverage = any(c.status == CheckStatus.FAIL for c in self.coverage)
         return not (
             has_blocking
             or has_failed_recon
+            or has_failed_source
             or has_failed_coverage
             or self.lifecycle_violations
             or self.blocked
@@ -171,11 +182,7 @@ def _opening_events_and_lots(
                     and b.account == account.key
                     and b.commodity == commodity
                     and b.basis == account.basis
-                    and (
-                        (b.when if b.is_midnight else b.when + timedelta(days=1))
-                        == opening.when
-                        or (b.when == opening.when and b.kind == "opening")
-                    )
+                    and b.boundary == opening.when
                 ]
                 if not matched:
                     message = (
@@ -734,6 +741,32 @@ def _compute_totals(events: tuple[Event, ...]) -> dict[tuple[str, str], ExactDec
     return {key: total(amounts) for key, amounts in sorted(grouped.items())}
 
 
+def _evaluate_source_checks(
+    intervals: tuple[SourceInterval, ...],
+    points: tuple[SourcePoint, ...],
+    as_of: date,
+) -> tuple[SourceCheckOutcome, ...]:
+    limit = as_of + timedelta(days=1)
+    bounded_points = tuple(p for p in points if p.boundary <= limit)
+    bounded_intervals = tuple(
+        SourceInterval(
+            source_ref=iv.source_ref,
+            scope=iv.scope,
+            section=iv.section,
+            account=iv.account,
+            start=iv.start,
+            end=iv.end,
+            date_role=iv.date_role,
+            movements=iv.movements,
+            closing=tuple(p for p in iv.closing if p.boundary <= limit),
+            opening=tuple(p for p in iv.opening if p.boundary <= limit),
+        )
+        for iv in intervals
+        if iv.start < limit
+    )
+    return evaluate_source_checks(bounded_intervals, bounded_points)
+
+
 def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     """Execute the deterministic rebuild from TOML config and vault."""
     config = load_config(root)
@@ -800,6 +833,9 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     booked = book(book_inputs, transferred)
 
     events = booked.resolution.events
+    source_checks = _evaluate_source_checks(
+        collected.source_intervals, collected.source_points, horizon
+    )
     reconciliations = reconcile_balances(config, events, collected.balances, horizon)
     coverage = _evaluate_coverage(config, collected.coverage_claims, horizon)
     lifecycle_violations = _evaluate_lifecycle(config, events)
@@ -833,4 +869,5 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
         coverage=coverage,
         lifecycle_violations=lifecycle_violations,
         unbound_sections=collected.unbound_sections,
+        source_checks=source_checks,
     )
