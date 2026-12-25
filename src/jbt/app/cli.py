@@ -166,13 +166,6 @@ def cmd_init(root: Path, entity: str, vault_dir: Path | None) -> None:
     show_default=True,
     help="Workspace directory.",
 )
-@click.option(
-    "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=_VAULT_HELP,
-)
 @click.option("--importer", default=None, help="Override auto-detected importer.")
 @click.option("--scope", default=None, help="Source namespace for bindings and IDs.")
 @click.option("--reference", default=None, help="Reference name (single file only).")
@@ -191,7 +184,6 @@ def cmd_init(root: Path, entity: str, vault_dir: Path | None) -> None:
 def cmd_import(
     files: tuple[Path, ...],
     root: Path,
-    vault_dir: Path | None,
     importer: str | None,
     scope: str | None,
     reference: str | None,
@@ -215,7 +207,6 @@ def cmd_import(
                 reference=ref,
                 bindings=explicit,
                 prompter=prompter,
-                vault_dir=vault_dir,
             )
             click.echo(
                 f"Imported {path.name} as {entry.reference!r} "
@@ -238,13 +229,6 @@ def cmd_import(
     show_default=True,
     help="Workspace directory.",
 )
-@click.option(
-    "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=_VAULT_HELP,
-)
 @click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
 @click.option(
     "--beancount",
@@ -254,7 +238,6 @@ def cmd_import(
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
 def cmd_build(
     root: Path,
-    vault_dir: Path | None,
     as_of: date | None,
     *,
     beancount: bool,
@@ -269,7 +252,7 @@ def cmd_build(
 
     try:
         with project_lock(root):
-            result = run_build(root, as_of=as_of, vault_dir=vault_dir)
+            result = run_build(root, as_of=as_of)
             if result.ok:
                 publish_build(root, result, beancount=True if beancount else None)
     except _build_errors() as exc:
@@ -292,18 +275,10 @@ def cmd_build(
     show_default=True,
     help="Workspace directory.",
 )
-@click.option(
-    "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=_VAULT_HELP,
-)
 @click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
 def cmd_review(
     root: Path,
-    vault_dir: Path | None,
     as_of: date | None,
     *,
     as_json: bool,
@@ -313,7 +288,7 @@ def cmd_review(
     from jbt.app.formatters import format_review, review_json  # noqa: PLC0415
 
     try:
-        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
+        result = run_build(root, as_of=as_of)
     except _cli_errors() as exc:
         _fail(exc)
     if as_json:
@@ -331,13 +306,6 @@ def cmd_review(
     show_default=True,
     help="Workspace directory.",
 )
-@click.option(
-    "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=_VAULT_HELP,
-)
 @click.option("--category", default=None, help="Assign category key.")
 @click.option("--payee", default=None, help="Override payee.")
 @click.option("--narration", default=None, help="Override narration.")
@@ -354,10 +322,9 @@ def cmd_review(
     help="Reason for edit.",
 )
 @click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
-def cmd_fix(  # noqa: PLR0913, PLR0917
+def cmd_fix(
     txn_id: str,
     root: Path,
-    vault_dir: Path | None,
     category: str | None,
     payee: str | None,
     narration: str | None,
@@ -379,7 +346,6 @@ def cmd_fix(  # noqa: PLR0913, PLR0917
             splits=splits,
             reason=reason,
             as_of=as_of,
-            vault_dir=vault_dir,
         )
     except _cli_errors() as exc:
         _fail(exc)
@@ -397,13 +363,6 @@ def cmd_fix(  # noqa: PLR0913, PLR0917
     help="Workspace directory.",
 )
 @click.option(
-    "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=_VAULT_HELP,
-)
-@click.option(
     "--reason",
     default="internal transfer",
     show_default=True,
@@ -414,7 +373,6 @@ def cmd_link(
     outgoing_id: str,
     incoming_id: str,
     root: Path,
-    vault_dir: Path | None,
     reason: str,
     as_of: date | None,
 ) -> None:
@@ -428,7 +386,6 @@ def cmd_link(
             incoming_id,
             reason=reason,
             as_of=as_of,
-            vault_dir=vault_dir,
         )
     except _cli_errors() as exc:
         _fail(exc)
@@ -512,18 +469,10 @@ def cmd_add(  # noqa: PLR0913, PLR0917
     show_default=True,
     help="Workspace directory.",
 )
-@click.option(
-    "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help=_VAULT_HELP,
-)
 @click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
 def cmd_show(
     txn_id: str,
     root: Path,
-    vault_dir: Path | None,
     as_of: date | None,
 ) -> None:
     """Inspect a transaction's source facts, rules, corrections, and lot slices."""
@@ -531,7 +480,7 @@ def cmd_show(
     from jbt.app.formatters import format_show  # noqa: PLC0415
 
     try:
-        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
+        result = run_build(root, as_of=as_of)
         output = format_show(result, txn_id)
     except _cli_errors() as exc:
         _fail(exc)

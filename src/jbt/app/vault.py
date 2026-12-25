@@ -74,9 +74,12 @@ def _require_digest(digest: object, location: str) -> str:
     return digest
 
 
-def resolve_vault_dir(root: Path, vault_dir: Path | None = None) -> Path:
-    """Return the effective vault directory, defaulting to <root>/vault."""
-    return vault_dir if vault_dir is not None else root / VAULT_DIR
+def resolve_vault_dir(root: Path, configured: str | Path | None = None) -> Path:
+    """Resolve the vault directory, expanding ~ and defaulting to <root>/vault."""
+    if configured is None:
+        return root / VAULT_DIR
+    candidate = Path(configured).expanduser()
+    return candidate if candidate.is_absolute() else root / candidate
 
 
 def vault_path(root: Path, digest: str, *, vault_dir: Path | None = None) -> Path:

@@ -46,6 +46,7 @@ def _config(*, opening_date: date | None = date(2026, 1, 1)) -> ProjectConfig:
         default_currency="USD",
         timezone="Etc/UTC",
         beancount_start=None,
+        vault=None,
         accounts=(
             AccountConfig(
                 key="checking",

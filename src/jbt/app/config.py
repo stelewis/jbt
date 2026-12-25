@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tomllib
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -215,6 +216,7 @@ class ProjectConfig:
     categories: tuple[CategoryConfig, ...]
     beancount_start: date | None
     corporate_actions: tuple[CorporateActionConfig, ...]
+    vault: str | None
 
     def account_map(self) -> dict[str, AccountConfig]:
         """Index accounts by their stable TOML key."""
@@ -913,6 +915,7 @@ def load_config(root: Path) -> ProjectConfig:
         data, "default_currency", CONFIG_FILENAME, default="USD"
     )
     timezone = _optional_str(data, "timezone", CONFIG_FILENAME, default="Etc/UTC")
+    vault = _nullable_str(data, "vault", CONFIG_FILENAME)
     beancount_start: date | None = None
     if "beancount" in data:
         beancount_table = _require_table(
@@ -938,16 +941,19 @@ def load_config(root: Path) -> ProjectConfig:
         categories=categories,
         beancount_start=beancount_start,
         corporate_actions=corporate_actions,
+        vault=vault,
     )
 
 
-def starter_config(entity: str) -> str:
+def starter_config(entity: str, *, vault: str | None = None) -> str:
     """Starter jbt.toml template written by `jbt init`."""
     validated = EntityId(entity)
+    vault_line = f"vault = {json.dumps(vault)}\n" if vault is not None else ""
     return (
         f'entity = "{validated.value}"\n'
         'default_currency = "USD"\n'
         'timezone = "Etc/UTC"\n'
+        f"{vault_line}"
         "\n"
         "# [accounts.checking]\n"
         '# name = "Checking"\n'

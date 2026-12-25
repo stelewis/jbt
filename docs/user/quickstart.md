@@ -16,7 +16,7 @@ One workspace records one natural or legal person (household views consolidate m
 - `corrections.json` — append-only guarded manual corrections (Git-tracked)
 - `sources.json` — manifest of imported files and remembered account bindings (Git-tracked)
 - `.gitignore` — keeps `vault/`, `out/`, and lock/staging files out of Git
-- `vault/` — immutable content-addressed archive of original downloads (pass `--vault <dir>` on commands to store it outside the workspace)
+- `vault/` — immutable content-addressed archive of original downloads (pass `jbt init --vault <dir>` or set `vault = "~/..."` in `jbt.toml` to store it outside the workspace)
 
 ## 2. Configure accounts and rules
 

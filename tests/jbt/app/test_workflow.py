@@ -834,32 +834,44 @@ def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
     assert len(payload["source_check_failures"]) == 1
 
 
-def test_init_gitignore_and_external_vault_workflow(tmp_path: Path) -> None:
+def test_init_gitignore_and_external_vault_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workspace = tmp_path / "workspace"
-    external_vault = tmp_path / "backup-vault"
+    fake_home = tmp_path / "home"
+    external_vault = fake_home / "Sync" / "finances-vault"
+    monkeypatch.setenv("HOME", str(fake_home))
     runner = CliRunner()
 
     init_res = runner.invoke(
         cli,
-        ["init", "--root", str(workspace), "--vault", str(external_vault)],
+        ["init", "--root", str(workspace), "--vault", "~/Sync/finances-vault"],
     )
     assert init_res.exit_code == 0
     assert external_vault.is_dir()
     assert not (workspace / "vault").exists()
+    assert 'vault = "~/Sync/finances-vault"' in (workspace / "jbt.toml").read_text(
+        encoding="utf-8"
+    )
     gitignore = (workspace / ".gitignore").read_text(encoding="utf-8")
     assert "vault/\n" in gitignore
     assert "out/\n" in gitignore
     assert ".jbt.lock\n" in gitignore
 
     _write_checking_card_config(workspace)
+    # Preserve the configured external vault path in jbt.toml.
+    (workspace / "jbt.toml").write_text(
+        'vault = "~/Sync/finances-vault"\n'
+        + (workspace / "jbt.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
     imp_res = runner.invoke(
         cli,
         [
             "import",
             "--root",
             str(workspace),
-            "--vault",
-            str(external_vault),
             "--scope",
             "bank-feed",
             "--bind",
@@ -880,8 +892,6 @@ def test_init_gitignore_and_external_vault_workflow(tmp_path: Path) -> None:
             "build",
             "--root",
             str(workspace),
-            "--vault",
-            str(external_vault),
             "--as-of",
             "2026-01-31",
             "--json",
@@ -890,7 +900,8 @@ def test_init_gitignore_and_external_vault_workflow(tmp_path: Path) -> None:
     assert build_res.exit_code == 0
     assert json.loads(build_res.output)["ok"] is True
 
-    # Without --vault, build looks in <root>/vault and fails explicitly.
+    # Removing vault from jbt.toml falls back to <root>/vault and fails explicitly.
+    _write_checking_card_config(workspace)
     missing_res = runner.invoke(
         cli,
         ["build", "--root", str(workspace), "--as-of", "2026-01-31"],

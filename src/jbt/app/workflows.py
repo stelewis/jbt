@@ -76,10 +76,13 @@ def init_project(
     root: Path,
     *,
     entity: str = "personal",
-    vault_dir: Path | None = None,
+    vault_dir: str | Path | None = None,
 ) -> None:
     """Create a starter jbt workspace with config, rules, .gitignore, and vault."""
-    starter = starter_config(entity)
+    starter = starter_config(
+        entity,
+        vault=str(vault_dir) if vault_dir is not None else None,
+    )
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / CONFIG_FILENAME
     if config_path.exists():
@@ -189,10 +192,10 @@ def import_file(
     reference: str | None = None,
     bindings: Mapping[str, str | None] | None = None,
     prompter: BindPrompter | None = None,
-    vault_dir: Path | None = None,
 ) -> tuple[SourceEntry, list[str]]:
     """Archive a raw file, extract it, and apply remembered or explicit bindings."""
     config = load_config(root)
+    vault_dir = resolve_vault_dir(root, config.vault)
     with source_path.open("rb") as handle:
         head = handle.read(2048)
     resolved_importer = importer or detect_importer(source_path, head)
@@ -289,7 +292,7 @@ def find_event(result: BuildResult, txn_id: str) -> Event:
     return matches[0]
 
 
-def fix_transaction(  # noqa: PLR0913
+def fix_transaction(
     root: Path,
     txn_id: str,
     *,
@@ -299,7 +302,6 @@ def fix_transaction(  # noqa: PLR0913
     splits: tuple[SplitItem, ...] = (),
     reason: str = "manual correction",
     as_of: date | None = None,
-    vault_dir: Path | None = None,
 ) -> Correction:
     """Append a guarded correction targeting a resolved transaction ID."""
     if category is None and payee is None and narration is None and not splits:
@@ -309,7 +311,7 @@ def fix_transaction(  # noqa: PLR0913
         message = "specify either --category or --split, not both"
         raise ValueError(message)
     with project_lock(root):
-        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
+        result = run_build(root, as_of=as_of)
         known_cats = result.config.category_map()
         if category is not None and category not in known_cats:
             message = f"unknown category {category!r}; declare it in {CONFIG_FILENAME}"
@@ -350,11 +352,10 @@ def link_transfer(
     *,
     reason: str = "internal transfer",
     as_of: date | None = None,
-    vault_dir: Path | None = None,
 ) -> TransferLink:
     """Link an outgoing and incoming transaction as a conserving internal transfer."""
     with project_lock(root):
-        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
+        result = run_build(root, as_of=as_of)
         out_event = find_event(result, outgoing_id)
         in_event = find_event(result, incoming_id)
         cost_instruments = frozenset(

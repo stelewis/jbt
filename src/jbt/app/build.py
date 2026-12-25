@@ -39,7 +39,7 @@ from jbt.app.reconcile import (
 )
 from jbt.app.rules import load_rules
 from jbt.app.transfers import StaleTransfer, apply_transfers, load_transfers
-from jbt.app.vault import SourceEntry, load_sources
+from jbt.app.vault import SourceEntry, load_sources, resolve_vault_dir
 from jbt.checks.coverage import (
     Claim,
     CoverageOutcome,
@@ -741,14 +741,10 @@ def _evaluate_source_checks(
     return evaluate_source_checks(bounded_intervals, bounded_points)
 
 
-def run_build(
-    root: Path,
-    *,
-    as_of: date | None = None,
-    vault_dir: Path | None = None,
-) -> BuildResult:
+def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     """Execute the deterministic rebuild from TOML config and vault."""
     config = load_config(root)
+    vault_dir = resolve_vault_dir(root, config.vault)
     rules = load_rules(root, config.entity)
     sources = load_sources(root)
     corrections = load_corrections(root)
