@@ -10,42 +10,36 @@ from typing import TYPE_CHECKING
 
 import click
 
-from jbt.app.build import run_build
-from jbt.app.config import ConfigError, parse_decimal
-from jbt.app.corrections import CorrectionError, SplitItem
-from jbt.app.formatters import (
-    build_json,
-    format_build_summary,
-    format_review,
-    format_show,
-    review_json,
-)
-from jbt.app.manual import ManualSplit, ManualTransaction
-from jbt.app.transfers import TransferError
-from jbt.app.vault import VaultError, project_lock
-from jbt.app.workflows import (
-    add_manual_transaction,
-    fix_transaction,
-    import_file,
-    init_project,
-    link_transfer,
-    publish_build,
-)
-from jbt.sinks.beancount import BeancountRenderError
-from jbt.sinks.parquet import ParquetRenderError
-
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-_CLI_ERRORS = (
-    BeancountRenderError,
-    ConfigError,
-    CorrectionError,
-    ParquetRenderError,
-    TransferError,
-    VaultError,
-    ValueError,
-)
+    from jbt.app.corrections import SplitItem
+
+_CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
+_VAULT_HELP = "Vault directory for archived source blobs.  [default: <root>/vault]"
+_AS_OF_HELP = "Reporting date (defaults to latest observed date)."
+
+
+def _cli_errors() -> tuple[type[Exception], ...]:
+    from jbt.app.config import ConfigError  # noqa: PLC0415
+    from jbt.app.corrections import CorrectionError  # noqa: PLC0415
+    from jbt.app.transfers import TransferError  # noqa: PLC0415
+    from jbt.app.vault import VaultError  # noqa: PLC0415
+
+    return (
+        ConfigError,
+        CorrectionError,
+        TransferError,
+        VaultError,
+        ValueError,
+    )
+
+
+def _build_errors() -> tuple[type[Exception], ...]:
+    from jbt.sinks.beancount import BeancountRenderError  # noqa: PLC0415
+    from jbt.sinks.parquet import ParquetRenderError  # noqa: PLC0415
+
+    return (*_cli_errors(), BeancountRenderError, ParquetRenderError)
 
 
 class _IsoDateParam(click.ParamType):
@@ -84,6 +78,9 @@ def _parse_bind_args(raw: Sequence[str]) -> dict[str, str | None]:
 
 
 def _parse_split_args(raw: Sequence[str]) -> tuple[SplitItem, ...]:
+    from jbt.app.config import parse_decimal  # noqa: PLC0415
+    from jbt.app.corrections import SplitItem  # noqa: PLC0415
+
     items: list[SplitItem] = []
     for entry in raw:
         if "=" not in entry:
@@ -121,6 +118,7 @@ def _fail(exc: Exception) -> None:
 
 
 @click.group(
+    context_settings=_CONTEXT_SETTINGS,
     help="Reproducible financial records from archived source documents.",
 )
 def cli() -> None:
@@ -132,18 +130,29 @@ def cli() -> None:
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
 )
 @click.option(
     "--entity",
     default="personal",
+    show_default=True,
     help="Natural or legal person identifier for this record.",
 )
-def cmd_init(root: Path, entity: str) -> None:
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
+)
+def cmd_init(root: Path, entity: str, vault_dir: Path | None) -> None:
     """Initialize a new jbt workspace."""
+    from jbt.app.workflows import init_project  # noqa: PLC0415
+
     try:
-        init_project(root, entity=entity)
-    except _CLI_ERRORS as exc:
+        init_project(root, entity=entity, vault_dir=vault_dir)
+    except _cli_errors() as exc:
         _fail(exc)
     click.echo(f"Initialized jbt workspace in {root}")
 
@@ -154,7 +163,15 @@ def cmd_init(root: Path, entity: str) -> None:
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
+)
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
 )
 @click.option("--importer", default=None, help="Override auto-detected importer.")
 @click.option("--scope", default=None, help="Source namespace for bindings and IDs.")
@@ -163,16 +180,18 @@ def cmd_init(root: Path, entity: str) -> None:
     "--bind",
     "bind_args",
     multiple=True,
-    help="Bind SECTION=ACCOUNT (or SECTION=ignore).",
+    help="Bind SECTION=ACCOUNT or SECTION=ignore (repeatable).",
 )
 @click.option(
     "--prompt/--no-prompt",
     default=True,
+    show_default=True,
     help="Prompt interactively for unbound sections.",
 )
 def cmd_import(
     files: tuple[Path, ...],
     root: Path,
+    vault_dir: Path | None,
     importer: str | None,
     scope: str | None,
     reference: str | None,
@@ -181,6 +200,8 @@ def cmd_import(
     prompt: bool,
 ) -> None:
     """Archive and import source files."""
+    from jbt.app.workflows import import_file  # noqa: PLC0415
+
     try:
         explicit = _parse_bind_args(bind_args)
         prompter = _interactive_prompter if prompt else None
@@ -194,6 +215,7 @@ def cmd_import(
                 reference=ref,
                 bindings=explicit,
                 prompter=prompter,
+                vault_dir=vault_dir,
             )
             click.echo(
                 f"Imported {path.name} as {entry.reference!r} "
@@ -201,18 +223,29 @@ def cmd_import(
             )
             for line in notes:
                 click.echo(line)
-    except _CLI_ERRORS as exc:
+    except _cli_errors() as exc:
         _fail(exc)
 
 
-@cli.command("build")
+@cli.command(
+    "build",
+    short_help="Rebuild records, reconcile balances, and publish outputs.",
+)
 @click.option(
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
 )
-@click.option("--as-of", type=ISO_DATE, default=None, help="Reporting date.")
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
+)
+@click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
 @click.option(
     "--beancount",
     is_flag=True,
@@ -221,18 +254,25 @@ def cmd_import(
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
 def cmd_build(
     root: Path,
+    vault_dir: Path | None,
     as_of: date | None,
     *,
     beancount: bool,
     as_json: bool,
 ) -> None:
     """Rebuild financial records, reconcile balances, and publish outputs."""
+    from jbt.app.build import run_build  # noqa: PLC0415
+    from jbt.app.formatters import build_json, format_build_summary  # noqa: PLC0415
+    from jbt.app.vault import project_lock  # noqa: PLC0415
+    from jbt.app.workflows import publish_build  # noqa: PLC0415
+    from jbt.sinks.beancount import BeancountRenderError  # noqa: PLC0415
+
     try:
         with project_lock(root):
-            result = run_build(root, as_of=as_of)
+            result = run_build(root, as_of=as_of, vault_dir=vault_dir)
             if result.ok:
                 publish_build(root, result, beancount=True if beancount else None)
-    except _CLI_ERRORS as exc:
+    except _build_errors() as exc:
         _fail(exc)
     if not result.ok and beancount:
         _fail(BeancountRenderError("cannot render Beancount for a build with errors"))
@@ -249,15 +289,32 @@ def cmd_build(
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
 )
-@click.option("--as-of", type=ISO_DATE, default=None, help="Reporting date.")
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
+)
+@click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
-def cmd_review(root: Path, as_of: date | None, *, as_json: bool) -> None:
+def cmd_review(
+    root: Path,
+    vault_dir: Path | None,
+    as_of: date | None,
+    *,
+    as_json: bool,
+) -> None:
     """List uncategorized, blocked, and stale items."""
+    from jbt.app.build import run_build  # noqa: PLC0415
+    from jbt.app.formatters import format_review, review_json  # noqa: PLC0415
+
     try:
-        result = run_build(root, as_of=as_of)
-    except _CLI_ERRORS as exc:
+        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
+    except _cli_errors() as exc:
         _fail(exc)
     if as_json:
         click.echo(json.dumps(review_json(result), indent=2))
@@ -271,7 +328,15 @@ def cmd_review(root: Path, as_of: date | None, *, as_json: bool) -> None:
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
+)
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
 )
 @click.option("--category", default=None, help="Assign category key.")
 @click.option("--payee", default=None, help="Override payee.")
@@ -282,11 +347,17 @@ def cmd_review(root: Path, as_of: date | None, *, as_json: bool) -> None:
     multiple=True,
     help="Split boundary leg as CATEGORY=AMOUNT (repeatable, must conserve total).",
 )
-@click.option("--reason", default="manual correction", help="Reason for edit.")
-@click.option("--as-of", type=ISO_DATE, default=None, help="Reporting date.")
-def cmd_fix(
+@click.option(
+    "--reason",
+    default="manual correction",
+    show_default=True,
+    help="Reason for edit.",
+)
+@click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
+def cmd_fix(  # noqa: PLR0913, PLR0917
     txn_id: str,
     root: Path,
+    vault_dir: Path | None,
     category: str | None,
     payee: str | None,
     narration: str | None,
@@ -295,6 +366,8 @@ def cmd_fix(
     as_of: date | None,
 ) -> None:
     """Record a guarded correction or conserving split on a transaction."""
+    from jbt.app.workflows import fix_transaction  # noqa: PLC0415
+
     try:
         splits = _parse_split_args(split_args) if split_args else ()
         correction = fix_transaction(
@@ -306,8 +379,9 @@ def cmd_fix(
             splits=splits,
             reason=reason,
             as_of=as_of,
+            vault_dir=vault_dir,
         )
-    except _CLI_ERRORS as exc:
+    except _cli_errors() as exc:
         _fail(exc)
     click.echo(f"Recorded {correction.id} for {correction.txn_id}")
 
@@ -319,21 +393,44 @@ def cmd_fix(
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
 )
-@click.option("--reason", default="internal transfer", help="Reason for link.")
-@click.option("--as-of", type=ISO_DATE, default=None, help="Reporting date.")
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
+)
+@click.option(
+    "--reason",
+    default="internal transfer",
+    show_default=True,
+    help="Reason for link.",
+)
+@click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
 def cmd_link(
     outgoing_id: str,
     incoming_id: str,
     root: Path,
+    vault_dir: Path | None,
     reason: str,
     as_of: date | None,
 ) -> None:
     """Link an outgoing and incoming transaction as an internal transfer."""
+    from jbt.app.workflows import link_transfer  # noqa: PLC0415
+
     try:
-        link = link_transfer(root, outgoing_id, incoming_id, reason=reason, as_of=as_of)
-    except _CLI_ERRORS as exc:
+        link = link_transfer(
+            root,
+            outgoing_id,
+            incoming_id,
+            reason=reason,
+            as_of=as_of,
+            vault_dir=vault_dir,
+        )
+    except _cli_errors() as exc:
         _fail(exc)
     click.echo(
         f"Linked {link.id}: {link.outgoing_txn_id[:12]} -> {link.incoming_txn_id[:12]}"
@@ -345,6 +442,7 @@ def cmd_link(
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
 )
 @click.option("--date", "when", type=ISO_DATE, required=True, help="Transaction date.")
@@ -358,7 +456,7 @@ def cmd_link(
     "--split",
     "split_args",
     multiple=True,
-    help="Split category allocation as CATEGORY=AMOUNT.",
+    help="Split category allocation as CATEGORY=AMOUNT (repeatable).",
 )
 @click.option("--id", "txn_id", default=None, help="Explicit manual transaction ID.")
 def cmd_add(  # noqa: PLR0913, PLR0917
@@ -374,6 +472,10 @@ def cmd_add(  # noqa: PLR0913, PLR0917
     txn_id: str | None,
 ) -> None:
     """Add a manual transaction to manual.toml."""
+    from jbt.app.config import parse_decimal  # noqa: PLC0415
+    from jbt.app.manual import ManualSplit, ManualTransaction  # noqa: PLC0415
+    from jbt.app.workflows import add_manual_transaction  # noqa: PLC0415
+
     try:
         parsed_splits = tuple(
             ManualSplit(category=sp.category, amount=sp.amount)
@@ -393,26 +495,45 @@ def cmd_add(  # noqa: PLR0913, PLR0917
                 splits=parsed_splits,
             ),
         )
-    except _CLI_ERRORS as exc:
+    except _cli_errors() as exc:
         _fail(exc)
     click.echo(f"Added manual transaction {item.id} to manual.toml")
 
 
-@cli.command("show")
+@cli.command(
+    "show",
+    short_help="Inspect a transaction's facts, rules, corrections, and lots.",
+)
 @click.argument("txn_id")
 @click.option(
     "--root",
     type=click.Path(path_type=Path),
     default=Path(),
+    show_default=True,
     help="Workspace directory.",
 )
-@click.option("--as-of", type=ISO_DATE, default=None, help="Reporting date.")
-def cmd_show(txn_id: str, root: Path, as_of: date | None) -> None:
+@click.option(
+    "--vault",
+    "vault_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help=_VAULT_HELP,
+)
+@click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
+def cmd_show(
+    txn_id: str,
+    root: Path,
+    vault_dir: Path | None,
+    as_of: date | None,
+) -> None:
     """Inspect a transaction's source facts, rules, corrections, and lot slices."""
+    from jbt.app.build import run_build  # noqa: PLC0415
+    from jbt.app.formatters import format_show  # noqa: PLC0415
+
     try:
-        result = run_build(root, as_of=as_of)
+        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
         output = format_show(result, txn_id)
-    except _CLI_ERRORS as exc:
+    except _cli_errors() as exc:
         _fail(exc)
     click.echo(output)
 

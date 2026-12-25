@@ -65,11 +65,10 @@ class AccountBasis(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class OpeningConfig:
-    """Account opening balance: either explicit amount or adopted from a source."""
+    """Account opening balance declared explicitly in jbt.toml."""
 
     when: date
-    amount: ExactDecimal | None
-    from_source: str | None
+    amount: ExactDecimal
     currency: str | None
 
 
@@ -326,22 +325,18 @@ def _optional_date(
     return parse_date(mapping[key], f"{location}.{key}")
 
 
+_OPENING_KEYS = frozenset({"date", "amount", "currency"})
+
+
 def _parse_opening(raw: object, location: str) -> OpeningConfig:
     table = _require_table(raw, location)
+    _reject_unknown_keys(table, _OPENING_KEYS, location)
     when = parse_date(table.get("date"), f"{location}.date")
-    amount = _optional_decimal(table, "amount", location)
-    from_source = _nullable_str(table, "from_source", location)
-    if amount is None and from_source is None:
-        message = f"{location}: specify either 'amount' or 'from_source'"
-        raise ConfigError(message)
-    if amount is not None and from_source is not None:
-        message = f"{location}: specify 'amount' or 'from_source', not both"
-        raise ConfigError(message)
+    amount = parse_decimal(table.get("amount"), location=f"{location}.amount")
     currency = _nullable_str(table, "currency", location)
     return OpeningConfig(
         when=when,
         amount=amount,
-        from_source=from_source,
         currency=currency,
     )
 
@@ -504,7 +499,10 @@ def _parse_account(
     try:
         kind = AccountKind(kind_raw)
     except ValueError:
-        message = f"{loc}.kind: unsupported kind {kind_raw!r}"
+        allowed = ", ".join(k.value for k in AccountKind)
+        message = (
+            f"{loc}.kind: unsupported kind {kind_raw!r}; expected one of: {allowed}"
+        )
         raise ConfigError(message) from None
     default_basis = (
         AccountBasis.TRADE_DATE
@@ -953,7 +951,7 @@ def starter_config(entity: str) -> str:
         "\n"
         "# [accounts.checking]\n"
         '# name = "Checking"\n'
-        '# kind = "checking"\n'
+        '# kind = "checking"  # checking | savings | card | brokerage\n'
         '# currency = "USD"\n'
         '# beancount = "Assets:Bank:Checking"\n'
         '# opening = { date = 2026-01-01, amount = "100.00" }\n'

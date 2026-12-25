@@ -31,15 +31,7 @@ from jbt.sinks.beancount import render_beancount
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "checking-card"
 
 
-def _write_checking_card_config(
-    root: Path, *, opening_mode: str = "from_source"
-) -> None:
-    if opening_mode == "from_source":
-        checking_open = 'opening = { date = 2026-01-01, from_source = "prior" }'
-        card_open = 'opening = { date = 2026-01-01, from_source = "prior" }'
-    else:
-        checking_open = 'opening = { date = 2026-01-01, amount = "100.00" }'
-        card_open = 'opening = { date = 2026-01-01, amount = "0.00" }'
+def _write_checking_card_config(root: Path) -> None:
     (root / "jbt.toml").write_text(
         'entity = "household"\n'
         'default_currency = "USD"\n'
@@ -50,14 +42,14 @@ def _write_checking_card_config(
         'kind = "checking"\n'
         'currency = "USD"\n'
         'beancount = "Assets:Bank:Checking"\n'
-        f"{checking_open}\n"
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
         "\n"
         "[accounts.card]\n"
         'name = "Card"\n'
         'kind = "card"\n'
         'currency = "USD"\n'
         'beancount = "Liabilities:Card"\n'
-        f"{card_open}\n"
+        'opening = { date = 2026-01-01, amount = "0.00" }\n'
         "\n"
         "[categories]\n"
         'income = { type = "income", beancount = "Income:General" }\n'
@@ -128,7 +120,7 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
 
 def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
     init_project(tmp_path)
-    _write_checking_card_config(tmp_path, opening_mode="explicit")
+    _write_checking_card_config(tmp_path)
     import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
@@ -171,7 +163,7 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
 
 def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
     init_project(tmp_path)
-    _write_checking_card_config(tmp_path, opening_mode="explicit")
+    _write_checking_card_config(tmp_path)
     entry, _ = import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
@@ -196,7 +188,7 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
 
 def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:
     init_project(tmp_path)
-    _write_checking_card_config(tmp_path, opening_mode="from_source")
+    _write_checking_card_config(tmp_path)
 
     # Import prior.ofx with no bindings first, then rebind via a second import.
     unbound, _ = import_file(tmp_path, EXAMPLES / "prior.ofx", scope="bank-feed")
@@ -491,7 +483,7 @@ def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(
 
 def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> None:
     init_project(tmp_path)
-    _write_checking_card_config(tmp_path, opening_mode="explicit")
+    _write_checking_card_config(tmp_path)
 
     import_file(
         tmp_path,
@@ -840,3 +832,107 @@ def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
     payload = review_json(res)
     assert isinstance(payload["source_check_failures"], list)
     assert len(payload["source_check_failures"]) == 1
+
+
+def test_init_gitignore_and_external_vault_workflow(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    external_vault = tmp_path / "backup-vault"
+    runner = CliRunner()
+
+    init_res = runner.invoke(
+        cli,
+        ["init", "--root", str(workspace), "--vault", str(external_vault)],
+    )
+    assert init_res.exit_code == 0
+    assert external_vault.is_dir()
+    assert not (workspace / "vault").exists()
+    gitignore = (workspace / ".gitignore").read_text(encoding="utf-8")
+    assert "vault/\n" in gitignore
+    assert "out/\n" in gitignore
+    assert ".jbt.lock\n" in gitignore
+
+    _write_checking_card_config(workspace)
+    imp_res = runner.invoke(
+        cli,
+        [
+            "import",
+            "--root",
+            str(workspace),
+            "--vault",
+            str(external_vault),
+            "--scope",
+            "bank-feed",
+            "--bind",
+            "1=checking",
+            "--bind",
+            "2=card",
+            "--no-prompt",
+            str(EXAMPLES / "main.ofx"),
+        ],
+    )
+    assert imp_res.exit_code == 0
+    assert len(list(external_vault.iterdir())) == 1
+    assert not (workspace / "vault").exists()
+
+    build_res = runner.invoke(
+        cli,
+        [
+            "build",
+            "--root",
+            str(workspace),
+            "--vault",
+            str(external_vault),
+            "--as-of",
+            "2026-01-31",
+            "--json",
+        ],
+    )
+    assert build_res.exit_code == 0
+    assert json.loads(build_res.output)["ok"] is True
+
+    # Without --vault, build looks in <root>/vault and fails explicitly.
+    missing_res = runner.invoke(
+        cli,
+        ["build", "--root", str(workspace), "--as-of", "2026-01-31"],
+    )
+    assert missing_res.exit_code == 2
+    assert "missing vault object" in missing_res.output
+
+
+def test_init_preserves_existing_gitignore(tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_text("custom-ignore\n", encoding="utf-8")
+    init_project(tmp_path)
+    assert (tmp_path / ".gitignore").read_text(encoding="utf-8") == "custom-ignore\n"
+
+
+def test_config_rejects_from_source_and_lists_account_kinds(tmp_path: Path) -> None:
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n'
+        "[accounts.checking]\n"
+        'kind = "checking"\n'
+        'opening = { date = 2026-01-01, from_source = "prior" }\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=r"unknown key\(s\): from_source"):
+        load_config(tmp_path)
+
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n[accounts.mystery]\nkind = "wallet"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ConfigError,
+        match=r"expected one of: checking, savings, card, brokerage",
+    ):
+        load_config(tmp_path)
+
+
+def test_cli_help_shows_defaults() -> None:
+    runner = CliRunner()
+    init_help = runner.invoke(cli, ["init", "--help"])
+    assert init_help.exit_code == 0
+    normalized = " ".join(init_help.output.split())
+    assert "[default: .]" in normalized
+    assert "[default: personal]" in normalized
+    assert "[default: <root>/vault]" in normalized
+    assert "-h, --help" in normalized

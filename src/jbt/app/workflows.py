@@ -41,7 +41,6 @@ from jbt.app.transfers import (
 )
 from jbt.app.vault import (
     SOURCES_FILENAME,
-    VAULT_DIR,
     SourceEntry,
     VaultError,
     detect_importer,
@@ -50,6 +49,7 @@ from jbt.app.vault import (
     project_lock,
     publish_outputs_atomic,
     remembered_bindings,
+    resolve_vault_dir,
     save_sources,
     store_bytes,
     write_text_atomic,
@@ -57,8 +57,6 @@ from jbt.app.vault import (
 from jbt.domain.inventory import MeasurementKind
 from jbt.domain.quantity import EventState
 from jbt.observations.model import BalanceAssertion, Transaction
-from jbt.sinks.beancount import render_beancount
-from jbt.sinks.parquet import render_parquet_tables
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -70,20 +68,31 @@ if TYPE_CHECKING:
 
 type BindPrompter = Callable[[int, str, str, tuple[str, ...]], str | None]
 
+_GITIGNORE_FILENAME = ".gitignore"
+_STARTER_GITIGNORE = "vault/\nout/\n.jbt.lock\n.out-staging-*\n.out-previous\n"
 
-def init_project(root: Path, *, entity: str = "personal") -> None:
-    """Create a starter jbt workspace with jbt.toml, rules.toml, and vault/."""
+
+def init_project(
+    root: Path,
+    *,
+    entity: str = "personal",
+    vault_dir: Path | None = None,
+) -> None:
+    """Create a starter jbt workspace with config, rules, .gitignore, and vault."""
     starter = starter_config(entity)
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / CONFIG_FILENAME
     if config_path.exists():
         message = f"{config_path} already exists"
         raise ConfigError(message)
-    (root / VAULT_DIR).mkdir(exist_ok=True)
+    resolve_vault_dir(root, vault_dir).mkdir(parents=True, exist_ok=True)
     write_text_atomic(config_path, starter)
     write_text_atomic(root / RULES_FILENAME, starter_rules())
     write_text_atomic(root / SOURCES_FILENAME, "[]\n")
     write_text_atomic(root / CORRECTIONS_FILENAME, "[]\n")
+    gitignore_path = root / _GITIGNORE_FILENAME
+    if not gitignore_path.exists():
+        write_text_atomic(gitignore_path, _STARTER_GITIGNORE)
 
 
 def _resolve_section_target(
@@ -180,6 +189,7 @@ def import_file(
     reference: str | None = None,
     bindings: Mapping[str, str | None] | None = None,
     prompter: BindPrompter | None = None,
+    vault_dir: Path | None = None,
 ) -> tuple[SourceEntry, list[str]]:
     """Archive a raw file, extract it, and apply remembered or explicit bindings."""
     config = load_config(root)
@@ -206,7 +216,7 @@ def import_file(
 
     with project_lock(root):
         entries = load_sources(root)
-        digest = store_bytes(root, data)
+        digest = store_bytes(root, data, vault_dir=vault_dir)
         for idx, existing in enumerate(entries):
             if existing.reference == resolved_ref and existing.sha256 != digest:
                 message = (
@@ -279,7 +289,7 @@ def find_event(result: BuildResult, txn_id: str) -> Event:
     return matches[0]
 
 
-def fix_transaction(
+def fix_transaction(  # noqa: PLR0913
     root: Path,
     txn_id: str,
     *,
@@ -289,6 +299,7 @@ def fix_transaction(
     splits: tuple[SplitItem, ...] = (),
     reason: str = "manual correction",
     as_of: date | None = None,
+    vault_dir: Path | None = None,
 ) -> Correction:
     """Append a guarded correction targeting a resolved transaction ID."""
     if category is None and payee is None and narration is None and not splits:
@@ -298,7 +309,7 @@ def fix_transaction(
         message = "specify either --category or --split, not both"
         raise ValueError(message)
     with project_lock(root):
-        result = run_build(root, as_of=as_of)
+        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
         known_cats = result.config.category_map()
         if category is not None and category not in known_cats:
             message = f"unknown category {category!r}; declare it in {CONFIG_FILENAME}"
@@ -339,10 +350,11 @@ def link_transfer(
     *,
     reason: str = "internal transfer",
     as_of: date | None = None,
+    vault_dir: Path | None = None,
 ) -> TransferLink:
     """Link an outgoing and incoming transaction as a conserving internal transfer."""
     with project_lock(root):
-        result = run_build(root, as_of=as_of)
+        result = run_build(root, as_of=as_of, vault_dir=vault_dir)
         out_event = find_event(result, outgoing_id)
         in_event = find_event(result, incoming_id)
         cost_instruments = frozenset(
@@ -391,6 +403,10 @@ def publish_build(
     beancount: bool | None = None,
 ) -> Path:
     """Write Parquet tables and optional Beancount ledger atomically to out/."""
+    # Defer sink imports so non-publishing commands avoid pyarrow startup cost.
+    from jbt.sinks.beancount import render_beancount  # noqa: PLC0415
+    from jbt.sinks.parquet import render_parquet_tables  # noqa: PLC0415
+
     files = render_parquet_tables(result)
     has_bc_paths = bool(result.config.accounts) and all(
         acc.beancount is not None for acc in result.config.accounts

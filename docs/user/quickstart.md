@@ -15,7 +15,8 @@ One workspace records one natural or legal person (household views consolidate m
 - `rules.toml` — ordered classification and enrichment rules (Git-tracked)
 - `corrections.json` — append-only guarded manual corrections (Git-tracked)
 - `sources.json` — manifest of imported files and remembered account bindings (Git-tracked)
-- `vault/` — immutable content-addressed archive of original downloads
+- `.gitignore` — keeps `vault/`, `out/`, and lock/staging files out of Git
+- `vault/` — immutable content-addressed archive of original downloads (pass `--vault <dir>` on commands to store it outside the workspace)
 
 ## 2. Configure accounts and rules
 
@@ -31,7 +32,7 @@ name = "Checking"
 kind = "checking"
 currency = "USD"
 beancount = "Assets:Bank:Checking"
-opening = { date = 2026-01-01, from_source = "prior" }
+opening = { date = 2026-01-01, amount = "100.00" }
 coverage = { cadence = "monthly", lag_days = 5 }
 
 [accounts.card]
@@ -39,7 +40,7 @@ name = "Card"
 kind = "card"
 currency = "USD"
 beancount = "Liabilities:Card"
-opening = { date = 2026-01-01, from_source = "prior" }
+opening = { date = 2026-01-01, amount = "0.00" }
 # For billing-cycle cards, use:
 # coverage = { cadence = "monthly_cycle", start = 2026-01-16, cycle_end_day = 15, tolerance_days = 2, lag_days = 5 }
 
@@ -109,7 +110,7 @@ currency = "USD"
 basis = "trade_date"
 beancount = "Assets:Broker:Cash"
 beancount_holdings = { example = "Assets:Broker:Shares" }
-opening = { date = 2026-01-05, from_source = "flex-opening" }
+opening = { date = 2026-01-05, amount = "100.00" }
 opening_lots = [
   { date = 2026-01-05, acquired = 2025-10-06, instrument = "example", units = "2", principal = "20.00", fees = "2.00", currency = "USD" }
 ]

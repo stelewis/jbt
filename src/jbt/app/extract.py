@@ -187,11 +187,13 @@ def extract_bytes(data: bytes, *, importer_name: str) -> Extraction:
     return extract(resolve_importer(importer_name), data)
 
 
-def extract_source(root: Path, entry: SourceEntry) -> ExtractedSource | None:
+def extract_source(
+    root: Path, entry: SourceEntry, *, vault_dir: Path | None = None
+) -> ExtractedSource | None:
     """Read verified bytes from vault/ and extract if an importer is bound."""
     if entry.importer is None or entry.scope is None:
         return None
-    data = read_verified_bytes(root, entry.sha256)
+    data = read_verified_bytes(root, entry.sha256, vault_dir=vault_dir)
     extraction = extract_bytes(data, importer_name=entry.importer)
     return ExtractedSource(entry=entry, extraction=extraction)
 

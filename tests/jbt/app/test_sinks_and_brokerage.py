@@ -42,14 +42,14 @@ def test_checking_card_beancount_and_duckdb_tables(tmp_path: Path) -> None:
         'kind = "checking"\n'
         'currency = "USD"\n'
         'beancount = "Assets:Bank:Checking"\n'
-        'opening = { date = 2026-01-01, from_source = "prior" }\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
         "\n"
         "[accounts.card]\n"
         'name = "Card"\n'
         'kind = "card"\n'
         'currency = "USD"\n'
         'beancount = "Liabilities:Card"\n'
-        'opening = { date = 2026-01-01, from_source = "prior" }\n'
+        'opening = { date = 2026-01-01, amount = "0.00" }\n'
         "\n"
         "[categories]\n"
         'income = { type = "income", beancount = "Income:General" }\n'
@@ -127,7 +127,7 @@ def _write_ibkr_config(root: Path, *, inventory: str = "individual") -> None:
         'basis = "trade_date"\n'
         'beancount = "Assets:Broker:Cash"\n'
         'beancount_holdings = { example = "Assets:Broker:Shares" }\n'
-        'opening = { date = 2026-01-05, from_source = "flex-opening" }\n'
+        'opening = { date = 2026-01-05, amount = "100.00" }\n'
         "opening_lots = [\n"
         '  { date = 2026-01-05, acquired = 2025-10-06, instrument = "example", '
         'units = "2", principal = "20.00", fees = "2.00", currency = "USD" }\n'

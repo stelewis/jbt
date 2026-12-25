@@ -30,7 +30,7 @@ Keep the account's operating `currency` and list **additional** cash codes on it
 
 The [synthetic opening](../../examples/brokerage/flex-portfolio-opening.xml) starts with USD 100, EUR −30 and three borrowed shares. The [activity report](../../examples/brokerage/flex-portfolio-activity.xml) adds USD 40 and withdraws USD 5, leaving USD 135. An EUR 12 gross dividend, EUR 2.50 withholding and EUR 20 cover leave EUR −40.50 and two shares owed.
 
-Declare `opening` and `opening_lots` on `[accounts.<key>]` in `jbt.toml` (using `from_source` or explicit amounts/currencies) for each opening cash and share position. An omitted holding is unknown, not zero.
+Declare `opening` and `opening_lots` on `[accounts.<key>]` in `jbt.toml` (with explicit amounts and currencies) for each opening cash and share position. An omitted holding is unknown, not zero.
 
 ## Cancellation and correction limits
 

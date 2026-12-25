@@ -162,7 +162,6 @@ def _position_key(account: str, commodity: str) -> SemanticKey:
 
 def _opening_events_and_lots(
     config: ProjectConfig,
-    balances: tuple[ObservedBalance, ...],
 ) -> tuple[tuple[Event, ...], tuple[OpeningLot, ...]]:
     entity = config.entity
     instruments = config.instrument_map()
@@ -174,33 +173,7 @@ def _opening_events_and_lots(
             opening = account.opening
             commodity = opening.currency or account.currency
             amount = opening.amount
-            if amount is None and opening.from_source is not None:
-                matched = [
-                    b
-                    for b in balances
-                    if b.source_ref == opening.from_source
-                    and b.account == account.key
-                    and b.commodity == commodity
-                    and b.basis == account.basis
-                    and b.boundary == opening.when
-                ]
-                if not matched:
-                    message = (
-                        f"accounts.{account.key}.opening: no {commodity} "
-                        f"({account.basis.value}) balance point matching "
-                        f"{opening.when.isoformat()} in source {opening.from_source!r}"
-                    )
-                    raise ValueError(message)
-                distinct_amounts = {b.amount for b in matched}
-                if len(distinct_amounts) > 1:
-                    message = (
-                        f"accounts.{account.key}.opening: conflicting {commodity} "
-                        f"balance points for {opening.when.isoformat()} in source "
-                        f"{opening.from_source!r}"
-                    )
-                    raise ValueError(message)
-                amount = matched[-1].amount
-            if amount is not None and amount.coefficient != "0":
+            if amount.coefficient != "0":
                 key = f"opening-{account.key}-{commodity}"
                 anchor = AuthoredAnchor(SemanticKey(key))
                 occurrence = Occurrence(anchor, SemanticKey("opening"))
@@ -768,7 +741,12 @@ def _evaluate_source_checks(
     return evaluate_source_checks(bounded_intervals, bounded_points)
 
 
-def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
+def run_build(
+    root: Path,
+    *,
+    as_of: date | None = None,
+    vault_dir: Path | None = None,
+) -> BuildResult:
     """Execute the deterministic rebuild from TOML config and vault."""
     config = load_config(root)
     rules = load_rules(root, config.entity)
@@ -778,10 +756,12 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     authored_manual = manual_events(config, load_manual_transactions(root))
 
     extracted = tuple(
-        item for entry in sources if (item := extract_source(root, entry)) is not None
+        item
+        for entry in sources
+        if (item := extract_source(root, entry, vault_dir=vault_dir)) is not None
     )
     collected = collect_observations(config, extracted)
-    openings, opening_lots = _opening_events_and_lots(config, collected.balances)
+    openings, opening_lots = _opening_events_and_lots(config)
     action_events, action_scopes = _corporate_action_events_and_scopes(config)
     authored_all = (*openings, *authored_manual, *action_events)
 

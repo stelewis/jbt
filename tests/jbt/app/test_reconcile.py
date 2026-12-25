@@ -36,7 +36,6 @@ def _config(*, opening_date: date | None = date(2026, 1, 1)) -> ProjectConfig:
         OpeningConfig(
             when=opening_date,
             amount=ExactDecimal.parse("100"),
-            from_source=None,
             currency=None,
         )
         if opening_date is not None
