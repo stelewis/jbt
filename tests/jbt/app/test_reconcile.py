@@ -181,76 +181,69 @@ def test_opening_assertion_evaluates_before_same_day_movement_and_deduplicates()
     assert res.status == ReconciliationStatus.OK
     assert res.observed == ExactDecimal("100", 0, None)
 
+    (unverified,) = reconcile_balances(cfg, events, (), date(2026, 1, 10))
+    assert unverified.status == ReconciliationStatus.UNVERIFIED
 
-def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
-    cfg = _config()
-    header = (
-        b'<?xml version="1.0" encoding="UTF-8"?>\n'
-        b'<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" '
-        b'OLDFILEUID="NONE" NEWFILEUID="NONE"?>\n'
-    )
-    ofx_bytes = (
-        header + b"<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID>"
-        b"<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
-        b"<STMTRS><CURDEF>USD</CURDEF>"
-        b"<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
-        b"<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
-        b"<BANKTRANLIST><DTSTART>20260101</DTSTART><DTEND>20260201</DTEND>"
-        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260105</DTPOSTED>"
-        b"<TRNAMT>-10.00</TRNAMT><FITID>orig-1</FITID><NAME>A</NAME></STMTTRN>"
-        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260106</DTPOSTED>"
-        b"<TRNAMT>-15.00</TRNAMT><FITID>rep-1</FITID><CORRECTFITID>orig-1</CORRECTFITID>"
-        b"<CORRECTACTION>REPLACE</CORRECTACTION><NAME>A</NAME></STMTTRN>"
-        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260107</DTPOSTED>"
-        b"<TRNAMT>-20.00</TRNAMT><FITID>orig-2</FITID><NAME>B</NAME></STMTTRN>"
-        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260108</DTPOSTED>"
-        b"<TRNAMT>-20.00</TRNAMT><FITID>del-2</FITID><CORRECTFITID>orig-2</CORRECTFITID>"
-        b"<CORRECTACTION>DELETE</CORRECTACTION><NAME>B</NAME></STMTTRN>"
-        b"</BANKTRANLIST>"
-        b"<LEDGERBAL><BALAMT>85.00</BALAMT><DTASOF>20260131</DTASOF></LEDGERBAL>"
-        b"</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
-    )
-    prior_bytes = (
-        header + b"<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>0</TRNUID>"
-        b"<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
-        b"<STMTRS><CURDEF>USD</CURDEF>"
-        b"<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
-        b"<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
-        b"<BANKTRANLIST><DTSTART>20251201</DTSTART><DTEND>20260101</DTEND>"
-        b"</BANKTRANLIST>"
-        b"<LEDGERBAL><BALAMT>100.00</BALAMT><DTASOF>20251231</DTASOF></LEDGERBAL>"
-        b"</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
-    )
-    prior_ext = extract_bytes(prior_bytes, importer_name="ofx")
-    jan_ext = extract_bytes(ofx_bytes, importer_name="ofx")
-    sec_id = jan_ext.sections[0].ref.section_id
-    prior_entry = SourceEntry(
-        reference="prior",
-        sha256="a" * 64,
+
+def _ofx_bytes(start: str, end: str, body: str, *, bal_amt: str, bal_dt: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" '
+        'OLDFILEUID="NONE" NEWFILEUID="NONE"?>\n'
+        "<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID>"
+        "<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
+        "<STMTRS><CURDEF>USD</CURDEF>"
+        "<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
+        "<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
+        f"<BANKTRANLIST><DTSTART>{start}</DTSTART><DTEND>{end}</DTEND>"
+        f"{body}</BANKTRANLIST>"
+        f"<LEDGERBAL><BALAMT>{bal_amt}</BALAMT><DTASOF>{bal_dt}</DTASOF></LEDGERBAL>"
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+    ).encode()
+
+
+def _source(ref: str, sha_char: str, payload: bytes) -> ExtractedSource:
+    ext = extract_bytes(payload, importer_name="ofx")
+    sec_id = ext.sections[0].ref.section_id
+    entry = SourceEntry(
+        reference=ref,
+        sha256=sha_char * 64,
         importer="ofx",
         scope="bank",
-        original_name="prior.ofx",
-        imported_at="2026-01-01T00:00:00Z",
-        section_ids={},
-        bindings={sec_id: "checking"},
-    )
-    jan_entry = SourceEntry(
-        reference="jan",
-        sha256="b" * 64,
-        importer="ofx",
-        scope="bank",
-        original_name="jan.ofx",
+        original_name=f"{ref}.ofx",
         imported_at="2026-02-01T00:00:00Z",
         section_ids={},
         bindings={sec_id: "checking"},
     )
-    collected = collect_observations(
-        cfg,
-        (
-            ExtractedSource(prior_entry, prior_ext),
-            ExtractedSource(jan_entry, jan_ext),
+    return ExtractedSource(entry, ext)
+
+
+def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
+    prior = _source(
+        "prior",
+        "a",
+        _ofx_bytes("20251201", "20260101", "", bal_amt="100.00", bal_dt="20251231"),
+    )
+    jan_body = (
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260105</DTPOSTED>"
+        "<TRNAMT>-10.00</TRNAMT><FITID>orig-1</FITID><NAME>A</NAME></STMTTRN>"
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260106</DTPOSTED>"
+        "<TRNAMT>-15.00</TRNAMT><FITID>rep-1</FITID><CORRECTFITID>orig-1</CORRECTFITID>"
+        "<CORRECTACTION>REPLACE</CORRECTACTION><NAME>A</NAME></STMTTRN>"
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260107</DTPOSTED>"
+        "<TRNAMT>-20.00</TRNAMT><FITID>orig-2</FITID><NAME>B</NAME></STMTTRN>"
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260108</DTPOSTED>"
+        "<TRNAMT>-20.00</TRNAMT><FITID>del-2</FITID><CORRECTFITID>orig-2</CORRECTFITID>"
+        "<CORRECTACTION>DELETE</CORRECTACTION><NAME>B</NAME></STMTTRN>"
+    )
+    jan = _source(
+        "jan",
+        "b",
+        _ofx_bytes(
+            "20260101", "20260201", jan_body, bal_amt="85.00", bal_dt="20260131"
         ),
     )
+    collected = collect_observations(_config(), (prior, jan))
     outcomes = [
         c
         for c in evaluate_source_checks(
@@ -264,67 +257,31 @@ def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
 
 
 def test_cross_extract_revision_marks_source_check_not_evaluable() -> None:
-    cfg = _config()
-    header = (
-        b'<?xml version="1.0" encoding="UTF-8"?>\n'
-        b'<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" '
-        b'OLDFILEUID="NONE" NEWFILEUID="NONE"?>\n'
-    )
-    jan_bytes = (
-        header + b"<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID>"
-        b"<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
-        b"<STMTRS><CURDEF>USD</CURDEF>"
-        b"<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
-        b"<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
-        b"<BANKTRANLIST><DTSTART>20260101</DTSTART><DTEND>20260201</DTEND>"
-        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
-        b"<TRNAMT>-10.00</TRNAMT><FITID>orig-1</FITID><NAME>A</NAME></STMTTRN>"
-        b"</BANKTRANLIST>"
-        b"<LEDGERBAL><BALAMT>90.00</BALAMT><DTASOF>20260131</DTASOF></LEDGERBAL>"
-        b"</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+    jan_body = (
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
+        "<TRNAMT>-10.00</TRNAMT><FITID>orig-1</FITID><NAME>A</NAME></STMTTRN>"
     )
     # Feb revises orig-1 from Jan (-10 -> -15), so Feb balance is 85, not 90-15=75.
-    feb_bytes = (
-        header + b"<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>2</TRNUID>"
-        b"<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
-        b"<STMTRS><CURDEF>USD</CURDEF>"
-        b"<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
-        b"<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
-        b"<BANKTRANLIST><DTSTART>20260201</DTSTART><DTEND>20260301</DTEND>"
-        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260205</DTPOSTED>"
-        b"<TRNAMT>-15.00</TRNAMT><FITID>rev-1</FITID><CORRECTFITID>orig-1</CORRECTFITID>"
-        b"<CORRECTACTION>REPLACE</CORRECTACTION><NAME>A</NAME></STMTTRN>"
-        b"</BANKTRANLIST>"
-        b"<LEDGERBAL><BALAMT>85.00</BALAMT><DTASOF>20260228</DTASOF></LEDGERBAL>"
-        b"</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+    feb_body = (
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260205</DTPOSTED>"
+        "<TRNAMT>-15.00</TRNAMT><FITID>rev-1</FITID><CORRECTFITID>orig-1</CORRECTFITID>"
+        "<CORRECTACTION>REPLACE</CORRECTACTION><NAME>A</NAME></STMTTRN>"
     )
-    jan_ext = extract_bytes(jan_bytes, importer_name="ofx")
-    feb_ext = extract_bytes(feb_bytes, importer_name="ofx")
-    sec_id = jan_ext.sections[0].ref.section_id
-    jan_entry = SourceEntry(
-        reference="jan",
-        sha256="a" * 64,
-        importer="ofx",
-        scope="bank",
-        original_name="jan.ofx",
-        imported_at="2026-02-01T00:00:00Z",
-        section_ids={},
-        bindings={sec_id: "checking"},
+    jan = _source(
+        "jan",
+        "a",
+        _ofx_bytes(
+            "20260101", "20260201", jan_body, bal_amt="90.00", bal_dt="20260131"
+        ),
     )
-    feb_entry = SourceEntry(
-        reference="feb",
-        sha256="b" * 64,
-        importer="ofx",
-        scope="bank",
-        original_name="feb.ofx",
-        imported_at="2026-03-01T00:00:00Z",
-        section_ids={},
-        bindings={sec_id: "checking"},
+    feb = _source(
+        "feb",
+        "b",
+        _ofx_bytes(
+            "20260201", "20260301", feb_body, bal_amt="85.00", bal_dt="20260228"
+        ),
     )
-    collected = collect_observations(
-        cfg,
-        (ExtractedSource(jan_entry, jan_ext), ExtractedSource(feb_entry, feb_ext)),
-    )
+    collected = collect_observations(_config(), (jan, feb))
     feb_outcomes = [
         c
         for c in evaluate_source_checks(

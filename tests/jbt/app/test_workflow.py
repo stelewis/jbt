@@ -169,34 +169,6 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
     assert stale_run.stale_corrections[0].correction_id == "corr-0001"
 
 
-def test_reconciliation_fail_and_unverified_are_explicit(tmp_path: Path) -> None:
-    init_project(tmp_path)
-    (tmp_path / "jbt.toml").write_text(
-        'entity = "household"\n'
-        "[accounts.checking]\n"
-        'kind = "checking"\n'
-        'currency = "USD"\n'
-        'opening = { date = 2026-01-01, amount = "90.00" }\n'
-        "[accounts.cash]\n"
-        'kind = "checking"\n'
-        'currency = "USD"\n',
-        encoding="utf-8",
-    )
-    import_file(
-        tmp_path,
-        EXAMPLES / "main.ofx",
-        scope="bank-feed",
-        bindings={"1": "checking", "2": None},
-    )
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
-    assert not result.ok
-    recon = {r.account: r for r in result.reconciliations}
-    assert recon["checking"].status == ReconciliationStatus.FAIL
-    assert recon["checking"].difference is not None
-    assert format_decimal(recon["checking"].difference) == "-10"
-    assert recon["cash"].status == ReconciliationStatus.UNVERIFIED
-
-
 def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
     init_project(tmp_path)
     _write_checking_card_config(tmp_path, opening_mode="explicit")

@@ -15,10 +15,14 @@ from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.workflows import import_file, init_project, publish_build
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import Money
-from jbt.domain.numbers import format_decimal
+from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.model.booking.records import Components
 from jbt.model.findings import FindingCode
-from jbt.sinks.beancount import BeancountRenderError, render_beancount
+from jbt.sinks.beancount import (
+    BeancountRenderError,
+    _exact_unit_cost,
+    render_beancount,
+)
 from jbt.sinks.parquet import render_parquet_tables
 
 ROOT_EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
@@ -806,3 +810,8 @@ def test_corporate_action_blocks_when_account_holds_no_units(tmp_path: Path) -> 
         f.blocking and f.code == FindingCode.ACTION_SCOPE
         for f in result.book.resolution.findings
     )
+
+
+def test_beancount_rejects_non_terminating_unit_cost() -> None:
+    with pytest.raises(BeancountRenderError, match="non-terminating unit cost"):
+        _exact_unit_cost(ExactDecimal.parse("10.00"), ExactDecimal.parse("3"))

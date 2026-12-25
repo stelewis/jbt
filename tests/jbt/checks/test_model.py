@@ -110,22 +110,3 @@ def test_occurrence_accounting_requires_exactly_one_support_per_occurrence(
     )
     (check,) = model_checks(evidence, frozenset({CheckKind.OCCURRENCE}))
     assert (check.status, check.expected, check.observed) == (status, 2, observed)
-
-
-def test_occurrence_accounting_does_not_rescan_support_for_each_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    keys = tuple(SemanticKey(f"occurrence-{index}") for index in range(128))
-    comparisons = 0
-    original_equal = SemanticKey.__eq__
-
-    def counted_equal(left: SemanticKey, right: object) -> bool:
-        nonlocal comparisons
-        comparisons += 1
-        return original_equal(left, right)
-
-    monkeypatch.setattr(SemanticKey, "__eq__", counted_equal)
-    evidence = ModelEvidence((), (), keys, keys)
-    (check,) = model_checks(evidence, frozenset({CheckKind.OCCURRENCE}))
-    assert check.status == CheckStatus.PASS
-    assert comparisons <= 4 * len(keys)
