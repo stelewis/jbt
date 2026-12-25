@@ -25,13 +25,11 @@ Local custody, format ingestion, ordered rules, expected-facts guarded correctio
 
 **Exit (met):** repeated evidence does not duplicate events; distinct identical purchases remain distinct; revised sources and changed or retracted correction targets produce explicit stale-correction review; coverage checks evaluate against the declared horizon; users can fix any output through its transaction ID without editing generated files.
 
-## 3. Implement inventory and corporate actions
+## 3. Implement inventory and corporate actions — Completed
 
-The [inventory guide](../user/inventory.md) covers the working paths for individual-lot booking (FIFO, LIFO, specific-ID), average-cost pools, transfers, and documented corporate actions in `model/booking/`. Model support does not imply provider evidence: the [IBKR](../user/ibkr-flex.md) and [Fidelity](../user/fidelity-history.md) profiles define what each feed supplies. The [deferred-scope register](../developer/deferred-scope.md) owns the remaining boundaries.
+The [inventory guide](../user/inventory.md) covers the working paths for individual-lot booking (FIFO, LIFO, specific-ID), average-cost pools, transfers, and `[[corporate_actions]]` declarations in `jbt.toml` (`split`, `reverse_split`, `spinoff`, `stock_dividend`, `merger`, and `return_of_capital`) backed by `model/booking/`. Model support does not imply provider evidence: the [IBKR](../user/ibkr-flex.md), [Fidelity](../user/fidelity-history.md), and [Vanguard](../user/vanguard-history.md) profiles define what each feed supplies. Pooled corporate actions, `symbol_change`/`redenomination` authoring, and TOML/JSON lot-selection or same-day ordering overrides remain in the [deferred-scope register](../developer/deferred-scope.md).
 
-Remaining near-term item in this slice:
-
-- Expose corporate-action authoring directly in `jbt.toml` so splits, spin-offs, mergers, and return-of-capital terms can be declared cleanly alongside accounts and opening inventories.
+**Exit (met):** individual lots, average-cost pools, cost-holding transfers, and declared corporate actions conserve units, principal, and capitalized fees deterministically across `lots.parquet`, `disposals.parquet`, and zero-tolerance Beancount output, while failing closed on unrepresentable shapes (pooled inventory, quantity-only splits, unknown basis, or non-terminating unit costs).
 
 ## 4. Complete contract and on-chain event families
 
@@ -45,7 +43,7 @@ Implement the on-chain families in the acceptance inventory: separately paid net
 
 Promote the independent reader checks into reference staging and deterministic intermediates against published Parquet snapshots. Add declaration resolution and tests at the same time as the first dependent model. Replay recorded allocations and reference changes; do not repeat upstream booking. Use the analytical contract's arithmetic, lineage, and snapshot rules without importing pipeline types.
 
-Implement multi-entity correspondence, shared-account authority intervals, invested-feed continuity, ownership attribution, and internal-flow treatment. Add valuation, FX, and performance models with explicit policies and missing-data outcomes.
+Implement multi-entity correspondence, shared-account authority intervals, invested-feed continuity, ownership attribution, and internal-flow treatment. Add valuation, FX, and performance models with explicit policies and missing-data outcomes. When analytical queries consume `disposals.parquet`, decide whether corporate-action disposals (return of capital, cash-in-lieu, merger boot) should keep predecessor lot `units` or expose nullable/released units separately from the released basis already recorded in `cost_principal`, `cost_fees`, `cost_total`, and `book_gain`.
 
 **Exit:** independently calculated single-entity and consolidated examples pass. Mixed snapshots, broken references, ambiguous authority, financial disagreements, and unavailable valuation inputs produce the defined failures. Separate entity records still build independently.
 

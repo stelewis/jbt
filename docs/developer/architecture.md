@@ -12,7 +12,7 @@ Dependencies point strictly inward with zero cycles: `domain/` <- `observations/
 | `observations/` and `importers/` (`extraction.py`) | Typed importer-independent observation model, source adapter protocol, and format adapters (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`); adapters parse into typed `Extraction` records without classifying or booking |
 | `model/` (`model/booking/`) and `checks/` | Identity resolution/merge, standing rules, economic ordering, individual lots (FIFO/LIFO/specific-ID), average-cost pools, transfers, corporate actions, and model balance, lifecycle, and coverage checks; pure Python, zero I/O |
 | `sinks/` | Direct Beancount rendering and validation (`sinks/beancount.py`) and 8-table analytical Parquet export (`sinks/parquet.py`) |
-| `app/` | Single-format TOML config (`config.py`), content-addressed vault and atomic I/O (`vault.py`), guarded corrections (`corrections.py`), guarded cash-transfer links (`transfers.py`), manual transactions (`manual.py`), observation extraction (`extract.py`), automatic balance reconciliation (`reconcile.py`), build orchestration (`build.py`), workspace workflows (`workflows.py`), terminal/JSON formatters (`formatters.py`), and thin `click` CLI (`cli.py`) |
+| `app/` | Project TOML config (`config.py`), standing rules (`rules.py`), content-addressed vault and atomic I/O (`vault.py`), guarded corrections (`corrections.py`), guarded cash-transfer links (`transfers.py`), manual transactions (`manual.py`), observation extraction (`extract.py`), automatic balance reconciliation (`reconcile.py`), build orchestration (`build.py`), workspace workflows (`workflows.py`), terminal/JSON formatters (`formatters.py`), and thin `click` CLI (`cli.py`) |
 
 ## Build pipeline
 

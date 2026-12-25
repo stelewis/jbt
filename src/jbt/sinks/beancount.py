@@ -17,7 +17,7 @@ from jbt.app.config import (
 )
 from jbt.app.extract import balance_within_horizon
 from jbt.domain.errors import ArithmeticDomainError, NumericLimitError
-from jbt.domain.inventory import FeeTreatment
+from jbt.domain.inventory import FeeTreatment, PostingRole
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.quantity import EventState, LegKind, absolute
 from jbt.model.booking.policy import Pool
@@ -198,10 +198,23 @@ def _render_event(
         ):
             continue
 
+        leg_changes = changes_by_posting.get(posting_id, [])
+        if (
+            event.kind == EventKind.CORPORATE_ACTION
+            and leg.kind == LegKind.POSITION
+            and leg.role == PostingRole.PRINCIPAL
+            and not leg_changes
+        ):
+            message = (
+                f"quantity-only corporate action ({event.identity.value}) "
+                "cannot be represented as a balanced Beancount transaction"
+            )
+            raise BeancountRenderError(message)
+
         posting_lines, cost_info = _render_leg(
             result,
             leg,
-            changes_by_posting.get(posting_id, []),
+            leg_changes,
             used_accounts,
             used_commodities,
         )

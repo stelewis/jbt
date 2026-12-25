@@ -10,13 +10,16 @@ import pytest
 from beancount import loader
 
 from jbt.app.build import run_build
+from jbt.app.config import ConfigError, load_config
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.workflows import import_file, init_project, publish_build
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import Money
 from jbt.domain.numbers import format_decimal
 from jbt.model.booking.records import Components
+from jbt.model.findings import FindingCode
 from jbt.sinks.beancount import BeancountRenderError, render_beancount
+from jbt.sinks.parquet import render_parquet_tables
 
 ROOT_EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 CHECKING_EXAMPLES = ROOT_EXAMPLES / "checking-card"
@@ -396,3 +399,378 @@ def test_beancount_rejects_directive_injection_in_tags_and_paths(
     bad_tag = run_build(tmp_path, as_of=date(2026, 1, 31))
     with pytest.raises(BeancountRenderError, match="invalid Beancount tag"):
         render_beancount(bad_tag)
+
+
+def _write_action_project(
+    root: Path,
+    *,
+    opening_lots: str,
+    actions_toml: str,
+    extra_instruments: str = "",
+    measurement: str = "cost",
+) -> None:
+    (root / "jbt.toml").write_text(
+        'entity = "alice"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.broker]\n"
+        'name = "Broker"\n'
+        'kind = "brokerage"\n'
+        'currency = "USD"\n'
+        'basis = "trade_date"\n'
+        'beancount = "Assets:Broker:Cash"\n'
+        'beancount_holdings = { parent = "Assets:Broker:Parent", '
+        'child = "Assets:Broker:Child", acquirer = "Assets:Broker:Acquirer" }\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
+        f"opening_lots = [\n{opening_lots}\n]\n"
+        "\n"
+        "[instruments.parent]\n"
+        'name = "Parent Corp"\n'
+        f'measurement = "{measurement}"\n'
+        'method = "FIFO"\n'
+        'inventory = "individual"\n'
+        'acquisition_fees = "capitalized"\n'
+        'beancount = "PRNT"\n'
+        f"{extra_instruments}\n"
+        f"{actions_toml}\n",
+        encoding="utf-8",
+    )
+
+
+def test_corporate_actions_split_spinoff_and_roc_end_to_end(tmp_path: Path) -> None:
+    _write_action_project(
+        tmp_path,
+        opening_lots=(
+            '  { date = 2026-01-01, acquired = 2025-10-06, instrument = "parent", '
+            'units = "2", principal = "20.00", fees = "2.00", currency = "USD" }'
+        ),
+        extra_instruments=(
+            "\n[instruments.child]\n"
+            'name = "Child Corp"\n'
+            'measurement = "cost"\n'
+            'method = "FIFO"\n'
+            'inventory = "individual"\n'
+            'acquisition_fees = "capitalized"\n'
+            'beancount = "CHLD"\n'
+        ),
+        actions_toml=(
+            "[[corporate_actions]]\n"
+            'id = "jan-split"\n'
+            'account = "broker"\n'
+            'instrument = "parent"\n'
+            'action = "split"\n'
+            "date = 2026-01-05\n"
+            'reason = "2-for-1 split"\n'
+            "outputs = [\n"
+            '  { id = "retained", instrument = "parent", '
+            'numerator = "2", denominator = "1" }\n'
+            "]\n"
+            "\n"
+            "[[corporate_actions]]\n"
+            'id = "jan-spinoff"\n'
+            'account = "broker"\n'
+            'instrument = "parent"\n'
+            'action = "spinoff"\n'
+            "date = 2026-01-10\n"
+            "outputs = [\n"
+            '  { id = "parent", instrument = "parent", numerator = "1", '
+            'denominator = "1", basis_fraction = "0.75" },\n'
+            '  { id = "child", instrument = "child", numerator = "1", '
+            'denominator = "2", basis_fraction = "0.25" },\n'
+            "]\n"
+            "\n"
+            "[[corporate_actions]]\n"
+            'id = "jan-roc"\n'
+            'account = "broker"\n'
+            'instrument = "child"\n'
+            'action = "return_of_capital"\n'
+            "date = 2026-01-15\n"
+            'cash = { currency = "USD", total = "7.00" }\n'
+        ),
+    )
+
+    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert result.ok
+    assert format_decimal(result.account_totals["broker", "parent"]) == "4"
+    assert format_decimal(result.account_totals["broker", "child"]) == "2"
+    assert format_decimal(result.account_totals["broker", "USD"]) == "107"
+
+    out_dir = publish_build(tmp_path, result, beancount=True)
+    ledger_text = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
+    _, errors, _ = loader.load_string(ledger_text)
+    assert errors == []
+    assert "2-for-1 split" in ledger_text
+
+    # Child received 25% of $20 principal ($5) + $0.50 cap fees; $7 RoC exhausts
+    # $5 principal and realizes $2 gain while keeping $0.50 capitalized fee.
+    con = duckdb.connect()
+    lots = con.execute(
+        """
+        SELECT commodity_id, SUM(units), SUM(principal), SUM(capitalized_fees)
+        FROM read_parquet(?)
+        GROUP BY commodity_id
+        ORDER BY commodity_id
+        """,
+        [str(out_dir / "tables" / "lots.parquet")],
+    ).fetchall()
+    assert lots == [
+        (
+            "child",
+            Decimal("2.0000000000"),
+            Decimal("0.0000000000"),
+            Decimal("0.5000000000"),
+        ),
+        (
+            "parent",
+            Decimal("4.0000000000"),
+            Decimal("15.0000000000"),
+            Decimal("1.5000000000"),
+        ),
+    ]
+
+    disposals = con.execute(
+        """
+        SELECT commodity_id, cost_principal, cost_fees, cost_total, proceeds, book_gain
+        FROM read_parquet(?)
+        """,
+        [str(out_dir / "tables" / "disposals.parquet")],
+    ).fetchall()
+    assert disposals == [
+        (
+            "child",
+            Decimal("5.0000000000"),
+            Decimal("0.0000000000"),
+            Decimal("5.0000000000"),
+            Decimal("7.0000000000"),
+            Decimal("2.0000000000"),
+        )
+    ]
+
+
+def test_corporate_actions_reverse_split_cash_in_lieu_and_merger_boot(
+    tmp_path: Path,
+) -> None:
+    _write_action_project(
+        tmp_path,
+        opening_lots=(
+            '  { date = 2026-01-01, acquired = 2025-10-06, instrument = "parent", '
+            'units = "3", principal = "30.00", fees = "3.00", currency = "USD" }'
+        ),
+        extra_instruments=(
+            "\n[instruments.acquirer]\n"
+            'name = "Acquirer Corp"\n'
+            'measurement = "cost"\n'
+            'method = "FIFO"\n'
+            'inventory = "individual"\n'
+            'acquisition_fees = "capitalized"\n'
+            'beancount = "ACQR"\n'
+        ),
+        actions_toml=(
+            "[[corporate_actions]]\n"
+            'id = "rev-split"\n'
+            'account = "broker"\n'
+            'instrument = "parent"\n'
+            'action = "reverse_split"\n'
+            "date = 2026-01-05\n"
+            "outputs = [\n"
+            '  { id = "consolidated", instrument = "parent", numerator = "1", '
+            'denominator = "2", unit_increment = "1" }\n'
+            "]\n"
+            'cash = { currency = "USD", per_unit = "24.00" }\n'
+            "\n"
+            "[[corporate_actions]]\n"
+            'id = "merger-boot"\n'
+            'account = "broker"\n'
+            'instrument = "parent"\n'
+            'action = "merger"\n'
+            "date = 2026-01-12\n"
+            "outputs = [\n"
+            '  { id = "acquirer", instrument = "acquirer", numerator = "2", '
+            'denominator = "1", basis_fraction = "0.75" }\n'
+            "]\n"
+            'cash = { currency = "USD", total = "10.00" }\n'
+        ),
+    )
+
+    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert result.ok
+    # 3 shares -> 1 share + 0.5 frac * $24 = $12 cash;
+    # then 1 share -> 2 acquirer + $10 boot.
+    assert format_decimal(result.account_totals["broker", "parent"]) == "0"
+    assert format_decimal(result.account_totals["broker", "acquirer"]) == "2"
+    assert format_decimal(result.account_totals["broker", "USD"]) == "122"
+
+    out_dir = publish_build(tmp_path, result, beancount=True)
+    _, errors, _ = loader.load_string(
+        (out_dir / "ledger.beancount").read_text(encoding="utf-8")
+    )
+    assert errors == []
+
+    con = duckdb.connect()
+    disposals = con.execute(
+        """
+        SELECT disposed_date, cost_principal, cost_fees, cost_total, proceeds, book_gain
+        FROM read_parquet(?)
+        ORDER BY disposed_date
+        """,
+        [str(out_dir / "tables" / "disposals.parquet")],
+    ).fetchall()
+    # Reverse split releases 1/3 of ($30 + $3) = $11 against $12 cash -> +$1 gain.
+    # Merger retains 75% of ($20 + $2) = $16.50, releases $5.50 vs $10 -> +$4.50.
+    assert disposals == [
+        (
+            date(2026, 1, 5),
+            Decimal("10.0000000000"),
+            Decimal("1.0000000000"),
+            Decimal("11.0000000000"),
+            Decimal("12.0000000000"),
+            Decimal("1.0000000000"),
+        ),
+        (
+            date(2026, 1, 12),
+            Decimal("5.0000000000"),
+            Decimal("0.5000000000"),
+            Decimal("5.5000000000"),
+            Decimal("10.0000000000"),
+            Decimal("4.5000000000"),
+        ),
+    ]
+
+
+def test_quantity_only_split_succeeds_in_parquet_and_rejects_beancount(
+    tmp_path: Path,
+) -> None:
+    _write_action_project(
+        tmp_path,
+        opening_lots='  { date = 2026-01-01, instrument = "parent", units = "2" }',
+        measurement="quantity",
+        actions_toml=(
+            "[[corporate_actions]]\n"
+            'id = "qty-split"\n'
+            'account = "broker"\n'
+            'instrument = "parent"\n'
+            'action = "split"\n'
+            "date = 2026-01-05\n"
+            "outputs = [\n"
+            '  { id = "retained", instrument = "parent", '
+            'numerator = "2", denominator = "1" }\n'
+            "]\n"
+        ),
+    )
+
+    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert result.ok
+    assert format_decimal(result.account_totals["broker", "parent"]) == "4"
+    tables = render_parquet_tables(result)
+    assert "tables/postings.parquet" in tables
+    with pytest.raises(BeancountRenderError, match="quantity-only corporate action"):
+        render_beancount(result)
+
+
+@pytest.mark.parametrize(
+    ("toml_extra", "match"),
+    [
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "checking"\n'
+                'instrument = "parent"\naction = "split"\ndate = 2026-01-05\n'
+            ),
+            "must be a brokerage account",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "missing"\naction = "split"\ndate = 2026-01-05\n'
+            ),
+            "unknown instrument",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "redenomination"\n'
+                "date = 2026-01-05\n"
+            ),
+            "not supported in jbt.toml",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "return_of_capital"\n'
+                "date = 2026-01-05\n"
+                'cash = { currency = "EUR", total = "5.00" }\n'
+            ),
+            "not declared on accounts.broker",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "split"\ndate = 2026-01-05\n'
+                'outputs = [{ id = "r", instrument = "parent", numerator = "2", '
+                'denominator = "1", basis_currency = "USD" }]\n'
+            ),
+            "requires basis_fraction, basis_per_unit, or basis_total",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "split"\ndate = 2026-01-05\n'
+                'outputs = [{ id = "cash", instrument = "parent", numerator = "2", '
+                'denominator = "1" }]\n'
+            ),
+            "reserved for cash or basis effect keys",
+        ),
+        (
+            (
+                '[[corporate_actions]]\nid = "a"\naccount = "broker"\n'
+                'instrument = "parent"\naction = "split"\ndate = 2026-01-05\n'
+                'bogus = "x"\n'
+            ),
+            "unknown key",
+        ),
+    ],
+)
+def test_corporate_action_config_validation_rejects_invalid_entries(
+    tmp_path: Path, toml_extra: str, match: str
+) -> None:
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "alice"\n'
+        "[accounts.checking]\n"
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        "[accounts.broker]\n"
+        'kind = "brokerage"\n'
+        'currency = "USD"\n'
+        "[instruments.parent]\n"
+        'name = "Parent"\n'
+        f"{toml_extra}",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path)
+
+
+def test_corporate_action_blocks_when_account_holds_no_units(tmp_path: Path) -> None:
+    _write_action_project(
+        tmp_path,
+        opening_lots="",
+        actions_toml=(
+            "[[corporate_actions]]\n"
+            'id = "empty-split"\n'
+            'account = "broker"\n'
+            'instrument = "parent"\n'
+            'action = "split"\n'
+            "date = 2026-01-05\n"
+            "outputs = [\n"
+            '  { id = "retained", instrument = "parent", '
+            'numerator = "2", denominator = "1" }\n'
+            "]\n"
+        ),
+    )
+
+    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert not result.ok
+    assert any(
+        f.blocking and f.code == FindingCode.ACTION_SCOPE
+        for f in result.book.resolution.findings
+    )

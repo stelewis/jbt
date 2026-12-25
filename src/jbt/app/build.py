@@ -37,6 +37,7 @@ from jbt.app.reconcile import (
     ReconciliationStatus,
     reconcile_balances,
 )
+from jbt.app.rules import load_rules
 from jbt.app.transfers import StaleTransfer, apply_transfers, load_transfers
 from jbt.app.vault import SourceEntry, load_sources
 from jbt.checks.coverage import (
@@ -49,6 +50,13 @@ from jbt.checks.coverage import (
 )
 from jbt.checks.coverage import Movement as CoverageMovement
 from jbt.checks.results import CheckStatus
+from jbt.domain.actions import (
+    BasisEffect,
+    CashEffect,
+    CorporateAction,
+    Effect,
+    UnitsEffect,
+)
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, RecordId, SemanticKey
 from jbt.domain.inventory import (
@@ -62,9 +70,10 @@ from jbt.domain.inventory import (
 )
 from jbt.domain.numbers import ExactDecimal, RoundingMode, RoundingPolicy
 from jbt.domain.quantity import EventState, LegKind, ReviewState, negate, total
-from jbt.domain.time import DATE_ROLES
+from jbt.domain.time import DATE_ROLES, TimeRole
 from jbt.model.booking.engine import Book, book
 from jbt.model.booking.policy import (
+    ActionScope,
     BookingPolicy,
     BookInputs,
     FeePolicy,
@@ -286,42 +295,145 @@ def _opening_events_and_lots(
                     opening_offset=SemanticKey(DEFAULT_OPENING_CATEGORY),
                 )
             )
-            lot_currency = SemanticKey(lot_cfg.currency or account.currency)
-            principal = (
-                Money(lot_cfg.principal, lot_currency)
-                if lot_cfg.principal is not None
-                else None
-            )
-            fees = (
-                (
-                    OpeningFee(
-                        key=SemanticKey("opening-fee"),
-                        money=Money(lot_cfg.fees, lot_currency),
-                        treatment=inst.acquisition_fees,
-                    ),
+            if inst.measurement == MeasurementKind.COST:
+                lot_currency = SemanticKey(lot_cfg.currency or account.currency)
+                principal = (
+                    Money(lot_cfg.principal, lot_currency)
+                    if lot_cfg.principal is not None
+                    else None
                 )
-                if lot_cfg.fees is not None and lot_cfg.fees.coefficient != "0"
-                else ()
-            )
-            opening_lots.append(
-                OpeningLot(
-                    declaration=decl,
-                    event=eid,
-                    posting_key=SemanticKey("position"),
-                    position=pos_key,
-                    origin=SemanticKey(lot_key),
-                    units=lot_cfg.units,
-                    acquired=lot_cfg.acquired or lot_cfg.when,
-                    currency=lot_currency,
-                    principal=principal,
-                    fees=fees,
-                    fees_complete=True,
-                    broker_lot=lot_cfg.broker_lot,
-                    validity=Validity(None, None),
+                fees = (
+                    (
+                        OpeningFee(
+                            key=SemanticKey("opening-fee"),
+                            money=Money(lot_cfg.fees, lot_currency),
+                            treatment=inst.acquisition_fees,
+                        ),
+                    )
+                    if lot_cfg.fees is not None and lot_cfg.fees.coefficient != "0"
+                    else ()
                 )
-            )
+                opening_lots.append(
+                    OpeningLot(
+                        declaration=decl,
+                        event=eid,
+                        posting_key=SemanticKey("position"),
+                        position=pos_key,
+                        origin=SemanticKey(lot_key),
+                        units=lot_cfg.units,
+                        acquired=lot_cfg.acquired or lot_cfg.when,
+                        currency=lot_currency,
+                        principal=principal,
+                        fees=fees,
+                        fees_complete=True,
+                        broker_lot=lot_cfg.broker_lot,
+                        validity=Validity(None, None),
+                    )
+                )
 
     return tuple(openings), tuple(opening_lots)
+
+
+def _corporate_action_events_and_scopes(
+    config: ProjectConfig,
+) -> tuple[tuple[Event, ...], tuple[ActionScope, ...]]:
+    entity = config.entity
+    accounts = config.account_map()
+    events: list[Event] = []
+    scopes: list[ActionScope] = []
+    unbounded = Validity(None, None)
+
+    for cfg in config.corporate_actions:
+        acc = accounts[cfg.account]
+        scope_id = decl_record_id(entity, f"action-scope-{cfg.id}")
+        scopes.append(
+            ActionScope(
+                revision=scope_id,
+                commodity=SemanticKey(cfg.instrument),
+                validity=unbounded,
+                accounts=frozenset({SemanticKey(cfg.account)}),
+                positions=frozenset(),
+                lots=frozenset(),
+                pools=frozenset(),
+            )
+        )
+        effects: list[Effect] = []
+        for out in cfg.outputs:
+            out_key = SemanticKey(out.id)
+            effects.append(
+                UnitsEffect(
+                    key=out_key,
+                    commodity=SemanticKey(out.instrument),
+                    numerator=out.numerator,
+                    denominator=out.denominator,
+                    scope=scope_id,
+                    increment=out.unit_increment,
+                )
+            )
+            if out.basis_currency is not None:
+                effects.append(
+                    BasisEffect(
+                        key=SemanticKey(f"basis:{out.id}"),
+                        commodity=SemanticKey(out.basis_currency),
+                        per_unit=out.basis_per_unit,
+                        total=out.basis_total,
+                        scope=scope_id,
+                        output=out_key,
+                        fraction=out.basis_fraction,
+                    )
+                )
+        if cfg.cash is not None:
+            effects.append(
+                CashEffect(
+                    key=SemanticKey("cash"),
+                    commodity=SemanticKey(cfg.cash.currency),
+                    per_unit=cfg.cash.per_unit,
+                    total=cfg.cash.total,
+                    scope=scope_id,
+                    position=_position_key(cfg.account, cfg.cash.currency),
+                )
+            )
+        action = CorporateAction(
+            kind=cfg.action,
+            commodity=SemanticKey(cfg.instrument),
+            effects=tuple(effects),
+            announcement=None,
+            record=None,
+            payment=None,
+            settlement=None,
+        )
+        key = f"corporate-action-{cfg.id}"
+        anchor = AuthoredAnchor(SemanticKey(key))
+        occurrence = Occurrence(anchor, SemanticKey("corporate_action"))
+        eid = event_id(entity, occurrence)
+        decl = decl_record_id(entity, key)
+        dates = tuple(
+            cfg.when if r in {TimeRole.POSTED.value, TimeRole.TRADED.value} else None
+            for r in DATE_ROLES
+        )
+        narration = (
+            cfg.reason or f"Corporate action: {cfg.action.value} ({cfg.instrument})"
+        )
+        events.append(
+            Event(
+                identity=eid,
+                occurrence=occurrence,
+                when=cfg.when,
+                effective_role=acc.date_role,
+                kind=EventKind.CORPORATE_ACTION,
+                state=EventState.RECOGNIZED,
+                review=ReviewState.REVIEWED,
+                payee=None,
+                narration=narration,
+                legs=(),
+                support=(),
+                declaration=decl,
+                dates=dates,
+                action=action,
+            )
+        )
+
+    return tuple(events), tuple(scopes)
 
 
 def _extract_bindings(
@@ -400,6 +512,7 @@ def _build_policies(
     config: ProjectConfig,
     extracted: tuple[ExtractedSource, ...],
     opening_lots: tuple[OpeningLot, ...],
+    action_scopes: tuple[ActionScope, ...],
 ) -> tuple[
     tuple[Binding, ...],
     tuple[IgnoredSection, ...],
@@ -535,6 +648,7 @@ def _build_policies(
         fees=tuple(fee_policies),
         openings=opening_lots,
         locations=tuple(positions),
+        action_scopes=action_scopes,
         pools=tuple(pool_policies),
     )
     return bindings, ignored, symbols, tuple(positions), book_inputs
@@ -623,6 +737,7 @@ def _compute_totals(events: tuple[Event, ...]) -> dict[tuple[str, str], ExactDec
 def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     """Execute the deterministic rebuild from TOML config and vault."""
     config = load_config(root)
+    rules = load_rules(root, config.entity)
     sources = load_sources(root)
     corrections = load_corrections(root)
     transfers = load_transfers(root)
@@ -633,7 +748,8 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     )
     collected = collect_observations(config, extracted)
     openings, opening_lots = _opening_events_and_lots(config, collected.balances)
-    authored_all = (*openings, *authored_manual)
+    action_events, action_scopes = _corporate_action_events_and_scopes(config)
+    authored_all = (*openings, *authored_manual, *action_events)
 
     horizon = as_of
     if horizon is None:
@@ -645,7 +761,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
         horizon = max(all_dates) if all_dates else datetime.now(tz=UTC).date()
 
     bindings, ignored, symbols, positions, book_inputs = _build_policies(
-        config, extracted, opening_lots
+        config, extracted, opening_lots, action_scopes
     )
     categories = (
         SemanticKey(DEFAULT_OPENING_CATEGORY),
@@ -661,7 +777,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
         ignored=ignored,
         symbols=symbols,
         positions=positions,
-        rules=config.rules,
+        rules=rules,
         movements=collected.movements,
         authored=authored_all,
         findings=(),

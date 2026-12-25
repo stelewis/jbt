@@ -8,12 +8,10 @@ from typing import TYPE_CHECKING
 from jbt.app.build import BuildResult, run_build
 from jbt.app.config import (
     CONFIG_FILENAME,
-    RULES_FILENAME,
     ConfigError,
     ProjectConfig,
     load_config,
     starter_config,
-    starter_rules,
 )
 from jbt.app.corrections import (
     CORRECTIONS_FILENAME,
@@ -33,6 +31,7 @@ from jbt.app.manual import (
     build_manual_event,
     load_manual_transactions,
 )
+from jbt.app.rules import RULES_FILENAME, starter_rules
 from jbt.app.transfers import (
     TransferLink,
     append_transfer,

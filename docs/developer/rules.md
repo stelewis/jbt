@@ -17,14 +17,13 @@ The evaluation unit is a balancing boundary leg with its event context. Every ru
 | `postings.posting_role` | The balancing leg's role key: `commission`, `fee`, `tax_withheld` or `accrued_interest` for an exchange's stated charges, `principal` for other source movements, or an authored leg's stated role |
 | `postings.account_id` | The event's account when exactly one account owns its position legs; null for multi-account events, never an invented boundary-leg owner |
 | `postings.date_authorized`, `date_traded`, `date_posted`, `date_settled`, `date_value` | Each qualified with `postings.`; effective leg dates after explicit inheritance, before corrections |
-| Manifest-registered source fields | Exact record-linked observations, with the registry's text, decimal, or date type; `json_text` remains text, not an executable expression |
 
-Source predicates require manifest registration. Absent observations are null; section-level observations without a movement subject are not promoted to event facts. Compatible keyed repeats evaluate once at their resolved event. Disagreement in source facts consumed by a rule blocks correspondence rather than choosing arbitrary matching evidence. Other catalog fields have no bank/card match view and produce `rule_semantics_unsupported`; their processors must establish their own views.
+In `rules.toml`, user rules use short field aliases (`description`, `payee`, `narration`, `event_kind`, `event_state`, `review_state`, `account`, `commodity`, `category`, `role`, `amount`, `date_posted`, `date_traded`) that map to the canonical fields above. Source-specific observation predicates are not exposed in `rules.toml`. Other catalog fields have no bank/card match view and produce `rule_semantics_unsupported`; their processors must establish their own views.
 
 ## Typed operators
 
 - `equals` compares the field's exact semantic value. Decimal comparison ignores lexical source scale; date operands use valid ISO `YYYY-MM-DD`.
-- `in` takes a nonempty homogeneous list of values of the field's type. A decimal operand remains `{coefficient, scale, source_scale}`, not a string or floating-point number. Membership for a list-valued field wraps whole lists, for example `[["a"], ["a", "b"]]`.
+- `in` takes a nonempty homogeneous list of values of the field's type. In `rules.toml`, decimal operands are exact decimal strings (or integers, never floats) parsed into `ExactDecimal`. Membership for a list-valued field wraps whole lists, for example `[["a"], ["a", "b"]]`.
 - `contains` is literal, case-sensitive containment of descriptive text. It accepts neither regular expressions nor identifier, decimal, date, or list operands.
 
 Text is never trimmed, case-folded, or Unicode-normalized. `"Cafe\u0301"` and `"Caf\u00e9"` are distinct descriptive values. Identifier operands retain the catalog's strict key requirements. Null is accepted only for nullable fields.

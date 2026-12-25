@@ -1,6 +1,6 @@
 # Fidelity account history CSV
 
-In Fidelity's web account, open **Activity & Orders → History**, choose the account and date range, and download the CSV. Use `jbt intake --importer fidelity-history` with the unchanged download; see the [synthetic example](../../examples/brokerage/fidelity-history.csv) for the header with separate `Account Number` and `Currency` columns.
+In Fidelity's web account, open **Activity & Orders → History**, choose the account and date range, and download the CSV. Use `jbt import --importer fidelity-history` with the unchanged download; see the [synthetic example](../../examples/brokerage/fidelity-history.csv) for the header with separate `Account Number` and `Currency` columns.
 
 ## Supported rows
 
@@ -10,6 +10,6 @@ A domestic USD `YOU SOLD SHORT SALE …` or `YOU BOUGHT SHORT COVER …` row wit
 
 ## Accepting history
 
-1. Use `trade-date` basis and bind the preview's scoped `ticker:` aliases. Confirm additional cash denominations and any short holding's counterparty using the [portfolio policy](./ibkr-flex.md#declaring-a-portfolio). A short cannot share a working holding with long shares of the same instrument in the same account.
-2. Select a separately supported [archive-backed opening](../design/authoring-workflows.md#openings-and-cost) for every holding and cash position. Use `{"currency":"CAD","amount":"100","evidence":"Opening"}` for documented CAD 100. History supplies movements on `Run Date`, not cash or holding balances, and the Positions CSV is not imported.
+1. Set `basis = "trade_date"` on the brokerage account in `jbt.toml` and map the scoped `ticker:` aliases on `[instruments.<key>]`. List any additional cash denominations in `cash_currencies` as described in [declaring a portfolio](./ibkr-flex.md#declaring-a-portfolio). A short cannot share a working holding with long shares of the same instrument in the same account.
+2. Declare separately supported [openings and opening lots](./quickstart.md#6-brokerage-lots-and-average-cost-pools) in `jbt.toml` for every holding and cash position, for example `opening = { date = 2026-01-01, amount = "100", currency = "CAD" }`. History supplies movements on `Run Date`, not cash or holding balances, and the Positions CSV is not imported.
 3. Use non-overlapping downloads. The CSV has no transaction IDs; unresolved overlap blocks publication rather than guessing which rows repeat. The dates of exported rows do not prove complete coverage.

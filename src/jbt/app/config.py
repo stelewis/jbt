@@ -1,4 +1,4 @@
-"""Project TOML configuration and classification rules."""
+"""Project TOML configuration loaded from jbt.toml."""
 
 from __future__ import annotations
 
@@ -10,13 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from jbt.checks.coverage import Cadence, ExpectedPeriod, Period
-from jbt.domain.assignments import (
-    EventReviewAssignment,
-    EventTagsAssignment,
-    EventTextAssignment,
-    EventTextField,
-    LegCategoryAssignment,
-)
+from jbt.domain.actions import ActionKind
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 from jbt.domain.inventory import (
     BookingMethod,
@@ -26,37 +20,27 @@ from jbt.domain.inventory import (
     MeasurementKind,
 )
 from jbt.domain.numbers import ExactDecimal
-from jbt.domain.quantity import ReviewState
-from jbt.domain.rules import MatchType, MatchValue, Operator, Predicate
 from jbt.domain.time import TimeRole
-from jbt.model.policy import Validity
-from jbt.model.rules import Rule, RuleAssignment
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
 CONFIG_FILENAME = "jbt.toml"
-RULES_FILENAME = "rules.toml"
 DEFAULT_OPENING_CATEGORY = "opening-equity"
 DEFAULT_RESULT_CATEGORY = "book-result"
 DEFAULT_TRANSFER_CATEGORY = "transfer-clearing"
 
-_FIELD_ALIASES: dict[str, tuple[str, MatchType]] = {
-    "description": ("transactions.description_as_stated", MatchType.TEXT),
-    "payee": ("transactions.payee", MatchType.TEXT),
-    "narration": ("transactions.narration", MatchType.TEXT),
-    "event_kind": ("transactions.event_kind", MatchType.TEXT),
-    "event_state": ("transactions.event_state", MatchType.TEXT),
-    "review_state": ("transactions.review_state", MatchType.TEXT),
-    "account": ("postings.account_id", MatchType.KEY),
-    "commodity": ("postings.commodity_id", MatchType.KEY),
-    "category": ("postings.category_id", MatchType.KEY),
-    "role": ("postings.posting_role", MatchType.KEY),
-    "amount": ("postings.amount", MatchType.DECIMAL),
-    "date_posted": ("transactions.date_posted", MatchType.DATE),
-    "date_traded": ("transactions.date_traded", MatchType.DATE),
-}
+_SUPPORTED_ACTION_KINDS = frozenset(
+    {
+        ActionKind.SPLIT,
+        ActionKind.REVERSE_SPLIT,
+        ActionKind.SPINOFF,
+        ActionKind.STOCK_DIVIDEND,
+        ActionKind.MERGER,
+        ActionKind.RETURN_OF_CAPITAL,
+    }
+)
 
 
 class ConfigError(ValueError):
@@ -84,9 +68,9 @@ class OpeningConfig:
     """Account opening balance: either explicit amount or adopted from a source."""
 
     when: date
-    amount: ExactDecimal | None = None
-    from_source: str | None = None
-    currency: str | None = None
+    amount: ExactDecimal | None
+    from_source: str | None
+    currency: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,11 +80,11 @@ class OpeningLotConfig:
     when: date
     instrument: str
     units: ExactDecimal
-    acquired: date | None = None
-    principal: ExactDecimal | None = None
-    fees: ExactDecimal | None = None
-    currency: str | None = None
-    broker_lot: str | None = None
+    acquired: date | None
+    principal: ExactDecimal | None
+    fees: ExactDecimal | None
+    currency: str | None
+    broker_lot: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,14 +109,14 @@ class AccountConfig:
     currency: str
     basis: AccountBasis
     timezone: str
-    beancount: str | None = None
-    opened: date | None = None
-    closed: date | None = None
-    opening: OpeningConfig | None = None
-    coverage: CoverageConfig | None = None
-    cash_currencies: tuple[str, ...] = ()
-    opening_lots: tuple[OpeningLotConfig, ...] = ()
-    beancount_holdings: dict[str, str] | None = None
+    beancount: str | None
+    opened: date | None
+    closed: date | None
+    opening: OpeningConfig | None
+    coverage: CoverageConfig | None
+    cash_currencies: tuple[str, ...]
+    opening_lots: tuple[OpeningLotConfig, ...]
+    beancount_holdings: dict[str, str] | None
 
     @property
     def date_role(self) -> TimeRole:
@@ -154,7 +138,7 @@ class InstrumentAlias:
     """Source-scoped token mapping for an instrument."""
 
     token: str
-    scope: str | None = None
+    scope: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,13 +147,13 @@ class InstrumentConfig:
 
     key: str
     name: str
-    kind: str = "equity"
-    aliases: tuple[InstrumentAlias, ...] = ()
-    measurement: MeasurementKind = MeasurementKind.QUANTITY
-    method: BookingMethod = BookingMethod.FIFO
-    inventory: InventoryMethod = InventoryMethod.INDIVIDUAL
-    acquisition_fees: FeeTreatment = FeeTreatment.CAPITALIZED
-    beancount: str | None = None
+    kind: str
+    aliases: tuple[InstrumentAlias, ...]
+    measurement: MeasurementKind
+    method: BookingMethod
+    inventory: InventoryMethod
+    acquisition_fees: FeeTreatment
+    beancount: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,12 +163,50 @@ class CategoryConfig:
     key: str
     kind: CategoryKind
     name: str
-    beancount: str | None = None
+    beancount: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ActionOutputConfig:
+    """One output instrument ratio and optional basis allocation."""
+
+    id: str
+    instrument: str
+    numerator: ExactDecimal
+    denominator: ExactDecimal
+    unit_increment: ExactDecimal | None
+    basis_fraction: ExactDecimal | None
+    basis_per_unit: ExactDecimal | None
+    basis_total: ExactDecimal | None
+    basis_currency: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ActionCashConfig:
+    """Cash consideration terms for a corporate action."""
+
+    currency: str
+    per_unit: ExactDecimal | None
+    total: ExactDecimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionConfig:
+    """One dated corporate action declared in jbt.toml."""
+
+    id: str
+    account: str
+    instrument: str
+    action: ActionKind
+    when: date
+    reason: str | None
+    outputs: tuple[ActionOutputConfig, ...]
+    cash: ActionCashConfig | None
 
 
 @dataclass(frozen=True, slots=True)
 class ProjectConfig:
-    """Complete parsed project configuration from jbt.toml and rules.toml."""
+    """Complete parsed project configuration from jbt.toml."""
 
     entity: EntityId
     default_currency: str
@@ -192,8 +214,8 @@ class ProjectConfig:
     accounts: tuple[AccountConfig, ...]
     instruments: tuple[InstrumentConfig, ...]
     categories: tuple[CategoryConfig, ...]
-    rules: tuple[Rule, ...]
-    beancount_start: date | None = None
+    beancount_start: date | None
+    corporate_actions: tuple[CorporateActionConfig, ...]
 
     def account_map(self) -> dict[str, AccountConfig]:
         """Index accounts by their stable TOML key."""
@@ -272,25 +294,50 @@ def parse_date(value: object, location: str) -> date:
     raise ConfigError(message)
 
 
-def _parse_opening(raw: object, location: str) -> OpeningConfig:
+def _require_table(raw: object, location: str) -> Mapping[str, object]:
     if not isinstance(raw, dict):
         message = f"{location}: expected table"
         raise ConfigError(message)
-    when = parse_date(raw.get("date"), f"{location}.date")
-    amount_raw = raw.get("amount")
-    from_source = _nullable_str(raw, "from_source", location)
-    if amount_raw is None and from_source is None:
+    return raw
+
+
+def _reject_unknown_keys(
+    mapping: Mapping[str, object], allowed: frozenset[str], location: str
+) -> None:
+    unknown = set(mapping) - allowed
+    if unknown:
+        message = f"{location}: unknown key(s): {', '.join(sorted(unknown))}"
+        raise ConfigError(message)
+
+
+def _optional_decimal(
+    mapping: Mapping[str, object], key: str, location: str
+) -> ExactDecimal | None:
+    if key not in mapping:
+        return None
+    return parse_decimal(mapping[key], location=f"{location}.{key}")
+
+
+def _optional_date(
+    mapping: Mapping[str, object], key: str, location: str
+) -> date | None:
+    if key not in mapping:
+        return None
+    return parse_date(mapping[key], f"{location}.{key}")
+
+
+def _parse_opening(raw: object, location: str) -> OpeningConfig:
+    table = _require_table(raw, location)
+    when = parse_date(table.get("date"), f"{location}.date")
+    amount = _optional_decimal(table, "amount", location)
+    from_source = _nullable_str(table, "from_source", location)
+    if amount is None and from_source is None:
         message = f"{location}: specify either 'amount' or 'from_source'"
         raise ConfigError(message)
-    if amount_raw is not None and from_source is not None:
+    if amount is not None and from_source is not None:
         message = f"{location}: specify 'amount' or 'from_source', not both"
         raise ConfigError(message)
-    amount = (
-        parse_decimal(amount_raw, location=f"{location}.amount")
-        if amount_raw is not None
-        else None
-    )
-    currency = _nullable_str(raw, "currency", location)
+    currency = _nullable_str(table, "currency", location)
     return OpeningConfig(
         when=when,
         amount=amount,
@@ -308,37 +355,17 @@ def _parse_opening_lots(raw: object, location: str) -> tuple[OpeningLotConfig, .
     lots: list[OpeningLotConfig] = []
     for idx, item in enumerate(raw):
         loc = f"{location}[{idx}]"
-        if not isinstance(item, dict):
-            message = f"{loc}: expected table"
-            raise ConfigError(message)
-        when = parse_date(item.get("date"), f"{loc}.date")
-        instrument = _require_str(item, "instrument", loc)
-        units = parse_decimal(item.get("units"), location=f"{loc}.units")
-        acquired = (
-            parse_date(item["acquired"], f"{loc}.acquired")
-            if "acquired" in item
-            else None
-        )
-        principal = (
-            parse_decimal(item["principal"], location=f"{loc}.principal")
-            if "principal" in item
-            else None
-        )
-        fees = (
-            parse_decimal(item["fees"], location=f"{loc}.fees")
-            if "fees" in item
-            else None
-        )
+        table = _require_table(item, loc)
         lots.append(
             OpeningLotConfig(
-                when=when,
-                instrument=instrument,
-                units=units,
-                acquired=acquired,
-                principal=principal,
-                fees=fees,
-                currency=_nullable_str(item, "currency", loc),
-                broker_lot=_nullable_str(item, "broker_lot", loc),
+                when=parse_date(table.get("date"), f"{loc}.date"),
+                instrument=_require_str(table, "instrument", loc),
+                units=parse_decimal(table.get("units"), location=f"{loc}.units"),
+                acquired=_optional_date(table, "acquired", loc),
+                principal=_optional_decimal(table, "principal", loc),
+                fees=_optional_decimal(table, "fees", loc),
+                currency=_nullable_str(table, "currency", loc),
+                broker_lot=_nullable_str(table, "broker_lot", loc),
             )
         )
     return tuple(lots)
@@ -372,24 +399,17 @@ def _parse_coverage_periods(
     periods: list[ExpectedPeriod] = []
     for idx, item in enumerate(raw):
         ploc = f"{location}[{idx}]"
-        if not isinstance(item, dict):
-            message = f"{ploc}: expected table"
-            raise ConfigError(message)
-        unknown = set(item) - {"start", "end", "due"}
-        if unknown:
-            message = f"{ploc}: unknown key(s): {', '.join(sorted(unknown))}"
-            raise ConfigError(message)
-        start = parse_date(item.get("start"), f"{ploc}.start")
-        end = parse_date(item.get("end"), f"{ploc}.end")
+        table = _require_table(item, ploc)
+        _reject_unknown_keys(table, frozenset({"start", "end", "due"}), ploc)
+        start = parse_date(table.get("start"), f"{ploc}.start")
+        end = parse_date(table.get("end"), f"{ploc}.end")
         try:
             period = Period(start, end)
         except ValueError:
             message = f"{ploc}: start ({start}) must be before end ({end})"
             raise ConfigError(message) from None
-        due = (
-            parse_date(item["due"], f"{ploc}.due")
-            if "due" in item
-            else end - timedelta(days=1) + timedelta(days=lag_days)
+        due = _optional_date(table, "due", ploc) or end - timedelta(days=1) + timedelta(
+            days=lag_days
         )
         periods.append(ExpectedPeriod(period, due))
     return tuple(periods)
@@ -429,42 +449,36 @@ def _parse_cycle_options(
 def _parse_coverage(
     raw: object, location: str, *, opening: OpeningConfig | None
 ) -> CoverageConfig:
-    if not isinstance(raw, dict):
-        message = f"{location}: expected table"
-        raise ConfigError(message)
-    unknown = set(raw) - _COVERAGE_KEYS
-    if unknown:
-        message = f"{location}: unknown key(s): {', '.join(sorted(unknown))}"
-        raise ConfigError(message)
-    cadence_raw = _require_str(raw, "cadence", location)
+    table = _require_table(raw, location)
+    _reject_unknown_keys(table, _COVERAGE_KEYS, location)
+    cadence_raw = _require_str(table, "cadence", location)
     try:
         cadence = Cadence(cadence_raw)
     except ValueError:
         message = f"{location}.cadence: unsupported cadence {cadence_raw!r}"
         raise ConfigError(message) from None
-    if "start" in raw:
-        start = parse_date(raw["start"], f"{location}.start")
-    elif opening is not None:
+    start = _optional_date(table, "start", location)
+    if start is None:
+        if opening is None:
+            message = f"{location}.start: required when account has no opening date"
+            raise ConfigError(message)
         start = opening.when
-    else:
-        message = f"{location}.start: required when account has no opening date"
-        raise ConfigError(message)
     lag_days = (
-        _parse_non_negative_int(raw["lag_days"], f"{location}.lag_days")
-        if "lag_days" in raw
+        _parse_non_negative_int(table["lag_days"], f"{location}.lag_days")
+        if "lag_days" in table
         else 0
     )
 
-    cycle_end_day, tolerance_days = _parse_cycle_options(raw, cadence, location)
+    cycle_end_day, tolerance_days = _parse_cycle_options(table, cadence, location)
     periods: tuple[ExpectedPeriod, ...] = ()
     if cadence == Cadence.IRREGULAR:
-        if "periods" not in raw:
+        if "periods" not in table:
             message = f"{location}.periods: required for irregular cadence"
             raise ConfigError(message)
         periods = _parse_coverage_periods(
-            raw["periods"], f"{location}.periods", lag_days=lag_days
+            table["periods"], f"{location}.periods", lag_days=lag_days
         )
-    elif "periods" in raw:
+    elif "periods" in table:
         message = f"{location}.periods: only valid for irregular cadence"
         raise ConfigError(message)
 
@@ -507,8 +521,8 @@ def _parse_account(
     currency = _optional_str(body, "currency", loc, default=default_currency)
     timezone = _optional_str(body, "timezone", loc, default=default_tz)
     beancount = _nullable_str(body, "beancount", loc)
-    opened = parse_date(body["opened"], f"{loc}.opened") if "opened" in body else None
-    closed = parse_date(body["closed"], f"{loc}.closed") if "closed" in body else None
+    opened = _optional_date(body, "opened", loc)
+    closed = _optional_date(body, "closed", loc)
     if opened is not None and closed is not None and opened > closed:
         message = f"{loc}: opened ({opened}) cannot be after closed ({closed})"
         raise ConfigError(message)
@@ -591,7 +605,7 @@ def _parse_instruments(raw: object) -> tuple[InstrumentConfig, ...]:
         aliases: list[InstrumentAlias] = []
         for idx, item in enumerate(raw_aliases):
             if isinstance(item, str) and item.strip():
-                aliases.append(InstrumentAlias(token=item.strip()))
+                aliases.append(InstrumentAlias(token=item.strip(), scope=None))
             elif isinstance(item, dict):
                 aloc = f"{loc}.aliases[{idx}]"
                 token = _require_str(item, "token", aloc)
@@ -663,167 +677,249 @@ def _parse_categories(raw: object) -> tuple[CategoryConfig, ...]:
     return tuple(categories)
 
 
-def _coerce_operand(raw: object, kind: MatchType, location: str) -> MatchValue:
-    if kind == MatchType.TEXT:
-        if not isinstance(raw, str):
-            message = f"{location}: expected string"
-            raise ConfigError(message)
-        return raw
-    if kind == MatchType.KEY:
-        if not isinstance(raw, str) or not raw.strip():
-            message = f"{location}: expected identifier"
-            raise ConfigError(message)
-        return SemanticKey(raw.strip())
-    if kind == MatchType.DECIMAL:
-        if not isinstance(raw, (str, int)) or isinstance(raw, bool):
-            message = f"{location}: expected decimal string"
-            raise ConfigError(message)
-        return parse_decimal(raw, location=location)
-    if kind == MatchType.DATE:
-        return parse_date(raw, location)
-    message = f"{location}: unsupported match type {kind}"
-    raise ConfigError(message)
+_ACTION_KEYS = frozenset(
+    {
+        "id",
+        "account",
+        "instrument",
+        "action",
+        "date",
+        "reason",
+        "outputs",
+        "cash",
+    }
+)
+_ACTION_OUTPUT_KEYS = frozenset(
+    {
+        "id",
+        "instrument",
+        "numerator",
+        "denominator",
+        "unit_increment",
+        "basis_fraction",
+        "basis_per_unit",
+        "basis_total",
+        "basis_currency",
+    }
+)
+_ACTION_CASH_KEYS = frozenset({"currency", "per_unit", "total"})
 
 
-def _parse_predicates(
-    entry: Mapping[str, object], rule_id: str
-) -> tuple[Predicate, ...]:
-    predicates: list[Predicate] = []
-    for op_name, operator in (
-        ("equals", Operator.EQUALS),
-        ("contains", Operator.CONTAINS),
-        ("in", Operator.IN),
-    ):
-        section = entry.get(op_name)
-        if section is None:
-            continue
-        if not isinstance(section, dict):
-            message = f"rule.{rule_id}.{op_name}: expected table"
+def _parse_action_outputs(
+    raw: object,
+    location: str,
+    *,
+    account: AccountConfig,
+    instruments: Mapping[str, InstrumentConfig],
+) -> tuple[ActionOutputConfig, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        message = f"{location}: expected list of tables"
+        raise ConfigError(message)
+    outputs: list[ActionOutputConfig] = []
+    seen_ids: set[str] = set()
+    allowed_ccys = set(account.all_currencies)
+    for idx, item in enumerate(raw):
+        oloc = f"{location}[{idx}]"
+        table = _require_table(item, oloc)
+        _reject_unknown_keys(table, _ACTION_OUTPUT_KEYS, oloc)
+        out_id = _require_str(table, "id", oloc)
+        if out_id == "cash" or out_id.startswith("basis:"):
+            message = f"{oloc}.id: {out_id!r} is reserved for cash or basis effect keys"
             raise ConfigError(message)
-        for field_alias, raw_value in section.items():
-            if field_alias not in _FIELD_ALIASES:
-                message = f"rule.{rule_id}.{op_name}.{field_alias}: unknown match field"
-                raise ConfigError(message)
-            canonical, kind = _FIELD_ALIASES[field_alias]
-            location = f"rule.{rule_id}.{op_name}.{field_alias}"
-            if operator == Operator.IN:
-                if not isinstance(raw_value, list) or not raw_value:
-                    message = f"{location}: expected non-empty list"
-                    raise ConfigError(message)
-                operands = tuple(
-                    _coerce_operand(item, kind, location) for item in raw_value
-                )
-            else:
-                operands = (_coerce_operand(raw_value, kind, location),)
-            predicates.append(
-                Predicate(SemanticKey(canonical), kind, operator, operands)
+        if out_id in seen_ids:
+            message = f"{oloc}.id: duplicate output id {out_id!r}"
+            raise ConfigError(message)
+        seen_ids.add(out_id)
+        SemanticKey(out_id)
+        inst_key = _require_str(table, "instrument", oloc)
+        if inst_key not in instruments:
+            message = f"{oloc}.instrument: unknown instrument {inst_key!r}"
+            raise ConfigError(message)
+        basis_fraction = _optional_decimal(table, "basis_fraction", oloc)
+        basis_per_unit = _optional_decimal(table, "basis_per_unit", oloc)
+        basis_total = _optional_decimal(table, "basis_total", oloc)
+        explicit_basis_ccy = _nullable_str(table, "basis_currency", oloc)
+        has_basis = (
+            basis_fraction is not None
+            or basis_per_unit is not None
+            or basis_total is not None
+        )
+        if explicit_basis_ccy is not None and not has_basis:
+            message = (
+                f"{oloc}.basis_currency: requires basis_fraction, basis_per_unit, "
+                "or basis_total"
             )
-    if not predicates:
+            raise ConfigError(message)
+        if explicit_basis_ccy is not None and explicit_basis_ccy not in allowed_ccys:
+            message = (
+                f"{oloc}.basis_currency: {explicit_basis_ccy!r} is not declared on "
+                f"accounts.{account.key}"
+            )
+            raise ConfigError(message)
+        outputs.append(
+            ActionOutputConfig(
+                id=out_id,
+                instrument=inst_key,
+                numerator=parse_decimal(
+                    table.get("numerator"), location=f"{oloc}.numerator"
+                ),
+                denominator=parse_decimal(
+                    table.get("denominator"), location=f"{oloc}.denominator"
+                ),
+                unit_increment=_optional_decimal(table, "unit_increment", oloc),
+                basis_fraction=basis_fraction,
+                basis_per_unit=basis_per_unit,
+                basis_total=basis_total,
+                basis_currency=(
+                    explicit_basis_ccy or account.currency if has_basis else None
+                ),
+            )
+        )
+    return tuple(outputs)
+
+
+def _parse_action_cash(
+    raw: object,
+    location: str,
+    *,
+    account: AccountConfig,
+) -> ActionCashConfig:
+    table = _require_table(raw, location)
+    _reject_unknown_keys(table, _ACTION_CASH_KEYS, location)
+    currency = _nullable_str(table, "currency", location) or account.currency
+    if currency not in set(account.all_currencies):
         message = (
-            f"rule.{rule_id}: at least one matcher (equals, contains, in) is required"
+            f"{location}.currency: {currency!r} is not declared on "
+            f"accounts.{account.key}"
         )
         raise ConfigError(message)
-    return tuple(predicates)
-
-
-def _parse_one_assignment(key: str, value: object, rule_id: str) -> RuleAssignment:
-    location = f"rule.{rule_id}.set.{key}"
-    if key == "category":
-        if not isinstance(value, str) or not value.strip():
-            message = f"{location}: expected string"
-            raise ConfigError(message)
-        return LegCategoryAssignment(SemanticKey(value.strip()))
-    if key in {"payee", "narration"}:
-        if not isinstance(value, str):
-            message = f"{location}: expected string"
-            raise ConfigError(message)
-        field = EventTextField.PAYEE if key == "payee" else EventTextField.NARRATION
-        return EventTextAssignment(field, value)
-    if key == "tags":
-        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            message = f"{location}: expected list of strings"
-            raise ConfigError(message)
-        return EventTagsAssignment(tuple(value))
-    if key == "review":
-        if not isinstance(value, str):
-            message = f"{location}: expected string"
-            raise ConfigError(message)
-        return EventReviewAssignment(ReviewState(value))
-    message = f"{location}: unsupported assignment field"
-    raise ConfigError(message)
-
-
-def _parse_assignments(raw: object, rule_id: str) -> tuple[RuleAssignment, ...]:
-    if not isinstance(raw, dict) or not raw:
-        message = f"rule.{rule_id}.set: expected non-empty table"
+    per_unit = _optional_decimal(table, "per_unit", location)
+    total = _optional_decimal(table, "total", location)
+    if per_unit is None and total is None:
+        message = f"{location}: specify 'per_unit' or 'total'"
         raise ConfigError(message)
-    return tuple(
-        _parse_one_assignment(key, value, rule_id) for key, value in raw.items()
+    return ActionCashConfig(currency=currency, per_unit=per_unit, total=total)
+
+
+def _parse_corporate_action(
+    entry: object,
+    loc: str,
+    *,
+    seen_ids: set[str],
+    account_map: Mapping[str, AccountConfig],
+    instrument_map: Mapping[str, InstrumentConfig],
+) -> CorporateActionConfig:
+    table = _require_table(entry, loc)
+    _reject_unknown_keys(table, _ACTION_KEYS, loc)
+    action_id = _require_str(table, "id", loc)
+    if action_id in seen_ids:
+        message = f"{loc}.id: duplicate corporate action id {action_id!r}"
+        raise ConfigError(message)
+    seen_ids.add(action_id)
+    SemanticKey(action_id)
+    acc_key = _require_str(table, "account", loc)
+    account = account_map.get(acc_key)
+    if account is None:
+        message = f"{loc}.account: unknown account {acc_key!r}"
+        raise ConfigError(message)
+    if account.kind != AccountKind.BROKERAGE:
+        message = (
+            f"{loc}.account: {acc_key!r} must be a brokerage account "
+            f"(got {account.kind.value!r})"
+        )
+        raise ConfigError(message)
+    inst_key = _require_str(table, "instrument", loc)
+    if inst_key not in instrument_map:
+        message = f"{loc}.instrument: unknown instrument {inst_key!r}"
+        raise ConfigError(message)
+    kind_raw = _require_str(table, "action", loc)
+    try:
+        action_kind = ActionKind(kind_raw)
+    except ValueError:
+        message = f"{loc}.action: unsupported action {kind_raw!r}"
+        raise ConfigError(message) from None
+    if action_kind not in _SUPPORTED_ACTION_KINDS:
+        message = f"{loc}.action: {action_kind.value!r} is not supported in jbt.toml"
+        raise ConfigError(message)
+    outputs = _parse_action_outputs(
+        table.get("outputs"),
+        f"{loc}.outputs",
+        account=account,
+        instruments=instrument_map,
+    )
+    cash = (
+        _parse_action_cash(table["cash"], f"{loc}.cash", account=account)
+        if "cash" in table
+        else None
+    )
+    return CorporateActionConfig(
+        id=action_id,
+        account=acc_key,
+        instrument=inst_key,
+        action=action_kind,
+        when=parse_date(table.get("date"), f"{loc}.date"),
+        reason=_nullable_str(table, "reason", loc),
+        outputs=outputs,
+        cash=cash,
     )
 
 
-def load_rules(root: Path, entity: EntityId) -> tuple[Rule, ...]:
-    """Load standing classification rules from rules.toml if present."""
-    path = root / RULES_FILENAME
-    if not path.exists():
+def _parse_corporate_actions(
+    raw: object,
+    *,
+    accounts: tuple[AccountConfig, ...],
+    instruments: tuple[InstrumentConfig, ...],
+) -> tuple[CorporateActionConfig, ...]:
+    if raw is None:
         return ()
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    raw_rules = data.get("rule", [])
-    if not isinstance(raw_rules, list):
-        message = "rules.toml: 'rule' must be an array of tables ([[rule]])"
+    if not isinstance(raw, list):
+        message = "corporate_actions: expected array of tables ([[corporate_actions]])"
         raise ConfigError(message)
-    rules: list[Rule] = []
-    seen: set[str] = set()
-    for order, entry in enumerate(raw_rules, start=1):
-        if not isinstance(entry, dict):
-            message = f"rules.toml: rule[{order}] must be a table"
-            raise ConfigError(message)
-        rule_id = _require_str(entry, "id", f"rule[{order}]")
-        if rule_id in seen:
-            message = f"rules.toml: duplicate rule id {rule_id!r}"
-            raise ConfigError(message)
-        seen.add(rule_id)
-        SemanticKey(rule_id)
-        rules.append(
-            Rule(
-                key=SemanticKey(rule_id),
-                declaration=decl_record_id(entity, f"rule-{rule_id}"),
-                order=order,
-                validity=Validity(None, None),
-                predicates=_parse_predicates(entry, rule_id),
-                assignments=_parse_assignments(entry.get("set"), rule_id),
-            )
+    account_map = {a.key: a for a in accounts}
+    instrument_map = {i.key: i for i in instruments}
+    seen_ids: set[str] = set()
+    return tuple(
+        _parse_corporate_action(
+            entry,
+            f"corporate_actions[{idx}]",
+            seen_ids=seen_ids,
+            account_map=account_map,
+            instrument_map=instrument_map,
         )
-    return tuple(rules)
+        for idx, entry in enumerate(raw)
+    )
 
 
 def load_config(root: Path) -> ProjectConfig:
-    """Load jbt.toml and optional rules.toml from a project root."""
+    """Load jbt.toml from a project root."""
     path = root / CONFIG_FILENAME
     if not path.exists():
         message = f"missing {CONFIG_FILENAME} in {root}"
         raise ConfigError(message)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    entity_raw = _require_str(data, "entity", CONFIG_FILENAME)
-    entity = EntityId(entity_raw)
+    entity = EntityId(_require_str(data, "entity", CONFIG_FILENAME))
     default_currency = _optional_str(
         data, "default_currency", CONFIG_FILENAME, default="USD"
     )
     timezone = _optional_str(data, "timezone", CONFIG_FILENAME, default="Etc/UTC")
-    beancount_raw = data.get("beancount")
     beancount_start: date | None = None
-    if beancount_raw is not None:
-        if not isinstance(beancount_raw, dict):
-            message = f"{CONFIG_FILENAME}.beancount: expected table"
-            raise ConfigError(message)
-        if "start" in beancount_raw:
-            beancount_start = parse_date(beancount_raw["start"], "beancount.start")
+    if "beancount" in data:
+        beancount_table = _require_table(
+            data["beancount"], f"{CONFIG_FILENAME}.beancount"
+        )
+        beancount_start = _optional_date(beancount_table, "start", "beancount")
     accounts = _parse_accounts(
         data.get("accounts"), default_currency=default_currency, default_tz=timezone
     )
     instruments = _parse_instruments(data.get("instruments"))
     categories = _parse_categories(data.get("categories"))
-    rules = load_rules(root, entity)
+    corporate_actions = _parse_corporate_actions(
+        data.get("corporate_actions"),
+        accounts=accounts,
+        instruments=instruments,
+    )
     return ProjectConfig(
         entity=entity,
         default_currency=default_currency,
@@ -831,8 +927,8 @@ def load_config(root: Path) -> ProjectConfig:
         accounts=accounts,
         instruments=instruments,
         categories=categories,
-        rules=rules,
         beancount_start=beancount_start,
+        corporate_actions=corporate_actions,
     )
 
 
@@ -854,16 +950,4 @@ def starter_config(entity: str) -> str:
         "# [categories]\n"
         '# groceries = { type = "expense", beancount = "Expenses:Food:Groceries" }\n'
         '# salary = { type = "income", beancount = "Income:Salary" }\n'
-    )
-
-
-def starter_rules() -> str:
-    """Starter rules.toml template written by `jbt init`."""
-    return (
-        "# Standing classification rules evaluated in order.\n"
-        "#\n"
-        "# [[rule]]\n"
-        '# id = "groceries"\n'
-        '# contains = { description = "WHOLE FOODS" }\n'
-        '# set = { category = "groceries", payee = "Whole Foods" }\n'
     )

@@ -1,6 +1,6 @@
 # Interactive Brokers Activity Flex XML
 
-Use the [Client Portal's manual Flex Query download](https://www.ibkrguides.com/clientportal/performanceandstatements/runflex.htm). Create an **Activity Flex Query** in **XML** for one account, not an account group or consolidated report. Include **Cash Report**, **Trades**, and **Open Positions**, even for periods with no executions or positions. For funding, dividends or withholding, include **Cash Transactions** and their Cash Report totals. Keep the original file unchanged and intake it with `--importer ibkr-flex`. This workflow does not use a Web Service token.
+Use the [Client Portal's manual Flex Query download](https://www.ibkrguides.com/clientportal/performanceandstatements/runflex.htm). Create an **Activity Flex Query** in **XML** for one account, not an account group or consolidated report. Include **Cash Report**, **Trades**, and **Open Positions**, even for periods with no executions or positions. For funding, dividends or withholding, include **Cash Transactions** and their Cash Report totals. Keep the original file unchanged and import it with `jbt import --importer ibkr-flex`. This workflow does not use a Web Service token.
 
 The minimum fields below are XML attribute names. See the [synthetic portfolio example](#declaring-a-portfolio) for both trade and cash rows.
 
@@ -22,15 +22,15 @@ The supported cash types are `Deposits & Withdrawals`, `Dividends`, and `Withhol
 
 Cash Report subtotals must agree with the detail in the same currency, and each currency's starting cash plus its imported trades and cash rows must equal its ending cash. A difference, such as FX or corporate-action cash inside the trade totals, rejects the download. Reports with unsupported revisions skip the roll-forward because they already block publication. Subtotals never create postings; the reported opening and closing points remain independent evidence.
 
-Classify the balancing leg through working policy if needed. For example, match `{"field":"source.ibkr_cash_type","operator":"equals","value":"Dividends"}` and assign `"postings.category_id"` to your dividend category. Use the same field with `Withholding Tax` for tax. There is no automatic income classification for funding and no automatic match to another account.
+Classify the balancing leg through `[[rule]]` entries in `rules.toml` (for example matching on `description`, `account`, or `role` and assigning `set = { category = "..." }`). There is no automatic income classification for funding and no automatic match to another account.
 
 ## Declaring a portfolio
 
-Keep the account's operating currency and list **additional** cash codes on its `policy.json` entry, for example `"cash_currencies": ["EUR"]` for a USD account. Bind each `conid:` token in the preview to its instrument, never to its cash currency or display ticker. For a quantity-measured short, set `{"instrument":"<instrument ID>","measurement":"quantity","side":"short","counterparty":"broker"}` only if you can establish that the account's broker is your counterparty for the obligation. The short marker is not evidence of the lender. If the lender differs or is unknown, or the same instrument has both long and short sides across selected history for this account, do not use this working profile. Short obligations do not create cost lots or establish realized gain.
+Keep the account's operating `currency` and list **additional** cash codes on its `[accounts.<key>]` entry in `jbt.toml`, for example `cash_currencies = ["EUR"]` for a USD account. Map each `conid:` token in `[instruments.<key>].aliases` to its instrument, never to its cash currency or display ticker. For a quantity-measured short, set `measurement = "quantity"` on the instrument only if you can establish that the account's broker is your counterparty for the obligation. The short marker is not evidence of the lender. If the lender differs or is unknown, or the same instrument has both long and short sides across selected history for this account, do not use this working profile. Short obligations do not create cost lots or establish realized gain.
 
 The [synthetic opening](../../examples/brokerage/flex-portfolio-opening.xml) starts with USD 100, EUR −30 and three borrowed shares. The [activity report](../../examples/brokerage/flex-portfolio-activity.xml) adds USD 40 and withdraws USD 5, leaving USD 135. An EUR 12 gross dividend, EUR 2.50 withholding and EUR 20 cover leave EUR −40.50 and two shares owed.
 
-Select evidence for each opening position. For a native cash comparison, use `"currency":"EUR"` (or the corresponding code) **instead of** `"instrument"` and select the same report's opening, closing and `activity` movement part. For shares, use an instrument target and a compatible prior closing holdings point. An omitted holding is unknown, not zero.
+Declare `opening` and `opening_lots` on `[accounts.<key>]` in `jbt.toml` (using `from_source` or explicit amounts/currencies) for each opening cash and share position. An omitted holding is unknown, not zero.
 
 ## Cancellation and correction limits
 
@@ -44,4 +44,4 @@ The row and reported markers remain evidence. A valid original trade ID and an u
 
 A selected report with an unsupported revision blocks publication. Inspect the retained attempt and compare it with the original report; do not hand-enter a replacement to bypass it. A coincident date or amount, a display ticker, and a settlement target are not proof of identity, actual settlement, or ordering.
 
-See the [brokerage walkthrough](./quickstart.md#adopt-a-brokerage) for adoption, comparisons and independent long-lot evidence.
+See the [brokerage walkthrough](./quickstart.md#6-brokerage-lots-and-average-cost-pools) for adoption, comparisons and independent long-lot evidence.
