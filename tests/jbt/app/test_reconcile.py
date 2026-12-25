@@ -261,3 +261,77 @@ def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
     assert len(outcomes) == 1
     assert outcomes[0].status == CheckStatus.PASS
     assert outcomes[0].observed == ExactDecimal("85", 0, None)
+
+
+def test_cross_extract_revision_marks_source_check_not_evaluable() -> None:
+    cfg = _config()
+    header = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" '
+        b'OLDFILEUID="NONE" NEWFILEUID="NONE"?>\n'
+    )
+    jan_bytes = (
+        header + b"<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID>"
+        b"<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
+        b"<STMTRS><CURDEF>USD</CURDEF>"
+        b"<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
+        b"<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
+        b"<BANKTRANLIST><DTSTART>20260101</DTSTART><DTEND>20260201</DTEND>"
+        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
+        b"<TRNAMT>-10.00</TRNAMT><FITID>orig-1</FITID><NAME>A</NAME></STMTTRN>"
+        b"</BANKTRANLIST>"
+        b"<LEDGERBAL><BALAMT>90.00</BALAMT><DTASOF>20260131</DTASOF></LEDGERBAL>"
+        b"</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+    )
+    # Feb revises orig-1 from Jan (-10 -> -15), so Feb balance is 85, not 90-15=75.
+    feb_bytes = (
+        header + b"<OFX><BANKMSGSRSV1><STMTTRNRS><TRNUID>2</TRNUID>"
+        b"<STATUS><CODE>0</CODE><SEVERITY>INFO</SEVERITY></STATUS>"
+        b"<STMTRS><CURDEF>USD</CURDEF>"
+        b"<BANKACCTFROM><BANKID>B</BANKID><ACCTID>A1</ACCTID>"
+        b"<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>"
+        b"<BANKTRANLIST><DTSTART>20260201</DTSTART><DTEND>20260301</DTEND>"
+        b"<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260205</DTPOSTED>"
+        b"<TRNAMT>-15.00</TRNAMT><FITID>rev-1</FITID><CORRECTFITID>orig-1</CORRECTFITID>"
+        b"<CORRECTACTION>REPLACE</CORRECTACTION><NAME>A</NAME></STMTTRN>"
+        b"</BANKTRANLIST>"
+        b"<LEDGERBAL><BALAMT>85.00</BALAMT><DTASOF>20260228</DTASOF></LEDGERBAL>"
+        b"</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+    )
+    jan_ext = extract_bytes(jan_bytes, importer_name="ofx")
+    feb_ext = extract_bytes(feb_bytes, importer_name="ofx")
+    sec_id = jan_ext.sections[0].ref.section_id
+    jan_entry = SourceEntry(
+        reference="jan",
+        sha256="a" * 64,
+        importer="ofx",
+        scope="bank",
+        original_name="jan.ofx",
+        imported_at="2026-02-01T00:00:00Z",
+        section_ids={},
+        bindings={sec_id: "checking"},
+    )
+    feb_entry = SourceEntry(
+        reference="feb",
+        sha256="b" * 64,
+        importer="ofx",
+        scope="bank",
+        original_name="feb.ofx",
+        imported_at="2026-03-01T00:00:00Z",
+        section_ids={},
+        bindings={sec_id: "checking"},
+    )
+    collected = collect_observations(
+        cfg,
+        (ExtractedSource(jan_entry, jan_ext), ExtractedSource(feb_entry, feb_ext)),
+    )
+    feb_outcomes = [
+        c
+        for c in evaluate_source_checks(
+            collected.source_intervals, collected.source_points
+        )
+        if c.source_ref == "feb"
+    ]
+    assert len(feb_outcomes) == 1
+    assert feb_outcomes[0].status == CheckStatus.NOT_EVALUABLE
+    assert feb_outcomes[0].observed is None

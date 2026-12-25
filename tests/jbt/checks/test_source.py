@@ -56,6 +56,7 @@ def test_each_source_equation_uses_only_its_own_movement_membership() -> None:
         movements=movements,
         opening=(),
         closing=(closing,),
+        has_unresolved_revisions=False,
     )
     corrupt = replace(good, source_ref="feb-corrupt.ofx", movements=(movements[0],))
 
@@ -72,6 +73,12 @@ def test_each_source_equation_uses_only_its_own_movement_membership() -> None:
     assert unavail.status == CheckStatus.NOT_EVALUABLE
     assert unavail.observed is None
     assert unavail.difference is None
+
+    (unresolved,) = evaluate_source_checks(
+        (replace(good, has_unresolved_revisions=True),), (opening, closing)
+    )
+    assert unresolved.status == CheckStatus.NOT_EVALUABLE
+    assert unresolved.observed is None
 
 
 @pytest.mark.parametrize(
@@ -100,6 +107,7 @@ def test_other_stream_or_assertion_meaning_cannot_supply_opening(
         movements=(SourceMovement(date(2026, 1, 10), "USD", ExactDecimal.parse("-5")),),
         opening=(),
         closing=(closing,),
+        has_unresolved_revisions=False,
     )
     (outcome,) = evaluate_source_checks(
         (interval,), (replacements[difference], closing)
@@ -145,6 +153,7 @@ def test_opening_to_closing_and_half_open_movement_bounds() -> None:
         movements=movements,
         closing=(closing,),
         opening=(opening,),
+        has_unresolved_revisions=False,
     )
     (outcome,) = evaluate_source_checks((interval,), (opening, closing))
     assert outcome.status == CheckStatus.PASS
@@ -188,6 +197,7 @@ def test_own_opening_is_not_masked_by_other_extract_opening() -> None:
         movements=movements,
         opening=(valid_open,),
         closing=(closing,),
+        has_unresolved_revisions=False,
     )
     corrupt_iv = replace(valid_iv, source_ref="corrupt.xml", opening=(corrupt_open,))
 

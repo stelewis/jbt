@@ -543,11 +543,19 @@ def _source_intervals_for_extract(
             for locator in part.locators
             if (record := tx_by_key.get((sec_id, locator))) is not None
         ]
+        interval_keys = {
+            record.source_key
+            for record in interval_records
+            if record.source_key is not None
+        }
         superseded = {
             record.correction.target
             for record in interval_records
             if record.correction is not None
         }
+        has_unresolved_revisions = any(
+            target not in interval_keys for target in superseded
+        )
         sec_movements: list[SourceMovement] = []
         for record in interval_records:
             payload = record.payload
@@ -590,6 +598,7 @@ def _source_intervals_for_extract(
                 movements=tuple(sec_movements),
                 closing=closing,
                 opening=opening,
+                has_unresolved_revisions=has_unresolved_revisions,
             )
         )
     return built

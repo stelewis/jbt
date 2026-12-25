@@ -760,6 +760,7 @@ def _evaluate_source_checks(
             movements=iv.movements,
             closing=tuple(p for p in iv.closing if p.boundary <= limit),
             opening=tuple(p for p in iv.opening if p.boundary <= limit),
+            has_unresolved_revisions=iv.has_unresolved_revisions,
         )
         for iv in intervals
         if iv.start < limit

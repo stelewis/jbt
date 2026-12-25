@@ -63,6 +63,7 @@ class SourceInterval:
     movements: tuple[SourceMovement, ...]
     opening: tuple[SourcePoint, ...]
     closing: tuple[SourcePoint, ...]
+    has_unresolved_revisions: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +146,11 @@ def _closing_check(
     opening: tuple[SourcePoint, ...],
 ) -> SourceCheckOutcome:
     """Roll the opening forward over this extract's covered movements."""
-    unique_opening = len({p.amount.rational() for p in opening}) == 1
-    opening_boundary = opening[0].boundary if unique_opening else None
+    evaluable = (
+        not interval.has_unresolved_revisions
+        and len({p.amount.rational() for p in opening}) == 1
+    )
+    opening_boundary = opening[0].boundary if evaluable else None
     movements = (
         tuple(
             m
@@ -159,7 +163,7 @@ def _closing_check(
     )
     observed = (
         total((opening[0].amount, *(m.amount for m in movements)))
-        if unique_opening
+        if evaluable
         else None
     )
     diff = (
@@ -171,7 +175,7 @@ def _closing_check(
         source_ref=interval.source_ref,
         account=interval.account,
         symbol=closing.symbol,
-        opening_date=opening[0].when if unique_opening else None,
+        opening_date=opening[0].when if evaluable else None,
         closing_date=closing.when,
         status=comparison(closing.amount, observed),
         expected=closing.amount,
