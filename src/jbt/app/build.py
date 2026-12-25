@@ -39,7 +39,7 @@ from jbt.app.reconcile import (
 )
 from jbt.app.rules import load_rules
 from jbt.app.transfers import StaleTransfer, apply_transfers, load_transfers
-from jbt.app.vault import SourceEntry, load_sources, resolve_vault_dir
+from jbt.app.vault import SourceEntry, load_sources
 from jbt.checks.coverage import (
     Claim,
     CoverageOutcome,
@@ -744,7 +744,6 @@ def _evaluate_source_checks(
 def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     """Execute the deterministic rebuild from TOML config and vault."""
     config = load_config(root)
-    vault_dir = resolve_vault_dir(root, config.vault)
     rules = load_rules(root, config.entity)
     sources = load_sources(root)
     corrections = load_corrections(root)
@@ -754,7 +753,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     extracted = tuple(
         item
         for entry in sources
-        if (item := extract_source(root, entry, vault_dir=vault_dir)) is not None
+        if (item := extract_source(config.vault_dir, entry)) is not None
     )
     collected = collect_observations(config, extracted)
     openings, opening_lots = _opening_events_and_lots(config)

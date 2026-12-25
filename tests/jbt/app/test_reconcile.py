@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 
 from jbt.app.config import (
     AccountBasis,
@@ -46,7 +47,7 @@ def _config(*, opening_date: date | None = date(2026, 1, 1)) -> ProjectConfig:
         default_currency="USD",
         timezone="Etc/UTC",
         beancount_start=None,
-        vault=None,
+        vault_dir=Path("vault"),
         accounts=(
             AccountConfig(
                 key="checking",

@@ -74,7 +74,7 @@ def _require_digest(digest: object, location: str) -> str:
     return digest
 
 
-def resolve_vault_dir(root: Path, configured: str | Path | None = None) -> Path:
+def resolve_vault_dir(root: Path, configured: str | None) -> Path:
     """Resolve the vault directory, expanding ~ and defaulting to <root>/vault."""
     if configured is None:
         return root / VAULT_DIR
@@ -82,16 +82,16 @@ def resolve_vault_dir(root: Path, configured: str | Path | None = None) -> Path:
     return candidate if candidate.is_absolute() else root / candidate
 
 
-def vault_path(root: Path, digest: str, *, vault_dir: Path | None = None) -> Path:
+def vault_path(vault_dir: Path, digest: str) -> Path:
     """Locate one immutable object inside the vault after validating its digest."""
     validated = _require_digest(digest, "vault.sha256")
-    return resolve_vault_dir(root, vault_dir) / validated
+    return vault_dir / validated
 
 
-def store_bytes(root: Path, data: bytes, *, vault_dir: Path | None = None) -> str:
+def store_bytes(vault_dir: Path, data: bytes) -> str:
     """Store raw source bytes immutably and verify integrity if already present."""
     digest = sha256_bytes(data)
-    target = vault_path(root, digest, vault_dir=vault_dir)
+    target = vault_path(vault_dir, digest)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         existing = target.read_bytes()
@@ -113,11 +113,9 @@ def store_bytes(root: Path, data: bytes, *, vault_dir: Path | None = None) -> st
     return digest
 
 
-def read_verified_bytes(
-    root: Path, digest: str, *, vault_dir: Path | None = None
-) -> bytes:
+def read_verified_bytes(vault_dir: Path, digest: str) -> bytes:
     """Read an archived object and verify its SHA-256 before returning it."""
-    target = vault_path(root, digest, vault_dir=vault_dir)
+    target = vault_path(vault_dir, digest)
     if not target.exists():
         message = f"missing vault object: {digest}"
         raise VaultError(message)

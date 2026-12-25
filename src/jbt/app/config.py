@@ -10,6 +10,7 @@ from datetime import date, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from jbt.app.vault import resolve_vault_dir
 from jbt.checks.coverage import Cadence, ExpectedPeriod, Period
 from jbt.domain.actions import ActionKind
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
@@ -216,7 +217,7 @@ class ProjectConfig:
     categories: tuple[CategoryConfig, ...]
     beancount_start: date | None
     corporate_actions: tuple[CorporateActionConfig, ...]
-    vault: str | None
+    vault_dir: Path
 
     def account_map(self) -> dict[str, AccountConfig]:
         """Index accounts by their stable TOML key."""
@@ -915,7 +916,7 @@ def load_config(root: Path) -> ProjectConfig:
         data, "default_currency", CONFIG_FILENAME, default="USD"
     )
     timezone = _optional_str(data, "timezone", CONFIG_FILENAME, default="Etc/UTC")
-    vault = _nullable_str(data, "vault", CONFIG_FILENAME)
+    vault_dir = resolve_vault_dir(root, _nullable_str(data, "vault", CONFIG_FILENAME))
     beancount_start: date | None = None
     if "beancount" in data:
         beancount_table = _require_table(
@@ -941,7 +942,7 @@ def load_config(root: Path) -> ProjectConfig:
         categories=categories,
         beancount_start=beancount_start,
         corporate_actions=corporate_actions,
-        vault=vault,
+        vault_dir=vault_dir,
     )
 
 

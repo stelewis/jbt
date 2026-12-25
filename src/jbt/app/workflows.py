@@ -76,19 +76,16 @@ def init_project(
     root: Path,
     *,
     entity: str = "personal",
-    vault_dir: str | Path | None = None,
+    vault: str | None = None,
 ) -> None:
     """Create a starter jbt workspace with config, rules, .gitignore, and vault."""
-    starter = starter_config(
-        entity,
-        vault=str(vault_dir) if vault_dir is not None else None,
-    )
+    starter = starter_config(entity, vault=vault)
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / CONFIG_FILENAME
     if config_path.exists():
         message = f"{config_path} already exists"
         raise ConfigError(message)
-    resolve_vault_dir(root, vault_dir).mkdir(parents=True, exist_ok=True)
+    resolve_vault_dir(root, vault).mkdir(parents=True, exist_ok=True)
     write_text_atomic(config_path, starter)
     write_text_atomic(root / RULES_FILENAME, starter_rules())
     write_text_atomic(root / SOURCES_FILENAME, "[]\n")
@@ -195,7 +192,6 @@ def import_file(
 ) -> tuple[SourceEntry, list[str]]:
     """Archive a raw file, extract it, and apply remembered or explicit bindings."""
     config = load_config(root)
-    vault_dir = resolve_vault_dir(root, config.vault)
     with source_path.open("rb") as handle:
         head = handle.read(2048)
     resolved_importer = importer or detect_importer(source_path, head)
@@ -219,7 +215,7 @@ def import_file(
 
     with project_lock(root):
         entries = load_sources(root)
-        digest = store_bytes(root, data, vault_dir=vault_dir)
+        digest = store_bytes(config.vault_dir, data)
         for idx, existing in enumerate(entries):
             if existing.reference == resolved_ref and existing.sha256 != digest:
                 message = (

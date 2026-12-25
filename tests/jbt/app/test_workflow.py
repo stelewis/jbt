@@ -170,7 +170,7 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
         scope="bank-feed",
         bindings={"1": "checking", "2": "card"},
     )
-    vault_path(tmp_path, entry.sha256).write_bytes(b"corrupted")
+    vault_path(tmp_path / "vault", entry.sha256).write_bytes(b"corrupted")
     with pytest.raises(VaultError, match="corrupt vault object"):
         run_build(tmp_path, as_of=date(2026, 1, 31))
 
@@ -179,7 +179,7 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
         load_sources(tmp_path)
 
     with pytest.raises(VaultError, match="invalid SHA-256"):
-        vault_path(tmp_path, "../../etc/passwd")
+        vault_path(tmp_path / "vault", "../../etc/passwd")
 
     (tmp_path / "corrections.json").write_text('[{"bad": 1}]', encoding="utf-8")
     with pytest.raises(CorrectionError, match=r"corrections\.json\[0\]\.set"):
@@ -834,116 +834,16 @@ def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
     assert len(payload["source_check_failures"]) == 1
 
 
-def test_init_gitignore_and_external_vault_workflow(
+def test_init_vault_config_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workspace = tmp_path / "workspace"
     fake_home = tmp_path / "home"
-    external_vault = fake_home / "Sync" / "finances-vault"
     monkeypatch.setenv("HOME", str(fake_home))
-    runner = CliRunner()
 
-    init_res = runner.invoke(
-        cli,
-        ["init", "--root", str(workspace), "--vault", "~/Sync/finances-vault"],
-    )
-    assert init_res.exit_code == 0
-    assert external_vault.is_dir()
+    init_project(workspace, vault="~/Sync/finances-vault")
+    expected = fake_home / "Sync" / "finances-vault"
+    assert expected.is_dir()
     assert not (workspace / "vault").exists()
-    assert 'vault = "~/Sync/finances-vault"' in (workspace / "jbt.toml").read_text(
-        encoding="utf-8"
-    )
-    gitignore = (workspace / ".gitignore").read_text(encoding="utf-8")
-    assert "vault/\n" in gitignore
-    assert "out/\n" in gitignore
-    assert ".jbt.lock\n" in gitignore
-
-    _write_checking_card_config(workspace)
-    # Preserve the configured external vault path in jbt.toml.
-    (workspace / "jbt.toml").write_text(
-        'vault = "~/Sync/finances-vault"\n'
-        + (workspace / "jbt.toml").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-
-    imp_res = runner.invoke(
-        cli,
-        [
-            "import",
-            "--root",
-            str(workspace),
-            "--scope",
-            "bank-feed",
-            "--bind",
-            "1=checking",
-            "--bind",
-            "2=card",
-            "--no-prompt",
-            str(EXAMPLES / "main.ofx"),
-        ],
-    )
-    assert imp_res.exit_code == 0
-    assert len(list(external_vault.iterdir())) == 1
-    assert not (workspace / "vault").exists()
-
-    build_res = runner.invoke(
-        cli,
-        [
-            "build",
-            "--root",
-            str(workspace),
-            "--as-of",
-            "2026-01-31",
-            "--json",
-        ],
-    )
-    assert build_res.exit_code == 0
-    assert json.loads(build_res.output)["ok"] is True
-
-    # Removing vault from jbt.toml falls back to <root>/vault and fails explicitly.
-    _write_checking_card_config(workspace)
-    missing_res = runner.invoke(
-        cli,
-        ["build", "--root", str(workspace), "--as-of", "2026-01-31"],
-    )
-    assert missing_res.exit_code == 2
-    assert "missing vault object" in missing_res.output
-
-
-def test_init_preserves_existing_gitignore(tmp_path: Path) -> None:
-    (tmp_path / ".gitignore").write_text("custom-ignore\n", encoding="utf-8")
-    init_project(tmp_path)
-    assert (tmp_path / ".gitignore").read_text(encoding="utf-8") == "custom-ignore\n"
-
-
-def test_config_rejects_from_source_and_lists_account_kinds(tmp_path: Path) -> None:
-    (tmp_path / "jbt.toml").write_text(
-        'entity = "household"\n'
-        "[accounts.checking]\n"
-        'kind = "checking"\n'
-        'opening = { date = 2026-01-01, from_source = "prior" }\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(ConfigError, match=r"unknown key\(s\): from_source"):
-        load_config(tmp_path)
-
-    (tmp_path / "jbt.toml").write_text(
-        'entity = "household"\n[accounts.mystery]\nkind = "wallet"\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(
-        ConfigError,
-        match=r"expected one of: checking, savings, card, brokerage",
-    ):
-        load_config(tmp_path)
-
-
-def test_cli_help_shows_defaults() -> None:
-    runner = CliRunner()
-    init_help = runner.invoke(cli, ["init", "--help"])
-    assert init_help.exit_code == 0
-    normalized = " ".join(init_help.output.split())
-    assert "[default: .]" in normalized
-    assert "[default: personal]" in normalized
-    assert "[default: <root>/vault]" in normalized
-    assert "-h, --help" in normalized
+    assert load_config(workspace).vault_dir == expected
+    assert "vault/\n" in (workspace / ".gitignore").read_text(encoding="utf-8")

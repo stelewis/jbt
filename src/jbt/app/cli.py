@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from jbt.app.corrections import SplitItem
 
 _CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
-_VAULT_HELP = "Vault directory for archived source blobs.  [default: <root>/vault]"
 _AS_OF_HELP = "Reporting date (defaults to latest observed date)."
 
 
@@ -141,17 +140,16 @@ def cli() -> None:
 )
 @click.option(
     "--vault",
-    "vault_dir",
-    type=click.Path(path_type=Path),
+    type=click.Path(),
     default=None,
-    help=_VAULT_HELP,
+    help="Vault directory for archived source blobs.  [default: <root>/vault]",
 )
-def cmd_init(root: Path, entity: str, vault_dir: Path | None) -> None:
+def cmd_init(root: Path, entity: str, vault: str | None) -> None:
     """Initialize a new jbt workspace."""
     from jbt.app.workflows import init_project  # noqa: PLC0415
 
     try:
-        init_project(root, entity=entity, vault_dir=vault_dir)
+        init_project(root, entity=entity, vault=vault)
     except _cli_errors() as exc:
         _fail(exc)
     click.echo(f"Initialized jbt workspace in {root}")
