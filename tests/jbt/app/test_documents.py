@@ -4,7 +4,9 @@ import json
 from datetime import date
 from pathlib import Path
 
+import duckdb
 import pytest
+from beancount import loader
 from click.testing import CliRunner
 
 from jbt.app.build import run_build
@@ -22,6 +24,7 @@ from jbt.app.workflows import (
     attach_document,
     import_paths,
     init_project,
+    publish_build,
 )
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "checking-card"
@@ -284,3 +287,203 @@ def test_clean_refuses_to_delete_vault_objects_and_schema_rejects_bad_inputs(
     )
     with pytest.raises(DocumentError, match="unexpected key"):
         load_documents(tmp_path)
+
+
+def test_unified_vault_projection_beancount_directives_and_parquet(
+    tmp_path: Path,
+) -> None:
+    init_project(tmp_path, entity="alice")
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "alice"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.checking]\n"
+        'name = "Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        'beancount = "Assets:Bank:Checking"\n'
+        'opening = { date = 2026-01-01, amount = "100.00" }\n'
+        "\n"
+        "[accounts.card]\n"
+        'name = "Card"\n'
+        'kind = "card"\n'
+        'currency = "USD"\n'
+        'beancount = "Liabilities:Card"\n'
+        'opening = { date = 2026-01-01, amount = "0.00" }\n'
+        "\n"
+        "[categories]\n"
+        'income = { type = "income", beancount = "Income:General" }\n'
+        'expenses = { type = "expense", beancount = "Expenses:General" }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "rules.toml").write_text(
+        "[[rule]]\n"
+        'id = "inc"\n'
+        'contains = { description = "Invented income" }\n'
+        'set = { category = "income" }\n'
+        "\n"
+        "[[rule]]\n"
+        'id = "exp"\n'
+        'contains = { description = "Invented expense" }\n'
+        'set = { category = "expenses" }\n',
+        encoding="utf-8",
+    )
+    import_paths(
+        tmp_path,
+        (EXAMPLES / "main.ofx",),
+        bindings={"1": "checking", "2": "card"},
+    )
+    pre = run_build(tmp_path, as_of=date(2026, 1, 31))
+    txn = next(
+        e for e in pre.book.resolution.events if e.description == "Invented expense"
+    )
+
+    # Attach: receipt, multi-account PDF statement, colliding PDF, and entity tax.
+    receipt = tmp_path / "rcpt.pdf"
+    receipt.write_bytes(b"%PDF-1.4 receipt-1")
+    attach_document(
+        tmp_path,
+        receipt,
+        AttachRequest(
+            kind=DocumentKind.RECEIPT,
+            txn_ids=(txn.identity.value,),
+            slug="coffee",
+            as_of=date(2026, 1, 31),
+        ),
+    )
+
+    combo_pdf = tmp_path / "combo.pdf"
+    combo_pdf.write_bytes(b"%PDF-1.4 combined-statement")
+    attach_document(
+        tmp_path,
+        combo_pdf,
+        AttachRequest(
+            kind=DocumentKind.STATEMENT,
+            accounts=("checking", "card"),
+            period=DocumentPeriod(date(2026, 1, 1), date(2026, 1, 31)),
+        ),
+    )
+
+    # Distinct bytes claiming the same checking statement path get a hash suffix.
+    revised_pdf = tmp_path / "combo-v2.pdf"
+    revised_pdf.write_bytes(b"%PDF-1.4 revised-statement")
+    rev = attach_document(
+        tmp_path,
+        revised_pdf,
+        AttachRequest(
+            kind=DocumentKind.STATEMENT,
+            accounts=("checking",),
+            period=DocumentPeriod(date(2026, 1, 1), date(2026, 1, 31)),
+        ),
+    )
+
+    tax_pdf = tmp_path / "return.pdf"
+    tax_pdf.write_bytes(b"%PDF-1.4 annual-tax")
+    attach_document(
+        tmp_path,
+        tax_pdf,
+        AttachRequest(
+            kind=DocumentKind.TAX,
+            entity=True,
+            when=date(2026, 1, 31),
+            slug="2025-return",
+        ),
+    )
+
+    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert result.ok
+    out_dir = publish_build(tmp_path, result, beancount=True)
+
+    # Unified out/documents/ contains both the OFX source and all document symlinks.
+    src_link = out_dir / "documents" / "checking+card" / "2026-01-01..2026-01-31.ofx"
+    chk_stmt = (
+        out_dir / "documents" / "checking" / "2026-01-01..2026-01-31_statement.pdf"
+    )
+    chk_rev = (
+        out_dir
+        / "documents"
+        / "checking"
+        / f"2026-01-01..2026-01-31_statement-{rev.entry.sha256[:6]}.pdf"
+    )
+    card_stmt = out_dir / "documents" / "card" / "2026-01-01..2026-01-31_statement.pdf"
+    ent_tax = out_dir / "documents" / "_entity" / "2026-01-31_tax_2025-return.pdf"
+    for link in (src_link, chk_stmt, chk_rev, card_stmt, ent_tax):
+        assert link.is_symlink()
+        assert not link.readlink().is_absolute()
+        assert link.exists()
+    assert chk_stmt.read_bytes() == b"%PDF-1.4 combined-statement"
+    assert chk_rev.read_bytes() == b"%PDF-1.4 revised-statement"
+
+    # Staged & published ledger validates cleanly with Beancount load_file.
+    ledger_path = out_dir / "ledger.beancount"
+    _, errors, _ = loader.load_file(str(ledger_path))
+    assert errors == []
+    ledger_text = ledger_path.read_text(encoding="utf-8")
+    assert 'document: "documents/' in ledger_text
+    assert (
+        '2026-01-31 document Assets:Bank:Checking "documents/checking/' in ledger_text
+    )
+    assert '2026-01-31 document Liabilities:Card "documents/card/' in ledger_text
+    expected_custom = (
+        '2026-01-31 custom "document" '
+        '"documents/_entity/2026-01-31_tax_2025-return.pdf"'
+    )
+    assert expected_custom in ledger_text
+
+    # Parquet documents.parquet has 5 rows (1 txn + 2 combo + 1 rev + 1 entity).
+    con = duckdb.connect()
+    rows = con.execute(
+        """
+        SELECT doc_id, target_type, target_id, projected_path
+        FROM read_parquet(?)
+        ORDER BY doc_id, target_id
+        """,
+        [str(out_dir / "tables" / "documents.parquet")],
+    ).fetchall()
+    assert len(rows) == 5
+    assert any(r[1] == "entity" and r[3].endswith("2025-return.pdf") for r in rows)
+
+
+def test_external_vault_uses_absolute_symlinks_and_rejects_vault_in_out(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    ext_vault = tmp_path / "external-vault"
+    init_project(workspace, entity="alice", vault=str(ext_vault))
+    (workspace / "jbt.toml").write_text(
+        'entity = "alice"\n'
+        f'vault = "{ext_vault}"\n'
+        "[accounts.checking]\n"
+        'kind = "checking"\n'
+        'currency = "USD"\n',
+        encoding="utf-8",
+    )
+    pdf = tmp_path / "cert.pdf"
+    pdf.write_bytes(b"%PDF-1.4 cert")
+    attach_document(
+        workspace,
+        pdf,
+        AttachRequest(
+            kind=DocumentKind.TAX,
+            accounts=("checking",),
+            when=date(2026, 3, 31),
+            slug="interest",
+        ),
+    )
+    res = run_build(workspace, as_of=date(2026, 3, 31))
+    out_dir = publish_build(workspace, res, beancount=False)
+    link = out_dir / "documents" / "checking" / "2026-03-31_tax_interest.pdf"
+    assert link.is_symlink()
+    assert link.readlink().is_absolute()
+    assert link.read_bytes() == b"%PDF-1.4 cert"
+
+    # Vault configured inside out/ must be rejected before atomic swap.
+    bad_ws = tmp_path / "bad-workspace"
+    init_project(bad_ws, entity="alice")
+    (bad_ws / "jbt.toml").write_text(
+        'entity = "alice"\nvault = "out/vault"\n', encoding="utf-8"
+    )
+    bad_res = run_build(bad_ws, as_of=date(2026, 3, 31))
+    with pytest.raises(VaultError, match="cannot reside inside"):
+        publish_build(bad_ws, bad_res, beancount=False)

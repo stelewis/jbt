@@ -18,7 +18,7 @@ from jbt.domain.errors import IdentityError
 from jbt.domain.ids import validate_digest
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
 VAULT_DIR = "vault"
 SOURCES_FILENAME = "sources.json"
@@ -314,27 +314,67 @@ def now_utc_iso() -> str:
 
 def _safe_staging_path(staging_resolved: Path, rel_name: str) -> Path:
     rel_path = Path(rel_name)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
+    if (
+        not rel_name
+        or rel_path.is_absolute()
+        or not rel_path.parts
+        or any(part in {".", ".."} for part in rel_path.parts)
+    ):
         message = f"unsafe output path: {rel_name!r}"
         raise VaultError(message)
-    dest = (staging_resolved / rel_path).resolve()
-    if not dest.is_relative_to(staging_resolved):
-        message = f"output path escapes staging directory: {rel_name!r}"
-        raise VaultError(message)
-    return dest
+    current = staging_resolved
+    for part in rel_path.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            message = f"unsafe symlinked parent in output path: {rel_name!r}"
+            raise VaultError(message)
+    return current / rel_path.parts[-1]
 
 
-def publish_outputs_atomic(root: Path, files: Mapping[str, bytes]) -> Path:
+def _stage_outputs(
+    staging_resolved: Path,
+    files: Mapping[str, bytes],
+    links: Mapping[str, Path],
+) -> None:
+    claimed: set[Path] = set()
+    for rel_name, content in files.items():
+        dest = _safe_staging_path(staging_resolved, rel_name)
+        if dest in claimed:
+            message = f"duplicate output path: {rel_name!r}"
+            raise VaultError(message)
+        claimed.add(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+    for rel_name, link_target in links.items():
+        dest = _safe_staging_path(staging_resolved, rel_name)
+        if dest in claimed:
+            message = f"duplicate output path: {rel_name!r}"
+            raise VaultError(message)
+        claimed.add(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(link_target)
+        if not dest.exists():
+            message = f"broken vault symlink at {rel_name!r} -> {link_target}"
+            raise VaultError(message)
+
+
+def publish_outputs_atomic(
+    root: Path,
+    files: Mapping[str, bytes],
+    *,
+    symlinks: Mapping[str, Path] | None = None,
+    validate_staging: Callable[[Path], None] | None = None,
+) -> Path:
     """Atomically replace out/ with a complete, coherent set of build outputs."""
     out_dir = root / OUT_DIR
     staging = Path(tempfile.mkdtemp(dir=root, prefix=".out-staging-"))
     backup = root / ".out-previous"
+    links = symlinks or {}
     try:
         staging_resolved = staging.resolve()
-        for rel_name, content in files.items():
-            dest = _safe_staging_path(staging_resolved, rel_name)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(content)
+        _stage_outputs(staging_resolved, files, links)
+        if validate_staging is not None:
+            validate_staging(staging_resolved)
         if backup.exists():
             shutil.rmtree(backup)
         if out_dir.exists():

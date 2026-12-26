@@ -8,12 +8,20 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from beancount import loader
+from beancount.ops.documents import DocumentError as BeancountDocumentError
 
 from jbt.app.config import (
     DEFAULT_OPENING_CATEGORY,
     DEFAULT_RESULT_CATEGORY,
     DEFAULT_TRANSFER_CATEGORY,
     AccountKind,
+)
+from jbt.app.documents import (
+    AccountTarget,
+    EntityTarget,
+    ProjectedDocument,
+    TransactionTarget,
+    plan_document_paths,
 )
 from jbt.app.extract import active_balance_points
 from jbt.domain.errors import ArithmeticDomainError, NumericLimitError
@@ -24,6 +32,8 @@ from jbt.model.booking.policy import Pool
 from jbt.model.events import Event, EventKind, Leg
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from jbt.app.build import BuildResult
     from jbt.model.booking.records import BookChange
 
@@ -179,12 +189,18 @@ def _render_event(
     capitalized_postings: set[str],
     used_accounts: set[str],
     used_commodities: set[str],
+    txn_documents: tuple[str, ...] = (),
 ) -> list[str]:
     payee = f" {_quote(event.payee)}" if event.payee else ""
     narration = _quote(event.narration or event.description or "")
     tags = "".join(f" #{_validate_tag(tag)}" for tag in event.tags)
     header = f"{event.when.isoformat()} *{payee} {narration}{tags}"
     lines = [header, f"  txn_id: {_quote(event.identity.value)}"]
+    if len(txn_documents) == 1:
+        lines.append(f"  document: {_quote(txn_documents[0])}")
+    else:
+        for idx, doc_path in enumerate(txn_documents, start=1):
+            lines.append(f"  document-{idx}: {_quote(doc_path)}")
 
     opening_cost_commodities: set[str] = set()
     for leg in event.legs:
@@ -328,6 +344,74 @@ def _directive_blocks(
     return blocks
 
 
+def _account_primary_path(result: BuildResult, account_key: str) -> str:
+    acc = result.config.account_map().get(account_key)
+    if acc is None:
+        message = f"unmapped account {account_key!r} for Beancount output"
+        raise BeancountRenderError(message)
+    if acc.beancount:
+        return _validate_account(acc.beancount)
+    message = f"accounts.{account_key}.beancount is required for Beancount output"
+    raise BeancountRenderError(message)
+
+
+def _document_blocks(
+    result: BuildResult,
+    links: tuple[ProjectedDocument, ...],
+    used_accounts: set[str],
+    open_date: date,
+) -> list[tuple[date, int, str, list[str]]]:
+    blocks: list[tuple[date, int, str, list[str]]] = []
+    start = result.config.beancount_start
+    for link in links:
+        if start is not None and link.doc.when < start:
+            continue
+        if isinstance(link.target, AccountTarget):
+            path = _account_primary_path(result, link.target.account)
+            used_accounts.add(path)
+            if link.doc.when >= open_date:
+                line = (
+                    f"{link.doc.when.isoformat()} document {path} "
+                    f"{_quote(link.projected_path)}"
+                )
+            else:
+                line = (
+                    f'{link.doc.when.isoformat()} custom "document" '
+                    f"{_quote(path)} {_quote(link.projected_path)}"
+                )
+            blocks.append(
+                (
+                    link.doc.when,
+                    _AFTER_EVENTS,
+                    f"doc:{link.doc.id}:{path}",
+                    [line],
+                )
+            )
+        elif isinstance(link.target, EntityTarget):
+            line = (
+                f'{link.doc.when.isoformat()} custom "document" '
+                f"{_quote(link.projected_path)}"
+            )
+            blocks.append(
+                (
+                    link.doc.when,
+                    _AFTER_EVENTS,
+                    f"doc:{link.doc.id}:entity",
+                    [line],
+                )
+            )
+    return blocks
+
+
+def validate_beancount_file(path: Path) -> None:
+    """Validate a staged Beancount ledger file on disk, including document paths."""
+    _, errors, _ = loader.load_file(str(path))
+    if errors:
+        details = "; ".join(str(err) for err in errors[:3])
+        message = f"beancount validation failed: {details}"
+        raise BeancountRenderError(message)
+
+
 def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
     """Render a booked BuildResult to Beancount text and optionally validate it."""
     if not result.ok:
@@ -346,6 +430,15 @@ def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
         for fee in result.book.fees
         if fee.treatment == FeeTreatment.CAPITALIZED and fee.posting is not None
     }
+
+    doc_plan = plan_document_paths(result.sources, result.documents)
+    start = result.config.beancount_start
+    txn_docs: dict[str, list[str]] = defaultdict(list)
+    for link in doc_plan.document_links:
+        if start is not None and link.doc.when < start:
+            continue
+        if isinstance(link.target, TransactionTarget):
+            txn_docs[link.target.txn_id].append(link.projected_path)
 
     events = sorted(
         (
@@ -370,17 +463,27 @@ def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
                 capitalized_postings,
                 used_accounts,
                 used_commodities,
+                tuple(txn_docs.get(event.identity.value, ())),
             ),
         )
         for event in events
     ]
     blocks.extend(_directive_blocks(result, used_accounts, used_commodities))
 
-    earliest = min((b[0] for b in blocks), default=result.as_of)
+    doc_dates = [
+        link.doc.when
+        for link in doc_plan.document_links
+        if (start is None or link.doc.when >= start)
+        and isinstance(link.target, AccountTarget)
+    ]
+    earliest = min((*(b[0] for b in blocks), *doc_dates), default=result.as_of)
     open_date = (
         min(result.config.beancount_start, earliest)
         if result.config.beancount_start is not None
         else earliest
+    )
+    blocks.extend(
+        _document_blocks(result, doc_plan.document_links, used_accounts, open_date)
     )
 
     lines: list[str] = [*_OPTIONS, ""]
@@ -397,8 +500,13 @@ def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
 
     if validate:
         _, errors, _ = loader.load_string(text)
-        if errors:
-            details = "; ".join(str(err) for err in errors[:3])
+        # In-memory validation has no staged out/documents/ directory; on-disk
+        # document path existence is verified by validate_beancount_file.
+        non_doc_errors = [
+            err for err in errors if not isinstance(err, BeancountDocumentError)
+        ]
+        if non_doc_errors:
+            details = "; ".join(str(err) for err in non_doc_errors[:3])
             message = f"beancount validation failed: {details}"
             raise BeancountRenderError(message)
     return text

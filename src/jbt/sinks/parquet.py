@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from jbt.app.documents import plan_document_paths
 from jbt.domain.inventory import OperationKind
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.time import DATE_ROLES, TimeRole
@@ -446,8 +447,47 @@ def _prices_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
+def _documents_table(result: BuildResult) -> pa.Table:
+    entity = result.config.entity.value
+    plan = plan_document_paths(result.sources, result.documents)
+    rows = [
+        {
+            "entity_id": entity,
+            "doc_id": link.doc.id,
+            "sha256": link.doc.sha256,
+            "kind": link.doc.kind.value,
+            "doc_date": link.doc.when,
+            "period_start": link.doc.period.start if link.doc.period else None,
+            "period_end": link.doc.period.end if link.doc.period else None,
+            "slug": link.doc.slug,
+            "target_type": link.target_type,
+            "target_id": link.target_id,
+            "projected_path": link.projected_path,
+            "original_name": link.doc.original_name,
+        }
+        for link in plan.document_links
+    ]
+    schema = pa.schema(
+        [
+            ("entity_id", pa.string()),
+            ("doc_id", pa.string()),
+            ("sha256", pa.string()),
+            ("kind", pa.string()),
+            ("doc_date", pa.date32()),
+            ("period_start", pa.date32()),
+            ("period_end", pa.date32()),
+            ("slug", pa.string()),
+            ("target_type", pa.string()),
+            ("target_id", pa.string()),
+            ("projected_path", pa.string()),
+            ("original_name", pa.string()),
+        ]
+    )
+    return pa.Table.from_pylist(rows, schema=schema)
+
+
 def render_parquet_tables(result: BuildResult) -> dict[str, bytes]:
-    """Serialize the 8 analytical tables directly from BuildResult."""
+    """Serialize the 9 analytical tables directly from BuildResult."""
     tables = {
         "tables/accounts.parquet": _accounts_table(result),
         "tables/instruments.parquet": _instruments_table(result),
@@ -457,5 +497,6 @@ def render_parquet_tables(result: BuildResult) -> dict[str, bytes]:
         "tables/disposals.parquet": _disposals_table(result),
         "tables/balances.parquet": _balances_table(result),
         "tables/prices.parquet": _prices_table(result),
+        "tables/documents.parquet": _documents_table(result),
     }
     return {path: _encode_table(table) for path, table in tables.items()}

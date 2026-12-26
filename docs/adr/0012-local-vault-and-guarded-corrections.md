@@ -34,16 +34,17 @@ Imported source files are copied byte-for-byte into an immutable content-address
 
 ### Serialize writes and publish outputs atomically
 
-All mutating operations (`import`, `add`, `fix`, `link`, `build`) acquire an exclusive advisory lock on `.jbt.lock` so concurrent processes cannot interleave vault updates, file appends, or output publication.
+All mutating operations (`import`, `attach`, `add`, `fix`, `link`, `build`) acquire an exclusive advisory lock on `.jbt.lock` so concurrent processes cannot interleave vault updates, file appends, or output publication.
 
-`build` renders all configured outputs (`out/ledger.beancount` and `out/tables/*.parquet`) into a staging directory on the same filesystem and swaps `out/` atomically. Readers see either the previous complete generation or the new complete generation, never a partial ledger or a mismatched ledger/Parquet pair.
+`build` renders all configured outputs (`out/ledger.beancount`, `out/tables/*.parquet`, and the unified `out/documents/` symlink projection) into a staging directory on the same filesystem, validates staged symlinks and Beancount `document` paths on disk, and swaps `out/` atomically. Readers see either the previous complete generation or the new complete generation, never a partial ledger or a mismatched ledger/Parquet pair.
 
-### Record human overrides in append-only guarded `corrections.json` and `transfers.json`
+### Record human overrides and document attachments in append-only guarded manifests
 
-Record-targeted human edits live in Git-tracked, append-only JSON files separate from standing policy in `jbt.toml` and `rules.toml`:
+Record-targeted human edits and supporting document links live in Git-tracked, append-only JSON files separate from standing policy in `jbt.toml` and `rules.toml`:
 
 - `corrections.json` (`jbt fix`) records category assignments, conserving category splits, payee/narration overrides, and tags for a target `txn_id`.
 - `transfers.json` (`jbt link`) records conserving internal cash-transfer links pairing an outgoing `txn_id` and an incoming `txn_id`.
+- `documents.json` (`jbt attach`) records supporting documents (`statement`, `receipt`, `invoice`, `tax`, `notice`, `contract`) archived in `vault/<sha256>` and linked to one or more transactions, accounts, or the entity.
 
 Each entry carries a stable ID, human reason, creation timestamp, and an `expected` guard snapshot of the reviewed source-derived facts:
 

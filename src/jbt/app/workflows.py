@@ -38,6 +38,7 @@ from jbt.app.documents import (
     is_inside_vault,
     load_documents,
     next_document_id,
+    plan_vault_projection,
     sanitize_slug,
     save_documents,
     snapshot_document_expected,
@@ -1045,12 +1046,18 @@ def publish_build(
     *,
     beancount: bool | None = None,
 ) -> Path:
-    """Write Parquet tables and optional Beancount ledger atomically to out/."""
+    """Write Parquet tables, vault projection, and optional Beancount ledger."""
     # Defer sink imports so non-publishing commands avoid pyarrow startup cost.
-    from jbt.sinks.beancount import render_beancount  # noqa: PLC0415
+    from jbt.sinks.beancount import (  # noqa: PLC0415
+        render_beancount,
+        validate_beancount_file,
+    )
     from jbt.sinks.parquet import render_parquet_tables  # noqa: PLC0415
 
     files = render_parquet_tables(result)
+    projection = plan_vault_projection(
+        root, result.config, result.sources, result.documents
+    )
     has_bc_paths = bool(result.config.accounts) and all(
         acc.beancount is not None for acc in result.config.accounts
     )
@@ -1059,6 +1066,17 @@ def publish_build(
         if beancount is not None
         else (has_bc_paths and result.ok and not result.uncategorized)
     )
+
+    def _validate_ledger(staging: Path) -> None:
+        validate_beancount_file(staging / "ledger.beancount")
+
     if should_render:
-        files["ledger.beancount"] = render_beancount(result).encode("utf-8")
-    return publish_outputs_atomic(root, files)
+        files["ledger.beancount"] = render_beancount(result, validate=False).encode(
+            "utf-8"
+        )
+    return publish_outputs_atomic(
+        root,
+        files,
+        symlinks=projection.symlinks,
+        validate_staging=_validate_ledger if should_render else None,
+    )

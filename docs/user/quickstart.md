@@ -88,10 +88,11 @@ jbt build --root "$ROOT" --as-of 2026-01-31 --beancount
 
 `jbt build` deterministically replays all sources, rules, and corrections, checks each retained extract's own movements against its opening and closing balance points, and reconciles every account against all historical source balance assertions (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). Any account with a `coverage` schedule (`monthly`, `quarterly`, `annual`, `monthly_cycle`, or `irregular`) is checked through `--as-of`, blocking publication if a due period is missing or gapped. On a clean build, `jbt` atomically writes:
 
-- `out/ledger.beancount` — validated with Beancount at zero tolerance, with `txn_id` metadata on every transaction
-- `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, and `prices`
+- `out/ledger.beancount` — validated with Beancount at zero tolerance, with `txn_id` metadata on every transaction and `document` directives for supporting documents
+- `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, `prices`, and `documents`
+- `out/documents/` — unified, human-navigable symlink projection of every archived source and supporting document in `vault/`
 
-## 5. Review, inspect, fix, link transfers, and add manual entries
+## 5. Review, inspect, fix, link transfers, attach documents, and add manual entries
 
 ```bash
 jbt review --root "$ROOT"
@@ -99,10 +100,12 @@ jbt show <txn-id-or-suffix> --root "$ROOT"
 jbt fix <txn-id-or-suffix> --root "$ROOT" --category expenses --narration "Grocery run" --reason "Checked receipt"
 jbt fix <txn-id-or-suffix> --root "$ROOT" --split groceries=18.00 --split household=7.00 --reason "Split receipt"
 jbt link <outgoing-id> <incoming-id> --root "$ROOT" --reason "Credit card payment"
+jbt attach ~/Downloads/receipt.pdf --root "$ROOT" --txn <txn-id-or-suffix> --kind receipt --slug groceries --clean
+jbt attach ~/Downloads/1099.pdf --root "$ROOT" --account checking --date 2026-03-31 --kind tax --slug 1099-int --clean
 jbt add --root "$ROOT" --date 2026-01-10 --account cash --amount -4.50 --category expenses --payee "Corner Cafe" --narration "Coffee"
 ```
 
-Every fix and transfer link records an expected-facts guard (`date`, `amount`, `commodity`, `description`) in `corrections.json` or `transfers.json`. If a future re-import changes an underlying bank record, `jbt build` flags the stale edit instead of silently misapplying it. Manual entries are stored in Git-tracked `manual.toml`.
+Every fix, transfer link, and transaction document attachment records an expected-facts guard (`date`, `amount`, `commodity`, `description`, plus `account` for documents) in `corrections.json`, `transfers.json`, or `documents.json`. If a future re-import changes an underlying bank record, `jbt build` flags the stale edit or attachment instead of silently misapplying it. Manual entries are stored in Git-tracked `manual.toml`.
 
 ## 6. Brokerage lots and average-cost pools
 

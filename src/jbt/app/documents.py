@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from jbt.app.vault import VaultError, read_verified_bytes, write_json_atomic
+from jbt.app.vault import (
+    OUT_DIR,
+    SourceEntry,
+    VaultError,
+    read_verified_bytes,
+    vault_path,
+    write_json_atomic,
+)
 from jbt.domain.errors import IdentityError
 from jbt.domain.ids import validate_digest
 from jbt.domain.numbers import format_decimal
@@ -18,12 +27,13 @@ from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from pathlib import Path
 
     from jbt.app.config import ProjectConfig
     from jbt.model.events import Event
 
 DOCUMENTS_FILENAME = "documents.json"
+DOCUMENTS_OUT_DIR = "documents"
+ENTITY_FOLDER = "_entity"
 
 _SLUG_MAX_LEN = 64
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$", re.ASCII)
@@ -524,3 +534,152 @@ def is_inside_vault(path: Path, vault_dir: Path) -> bool:
     return resolved_path == resolved_vault or resolved_path.is_relative_to(
         resolved_vault
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedDocument:
+    """One resolved (document, target) row with its canonical output path."""
+
+    doc: DocumentEntry
+    target: DocumentTarget
+    target_type: str
+    target_id: str
+    projected_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentPathPlan:
+    """Pure, deterministic relative paths under out/documents/ for all vault entries."""
+
+    paths_by_dest: dict[str, str]
+    document_links: tuple[ProjectedDocument, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class VaultProjection:
+    """Resolved symlink map and document links ready for atomic publication."""
+
+    symlinks: dict[str, Path]
+    document_links: tuple[ProjectedDocument, ...]
+
+
+def _validate_segment(segment: str, location: str) -> str:
+    if (
+        not segment
+        or segment in {".", ".."}
+        or "/" in segment
+        or "\\" in segment
+        or "\x00" in segment
+    ):
+        message = f"unsafe projection path segment {segment!r} ({location})"
+        raise VaultError(message)
+    return segment
+
+
+def _claim_projection_path(
+    claimed: dict[str, str],
+    folder: str,
+    stem: str,
+    ext: str,
+    sha256: str,
+) -> str:
+    safe_folder = _validate_segment(folder, "folder")
+    safe_stem = _validate_segment(stem, "filename")
+    candidates = (
+        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}{ext}",
+        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256[:6]}{ext}",
+        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256[:12]}{ext}",
+        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256}{ext}",
+    )
+    for rel_path in candidates:
+        existing = claimed.get(rel_path)
+        if existing is None or existing == sha256:
+            claimed[rel_path] = sha256
+            return rel_path
+    return candidates[-1]
+
+
+def _source_folder_and_stem(entry: SourceEntry) -> tuple[str, str]:
+    if "/" in entry.reference:
+        folder, stem = entry.reference.split("/", 1)
+        if "/" not in stem:
+            return folder, stem
+    return entry.importer, entry.reference.replace("/", "_")
+
+
+def _document_stem(doc: DocumentEntry) -> str:
+    date_part = (
+        f"{doc.period.start.isoformat()}..{doc.period.end.isoformat()}"
+        if doc.period is not None
+        else doc.when.isoformat()
+    )
+    slug_part = f"_{doc.slug}" if doc.slug else ""
+    return f"{date_part}_{doc.kind.value}{slug_part}"
+
+
+def _target_coords(target: DocumentTarget) -> tuple[str, str, str]:
+    if isinstance(target, TransactionTarget):
+        return target.expected.account, "transaction", target.txn_id
+    if isinstance(target, AccountTarget):
+        return target.account, "account", target.account
+    return ENTITY_FOLDER, "entity", "entity"
+
+
+def plan_document_paths(
+    sources: Sequence[SourceEntry],
+    documents: Sequence[DocumentEntry],
+) -> DocumentPathPlan:
+    """Compute deterministic out/documents/ paths for sources and documents."""
+    claimed: dict[str, str] = {}
+    for src in sorted(sources, key=lambda s: (s.reference, s.sha256)):
+        folder, stem = _source_folder_and_stem(src)
+        ext = sanitize_extension(src.original_name)
+        _claim_projection_path(claimed, folder, stem, ext, src.sha256)
+
+    links: list[ProjectedDocument] = []
+    for doc in sorted(documents, key=lambda d: (d.when, d.id)):
+        stem = _document_stem(doc)
+        ext = sanitize_extension(doc.original_name)
+        for target in doc.targets:
+            folder, target_type, target_id = _target_coords(target)
+            rel_path = _claim_projection_path(claimed, folder, stem, ext, doc.sha256)
+            links.append(
+                ProjectedDocument(
+                    doc=doc,
+                    target=target,
+                    target_type=target_type,
+                    target_id=target_id,
+                    projected_path=rel_path,
+                )
+            )
+    return DocumentPathPlan(paths_by_dest=claimed, document_links=tuple(links))
+
+
+def plan_vault_projection(
+    root: Path,
+    config: ProjectConfig,
+    sources: Sequence[SourceEntry],
+    documents: Sequence[DocumentEntry],
+) -> VaultProjection:
+    """Resolve symlink targets for the unified out/documents/ vault projection."""
+    root_resolved = root.resolve()
+    out_resolved = (root_resolved / OUT_DIR).resolve()
+    vault_resolved = config.vault_dir.resolve()
+    if vault_resolved == out_resolved or vault_resolved.is_relative_to(out_resolved):
+        message = (
+            f"vault directory {config.vault_dir} cannot reside inside {out_resolved}"
+        )
+        raise VaultError(message)
+
+    plan = plan_document_paths(sources, documents)
+    use_relative = vault_resolved.is_relative_to(root_resolved)
+    symlinks: dict[str, Path] = {}
+    for rel_path, digest in sorted(plan.paths_by_dest.items()):
+        target_blob = vault_path(vault_resolved, digest)
+        if use_relative:
+            dest_parent = (out_resolved / rel_path).parent
+            link_target = Path(os.path.relpath(target_blob, dest_parent))
+        else:
+            link_target = target_blob
+        symlinks[rel_path] = link_target
+    return VaultProjection(symlinks=symlinks, document_links=plan.document_links)
