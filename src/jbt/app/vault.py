@@ -38,10 +38,9 @@ class SourceEntry:
     sha256: str
     original_name: str
     importer: str | None
-    scope: str | None
     imported_at: str
     bindings: dict[str, str | None]
-    section_ids: dict[str, str]
+    section_hints: dict[str, str]
 
 
 @contextmanager
@@ -78,6 +77,14 @@ def resolve_vault_dir(root: Path, configured: str | None) -> Path:
     """Resolve the vault directory, expanding ~ and defaulting to <root>/vault."""
     if configured is None:
         return root / VAULT_DIR
+    candidate = Path(configured).expanduser()
+    return candidate if candidate.is_absolute() else root / candidate
+
+
+def resolve_inbox_dir(root: Path, configured: str | None) -> Path | None:
+    """Resolve an optional configured inbox directory, expanding ~."""
+    if configured is None:
+        return None
     candidate = Path(configured).expanduser()
     return candidate if candidate.is_absolute() else root / candidate
 
@@ -219,13 +226,12 @@ def load_sources(root: Path) -> tuple[SourceEntry, ...]:
                 sha256=_require_digest(item.get("sha256"), f"{loc}.sha256"),
                 original_name=_require_json_str(item, "original_name", loc),
                 importer=_optional_json_str(item, "importer", loc),
-                scope=_optional_json_str(item, "scope", loc),
                 imported_at=_require_json_str(item, "imported_at", loc),
                 bindings=_parse_bindings_map(
                     item.get("bindings", {}), f"{loc}.bindings"
                 ),
-                section_ids=_parse_str_map(
-                    item.get("section_ids", {}), f"{loc}.section_ids"
+                section_hints=_parse_str_map(
+                    item.get("section_hints", {}), f"{loc}.section_hints"
                 ),
             )
         )
@@ -240,27 +246,38 @@ def save_sources(root: Path, entries: tuple[SourceEntry, ...]) -> None:
             "sha256": entry.sha256,
             "original_name": entry.original_name,
             "importer": entry.importer,
-            "scope": entry.scope,
             "imported_at": entry.imported_at,
             "bindings": entry.bindings,
-            "section_ids": entry.section_ids,
+            "section_hints": entry.section_hints,
         }
         for entry in entries
     ]
     write_json_atomic(root / SOURCES_FILENAME, payload)
 
 
+_ACCOUNT_HINT_VISIBLE_CHARS = 4
+
+
+def mask_account_id(account_id: str | None) -> str | None:
+    """Mask a provider account identifier to at most its trailing four characters."""
+    if account_id is None:
+        return None
+    stripped = account_id.strip()
+    if not stripped:
+        return None
+    if len(stripped) <= _ACCOUNT_HINT_VISIBLE_CHARS:
+        return "****"
+    return f"...{stripped[-_ACCOUNT_HINT_VISIBLE_CHARS:]}"
+
+
 def remembered_bindings(
-    entries: tuple[SourceEntry, ...], *, scope: str
+    entries: tuple[SourceEntry, ...], *, importer: str
 ) -> dict[str, str | None]:
-    """Return previously confirmed provider account-ID to account-key mappings."""
+    """Return previously confirmed section-ID to account-key mappings."""
     known: dict[str, str | None] = {}
     for entry in entries:
-        if entry.scope != scope:
-            continue
-        for section_key, provider_id in entry.section_ids.items():
-            if section_key in entry.bindings:
-                known[provider_id] = entry.bindings[section_key]
+        if entry.importer == importer:
+            known.update(entry.bindings)
     return known
 
 

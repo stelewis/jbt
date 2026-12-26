@@ -73,10 +73,10 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
     entry_main, notes_main = import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
-        scope="bank-feed",
         bindings={"1": "checking", "2": "card"},
     )
     assert entry_main.importer == "ofx"
+    assert entry_main.reference == "checking+card/2026-01-01..2026-01-31"
     assert len(entry_main.bindings) == 2
     assert any("-> checking" in line for line in notes_main)
     assert any("-> card" in line for line in notes_main)
@@ -84,15 +84,14 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
     entry_prior, notes_prior = import_file(
         tmp_path,
         EXAMPLES / "prior.ofx",
-        scope="bank-feed",
     )
+    assert entry_prior.reference == "checking+card/2025-12-31"
     assert set(entry_prior.bindings.values()) == {"checking", "card"}
     assert not any("UNBOUND" in line for line in notes_prior)
 
     entry_dup, dup_notes = import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
-        scope="bank-feed",
     )
     assert entry_dup.sha256 == entry_main.sha256
     assert any("already imported" in line for line in dup_notes)
@@ -124,7 +123,6 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
     import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
-        scope="bank-feed",
         bindings={"1": "checking", "2": "card"},
     )
     before = run_build(tmp_path, as_of=date(2026, 1, 31))
@@ -167,7 +165,6 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
     entry, _ = import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
-        scope="bank-feed",
         bindings={"1": "checking", "2": "card"},
     )
     vault_path(tmp_path / "vault", entry.sha256).write_bytes(b"corrupted")
@@ -191,19 +188,18 @@ def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:
     _write_checking_card_config(tmp_path)
 
     # Import prior.ofx with no bindings first, then rebind via a second import.
-    unbound, _ = import_file(tmp_path, EXAMPLES / "prior.ofx", scope="bank-feed")
+    unbound, _ = import_file(tmp_path, EXAMPLES / "prior.ofx")
     assert not unbound.bindings
+    assert unbound.reference == "ofx/2025-12-31"
     rebound, _ = import_file(
         tmp_path,
         EXAMPLES / "prior.ofx",
-        scope="bank-feed",
         bindings={"1": "checking", "2": "card"},
     )
     assert set(rebound.bindings.values()) == {"checking", "card"}
-    # Re-importing identical bytes under another reference does not duplicate entries.
-    dup, _ = import_file(
-        tmp_path, EXAMPLES / "prior.ofx", scope="bank-feed", reference="other"
-    )
+    assert rebound.reference == "checking+card/2025-12-31"
+    # Re-importing identical bytes does not duplicate entries.
+    dup, _ = import_file(tmp_path, EXAMPLES / "prior.ofx")
     assert dup.reference == rebound.reference
     assert len(load_sources(tmp_path)) == 1
 
@@ -228,8 +224,6 @@ def test_cli_interactive_import_and_json_build(tmp_path: Path) -> None:
             "import",
             "--root",
             str(tmp_path),
-            "--scope",
-            "bank-feed",
             str(EXAMPLES / "main.ofx"),
         ],
         input="checking\ncard\n",
@@ -245,8 +239,6 @@ def test_cli_interactive_import_and_json_build(tmp_path: Path) -> None:
             "import",
             "--root",
             str(tmp_path),
-            "--scope",
-            "bank-feed",
             "--no-prompt",
             str(EXAMPLES / "prior.ofx"),
         ],
@@ -364,8 +356,8 @@ def test_source_stated_revisions_replace_delete_and_stale_corrections(
         ),
         encoding="utf-8",
     )
-    import_file(tmp_path, orig_path, scope="bank", bindings={"1": "checking"})
-    import_file(tmp_path, sav_path, scope="sav", bindings={"1": "savings"})
+    import_file(tmp_path, orig_path, bindings={"1": "checking"})
+    import_file(tmp_path, sav_path, bindings={"1": "savings"})
     initial = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert initial.ok
     assert format_decimal(initial.account_totals["checking", "USD"]) == "70"
@@ -401,7 +393,7 @@ def test_source_stated_revisions_replace_delete_and_stale_corrections(
         ),
         encoding="utf-8",
     )
-    import_file(tmp_path, rev_path, scope="bank")
+    import_file(tmp_path, rev_path)
 
     revised = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert not revised.ok
@@ -458,8 +450,8 @@ def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(
         _FID_HEADER + _fid_buy("01/25/2026", "01/26/2026"),
         encoding="utf-8",
     )
-    import_file(tmp_path, csv1, scope="fidelity")
-    import_file(tmp_path, csv2_non_overlap, scope="fidelity")
+    import_file(tmp_path, csv1)
+    import_file(tmp_path, csv2_non_overlap)
     clean = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert clean.ok
     assert format_decimal(clean.account_totals["fid", "ACME"]) == "3"
@@ -472,7 +464,7 @@ def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(
         + _fid_buy("01/22/2026", "01/23/2026"),
         encoding="utf-8",
     )
-    import_file(tmp_path, csv3_overlap, scope="fidelity")
+    import_file(tmp_path, csv3_overlap)
     blocked = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert not blocked.ok
     assert any(
@@ -488,13 +480,12 @@ def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> 
     import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
-        scope="bank-feed",
         bindings={"1": "checking"},
     )
     unbound_res = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert not unbound_res.ok
     assert len(unbound_res.unbound_sections) == 1
-    assert unbound_res.unbound_sections[0].provider_account == "INVENTED-CARD"
+    assert unbound_res.unbound_sections[0].provider_account == "...CARD"
     assert "Unbound source sections:" in format_build_summary(unbound_res)
     assert "Unbound source sections:" in format_review(unbound_res)
 
@@ -502,7 +493,6 @@ def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> 
     import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
-        scope="bank-feed",
         bindings={"1": "checking", "2": None},
     )
     ignored_res = run_build(tmp_path, as_of=date(2026, 1, 31))
@@ -569,10 +559,10 @@ def test_coverage_window_checks_monthly_cycle_and_partial_csv(
         encoding="utf-8",
     )
 
-    import_file(tmp_path, jan, scope="bank", bindings={"1": "checking"})
-    import_file(tmp_path, mar, scope="bank", bindings={"1": "checking"})
-    import_file(tmp_path, card_cycle, scope="card", bindings={"1": "card"})
-    import_file(tmp_path, fid_csv, scope="fidelity", bindings={"1": "fid"})
+    import_file(tmp_path, jan, bindings={"1": "checking"})
+    import_file(tmp_path, mar, bindings={"1": "checking"})
+    import_file(tmp_path, card_cycle, bindings={"1": "card"})
+    import_file(tmp_path, fid_csv, bindings={"1": "fid"})
 
     # Through 2026-02-20:
     # - checking Jan is due (2026-02-05) and PASS; Feb not due yet.
@@ -612,7 +602,7 @@ def test_coverage_window_checks_monthly_cycle_and_partial_csv(
     feb.write_text(
         _ofx_bank("20260201", "20260301", "", bal_amt="100.00"), encoding="utf-8"
     )
-    import_file(tmp_path, feb, scope="bank", bindings={"1": "checking"})
+    import_file(tmp_path, feb, bindings={"1": "checking"})
     closed_res = run_build(tmp_path, as_of=date(2026, 4, 10))
     assert all(
         c.status == CheckStatus.PASS
@@ -664,7 +654,7 @@ def test_account_opened_closed_lifecycle_checks(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    import_file(tmp_path, jan, scope="bank")
+    import_file(tmp_path, jan)
 
     res = run_build(tmp_path, as_of=date(2026, 3, 15))
     assert not res.ok
@@ -738,7 +728,7 @@ def test_beancount_emits_close_directive_after_closed_date(tmp_path: Path) -> No
         ),
         encoding="utf-8",
     )
-    import_file(tmp_path, jan, scope="bank")
+    import_file(tmp_path, jan)
 
     res = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert res.ok
@@ -816,15 +806,15 @@ def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
         'narration = "Manual patch"\n',
         encoding="utf-8",
     )
-    import_file(tmp_path, jan, scope="bank", bindings={"1": "checking"})
-    import_file(tmp_path, feb, scope="bank")
+    import_file(tmp_path, jan, bindings={"1": "checking"})
+    import_file(tmp_path, feb)
 
     res = run_build(tmp_path, as_of=date(2026, 2, 28))
     assert all(r.status == ReconciliationStatus.OK for r in res.reconciliations)
     assert not res.ok
     failed_sources = [c for c in res.source_checks if c.status == CheckStatus.FAIL]
     assert len(failed_sources) == 1
-    assert failed_sources[0].source_ref == "feb"
+    assert failed_sources[0].source_ref == "checking/2026-02-01..2026-02-28"
     assert failed_sources[0].difference is not None
     assert format_decimal(failed_sources[0].difference) == "10"
     assert "Source check failures:" in format_build_summary(res)
@@ -847,3 +837,121 @@ def test_init_vault_config_resolution(
     assert not (workspace / "vault").exists()
     assert load_config(workspace).vault_dir == expected
     assert "vault/\n" in (workspace / ".gitignore").read_text(encoding="utf-8")
+
+
+def test_multi_institution_ofx_disambiguation_and_masked_hints(tmp_path: Path) -> None:
+    init_project(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "alice"\n'
+        'default_currency = "USD"\n'
+        'timezone = "Etc/UTC"\n'
+        "\n"
+        "[accounts.bofa_checking]\n"
+        'name = "BofA Checking"\n'
+        'kind = "checking"\n'
+        'currency = "USD"\n'
+        "\n"
+        "[accounts.chase_savings]\n"
+        'name = "Chase Savings"\n'
+        'kind = "savings"\n'
+        'currency = "USD"\n',
+        encoding="utf-8",
+    )
+    # Same raw ACCTID across two institutions/types must NOT collide in binding memory.
+    bofa_ofx = _ofx_bank(
+        "20260101", "20260201", "", bal_amt="100.00", acct_id="9988774821"
+    )
+    chase_ofx = bofa_ofx.replace(
+        "<BANKID>0001</BANKID><ACCTID>9988774821</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE>",
+        "<BANKID>021000021</BANKID><ACCTID>9988774821</ACCTID><ACCTTYPE>SAVINGS</ACCTTYPE>",
+    )
+    bofa_file = tmp_path / "stmt.ofx"
+    bofa_file.write_text(bofa_ofx, encoding="utf-8")
+    chase_file = tmp_path / "stmt-chase.ofx"
+    chase_file.write_text(chase_ofx, encoding="utf-8")
+
+    bofa_entry, _ = import_file(tmp_path, bofa_file, bindings={"1": "bofa_checking"})
+    assert bofa_entry.reference == "bofa_checking/2026-01-01..2026-01-31"
+
+    # Importing Chase with the same ACCTID must stay unbound, never misbound to BofA.
+    chase_unbound, _ = import_file(tmp_path, chase_file)
+    assert not chase_unbound.bindings
+
+    chase_entry, _ = import_file(tmp_path, chase_file, bindings={"1": "chase_savings"})
+    assert chase_entry.reference == "chase_savings/2026-01-01..2026-01-31"
+
+    # Same-window re-download with different bytes gets a deterministic hash suffix.
+    bofa_revised = tmp_path / "stmt-v2.ofx"
+    bofa_revised.write_text(
+        bofa_ofx.replace("<BALAMT>100.00</BALAMT>", "<BALAMT>105.00</BALAMT>"),
+        encoding="utf-8",
+    )
+    rev_entry, _ = import_file(tmp_path, bofa_revised)
+    assert rev_entry.reference == (
+        f"bofa_checking/2026-01-01..2026-01-31-{rev_entry.sha256[:6]}"
+    )
+
+    # Raw account number must never appear in sources.json; only masked last-4 hint.
+    raw_manifest = (tmp_path / "sources.json").read_text(encoding="utf-8")
+    assert "9988774821" not in raw_manifest
+    assert "...4821" in raw_manifest
+
+
+def test_inbox_import_dry_run_and_clean(tmp_path: Path) -> None:
+    runner = CliRunner()
+    init_project(tmp_path)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    _write_checking_card_config(tmp_path)
+    (tmp_path / "jbt.toml").write_text(
+        (tmp_path / "jbt.toml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'timezone = "Etc/UTC"\n',
+            'timezone = "Etc/UTC"\ninbox = "inbox"\n',
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed inbox with two valid OFX files, clutter, a hidden dotfile, and a broken OFX.
+    (inbox / "stmt-main.ofx").write_bytes((EXAMPLES / "main.ofx").read_bytes())
+    (inbox / "stmt-prior.ofx").write_bytes((EXAMPLES / "prior.ofx").read_bytes())
+    (inbox / "notes.txt").write_text("ignore me", encoding="utf-8")
+    (inbox / ".DS_Store").write_bytes(b"\x00")
+    (inbox / "broken.ofx").write_text("<OFX>not-valid", encoding="utf-8")
+
+    # Dry-run with --clean mutates nothing.
+    dry = runner.invoke(
+        cli, ["import", "--root", str(tmp_path), "--dry-run", "--clean"]
+    )
+    assert dry.exit_code == 2  # broken.ofx produces a batch error
+    assert "Dry run" in dry.output
+    assert "Would import stmt-main.ofx" in dry.output
+    assert "Skipped notes.txt" in dry.output
+    assert "would clean" in dry.output
+    assert load_sources(tmp_path) == ()
+    assert (inbox / "stmt-main.ofx").exists()
+
+    # Real import with --no-prompt --clean archives valid files (even unbound) and
+    # cleans them, while leaving skipped clutter and errored files untouched.
+    real = runner.invoke(
+        cli, ["import", "--root", str(tmp_path), "--no-prompt", "--clean"]
+    )
+    assert real.exit_code == 2  # broken.ofx errored, valid files still committed
+    assert len(load_sources(tmp_path)) == 2
+    assert not (inbox / "stmt-main.ofx").exists()
+    assert not (inbox / "stmt-prior.ofx").exists()
+    assert (inbox / "notes.txt").exists()
+    assert (inbox / ".DS_Store").exists()
+    assert (inbox / "broken.ofx").exists()
+
+    # Dropping an already-archived file back into inbox and running --clean removes it.
+    (inbox / "broken.ofx").unlink()
+    (inbox / "dup.ofx").write_bytes((EXAMPLES / "main.ofx").read_bytes())
+    again = runner.invoke(
+        cli, ["import", "--root", str(tmp_path), "--no-prompt", "--clean"]
+    )
+    assert again.exit_code == 0
+    assert "Already archived: dup.ofx" in again.output
+    assert not (inbox / "dup.ofx").exists()
+    assert (inbox / "notes.txt").exists()

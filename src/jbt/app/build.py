@@ -424,7 +424,7 @@ def _extract_bindings(
     ignored: list[IgnoredSection] = []
     seen: set[tuple[str, str]] = set()
     for item in extracted:
-        scope = SemanticKey(item.entry.scope or item.entry.reference)
+        scope = SemanticKey(item.entry.importer or item.entry.reference)
         for sec_id, acc_key in item.entry.bindings.items():
             pair = (scope.value, sec_id)
             if pair in seen:

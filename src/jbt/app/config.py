@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from jbt.app.vault import resolve_vault_dir
+from jbt.app.vault import resolve_inbox_dir, resolve_vault_dir
 from jbt.checks.coverage import Cadence, ExpectedPeriod, Period
 from jbt.domain.actions import ActionKind
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
@@ -218,6 +218,7 @@ class ProjectConfig:
     beancount_start: date | None
     corporate_actions: tuple[CorporateActionConfig, ...]
     vault_dir: Path
+    inbox_dir: Path | None
 
     def account_map(self) -> dict[str, AccountConfig]:
         """Index accounts by their stable TOML key."""
@@ -917,6 +918,7 @@ def load_config(root: Path) -> ProjectConfig:
     )
     timezone = _optional_str(data, "timezone", CONFIG_FILENAME, default="Etc/UTC")
     vault_dir = resolve_vault_dir(root, _nullable_str(data, "vault", CONFIG_FILENAME))
+    inbox_dir = resolve_inbox_dir(root, _nullable_str(data, "inbox", CONFIG_FILENAME))
     beancount_start: date | None = None
     if "beancount" in data:
         beancount_table = _require_table(
@@ -943,6 +945,7 @@ def load_config(root: Path) -> ProjectConfig:
         beancount_start=beancount_start,
         corporate_actions=corporate_actions,
         vault_dir=vault_dir,
+        inbox_dir=inbox_dir,
     )
 
 
@@ -955,6 +958,7 @@ def starter_config(entity: str, *, vault: str | None = None) -> str:
         'default_currency = "USD"\n'
         'timezone = "Etc/UTC"\n'
         f"{vault_line}"
+        '# inbox = "~/Downloads/jbt-inbox"\n'
         "\n"
         "# [accounts.checking]\n"
         '# name = "Checking"\n'

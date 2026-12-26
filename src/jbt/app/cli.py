@@ -99,13 +99,13 @@ def _parse_split_args(raw: Sequence[str]) -> tuple[SplitItem, ...]:
 
 def _interactive_prompter(
     index: int,
-    sec_id: str,
-    provider_id: str,
+    _sec_id: str,
+    hint: str,
     account_keys: tuple[str, ...],
 ) -> str | None:
     choices = [*account_keys, "ignore"]
     choice = click.prompt(
-        f"Bind section {index} ({sec_id}, account={provider_id})",
+        f"Bind section {index} ({hint})",
         type=click.Choice(choices, case_sensitive=False),
     )
     return None if choice == "ignore" else choice
@@ -155,8 +155,43 @@ def cmd_init(root: Path, entity: str, vault: str | None) -> None:
     click.echo(f"Initialized jbt workspace in {root}")
 
 
+def _echo_import_item(item: object, *, dry_run: bool) -> None:
+    from jbt.app.workflows import ImportItemResult, ImportOutcomeKind  # noqa: PLC0415
+
+    if not isinstance(item, ImportItemResult):
+        return
+    clean_tag = (
+        " [would clean]"
+        if item.cleaned and dry_run
+        else " [cleaned]"
+        if item.cleaned
+        else ""
+    )
+    if item.kind == ImportOutcomeKind.IMPORTED and item.entry is not None:
+        verb = "Would import" if dry_run else "Imported"
+        click.echo(
+            f"{verb} {item.path.name} as {item.entry.reference!r} "
+            f"({item.entry.importer}, sha256={item.entry.sha256[:12]}){clean_tag}"
+        )
+        for line in item.notes:
+            click.echo(line)
+    elif item.kind == ImportOutcomeKind.REBOUND and item.entry is not None:
+        verb = "Would update bindings for" if dry_run else "Updated bindings for"
+        click.echo(f"{verb} {item.path.name} as {item.entry.reference!r}{clean_tag}")
+        for line in item.notes:
+            click.echo(line)
+    elif item.kind == ImportOutcomeKind.ALREADY_ARCHIVED and item.entry is not None:
+        click.echo(
+            f"Already archived: {item.path.name} ({item.entry.reference!r}){clean_tag}"
+        )
+    elif item.kind == ImportOutcomeKind.SKIPPED:
+        click.echo(f"Skipped {item.path.name} ({item.reason})")
+    elif item.kind == ImportOutcomeKind.ERROR:
+        click.secho(f"Error {item.path.name}: {item.reason}", fg="red", err=True)
+
+
 @cli.command("import")
-@click.argument("files", nargs=-1, required=True, type=click.Path(path_type=Path))
+@click.argument("paths", nargs=-1, required=False, type=click.Path(path_type=Path))
 @click.option(
     "--root",
     type=click.Path(path_type=Path),
@@ -165,8 +200,6 @@ def cmd_init(root: Path, entity: str, vault: str | None) -> None:
     help="Workspace directory.",
 )
 @click.option("--importer", default=None, help="Override auto-detected importer.")
-@click.option("--scope", default=None, help="Source namespace for bindings and IDs.")
-@click.option("--reference", default=None, help="Reference name (single file only).")
 @click.option(
     "--bind",
     "bind_args",
@@ -179,41 +212,87 @@ def cmd_init(root: Path, entity: str, vault: str | None) -> None:
     show_default=True,
     help="Prompt interactively for unbound sections.",
 )
+@click.option(
+    "--recursive",
+    is_flag=True,
+    help="Scan subdirectories when importing a directory or inbox.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Preview what would be imported or cleaned without modifying anything.",
+)
+@click.option(
+    "--clean",
+    is_flag=True,
+    help="Remove originals after verifying archive custody in vault/ and sources.json.",
+)
 def cmd_import(
-    files: tuple[Path, ...],
+    paths: tuple[Path, ...],
     root: Path,
     importer: str | None,
-    scope: str | None,
-    reference: str | None,
     bind_args: tuple[str, ...],
     *,
     prompt: bool,
+    recursive: bool,
+    dry_run: bool,
+    clean: bool,
 ) -> None:
-    """Archive and import source files."""
-    from jbt.app.workflows import import_file  # noqa: PLC0415
+    """Archive and import source files, directories, or the configured inbox."""
+    from jbt.app.workflows import ImportOutcomeKind, import_paths  # noqa: PLC0415
 
     try:
         explicit = _parse_bind_args(bind_args)
         prompter = _interactive_prompter if prompt else None
-        for path in files:
-            ref = reference if len(files) == 1 else None
-            entry, notes = import_file(
-                root,
-                path,
-                importer=importer,
-                scope=scope,
-                reference=ref,
-                bindings=explicit,
-                prompter=prompter,
-            )
-            click.echo(
-                f"Imported {path.name} as {entry.reference!r} "
-                f"({entry.importer}, sha256={entry.sha256[:12]})"
-            )
-            for line in notes:
-                click.echo(line)
+        batch = import_paths(
+            root,
+            paths,
+            importer=importer,
+            bindings=explicit,
+            prompter=prompter,
+            recursive=recursive,
+            dry_run=dry_run,
+            clean=clean,
+        )
     except _cli_errors() as exc:
         _fail(exc)
+
+    if dry_run:
+        click.echo("Dry run — no files written or removed.")
+    if not batch.items:
+        target = batch.source_label or "specified path(s)"
+        click.echo(f"No files found in {target}.")
+        return
+
+    counts = dict.fromkeys(ImportOutcomeKind, 0)
+    cleaned_count = 0
+    for item in batch.items:
+        counts[item.kind] += 1
+        cleaned_count += int(item.cleaned)
+        _echo_import_item(item, dry_run=dry_run)
+
+    if len(batch.items) > 1 or batch.source_label is not None or dry_run:
+        summary_parts = [
+            f"{counts[ImportOutcomeKind.IMPORTED]} imported",
+            f"{counts[ImportOutcomeKind.REBOUND]} rebound"
+            if counts[ImportOutcomeKind.REBOUND]
+            else None,
+            f"{counts[ImportOutcomeKind.ALREADY_ARCHIVED]} already archived",
+            f"{counts[ImportOutcomeKind.SKIPPED]} skipped"
+            if counts[ImportOutcomeKind.SKIPPED]
+            else None,
+            f"{counts[ImportOutcomeKind.ERROR]} error(s)"
+            if counts[ImportOutcomeKind.ERROR]
+            else None,
+            f"{cleaned_count} {'would be cleaned' if dry_run else 'cleaned'}"
+            if clean
+            else None,
+        ]
+        click.echo(
+            "Summary: " + ", ".join(part for part in summary_parts if part is not None)
+        )
+    if batch.has_errors:
+        raise SystemExit(2)
 
 
 @cli.command(

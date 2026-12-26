@@ -71,10 +71,9 @@ def test_checking_card_beancount_and_duckdb_tables(tmp_path: Path) -> None:
     import_file(
         tmp_path,
         CHECKING_EXAMPLES / "main.ofx",
-        scope="bank-feed",
         bindings={"1": "checking", "2": "card"},
     )
-    import_file(tmp_path, CHECKING_EXAMPLES / "prior.ofx", scope="bank-feed")
+    import_file(tmp_path, CHECKING_EXAMPLES / "prior.ofx")
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert result.ok
@@ -141,7 +140,7 @@ def _write_ibkr_config(root: Path, *, inventory: str = "individual") -> None:
         f'inventory = "{inventory}"\n'
         'acquisition_fees = "capitalized"\n'
         'beancount = "EXMP"\n'
-        'aliases = [{ scope = "ibkr-feed", token = "conid:70001" }]\n'
+        'aliases = [{ scope = "ibkr-flex", token = "conid:70001" }]\n'
         "\n"
         "[categories]\n"
         'commission = { type = "expense", beancount = "Expenses:Broker:Commission" }\n',
@@ -163,13 +162,11 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     import_file(
         tmp_path,
         BROKERAGE_EXAMPLES / "flex-opening.xml",
-        scope="ibkr-feed",
         bindings={"1": "ibkr"},
     )
-    import_file(
+    activity_entry, _ = import_file(
         tmp_path,
         BROKERAGE_EXAMPLES / "flex-activity.xml",
-        scope="ibkr-feed",
     )
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
@@ -185,8 +182,8 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
         for c in result.source_checks
         if c.status.value == "pass"
     }
-    assert ("flex-activity", "USD") in passed_sources
-    assert ("flex-activity", "conid:70001") in passed_sources
+    assert (activity_entry.reference, "USD") in passed_sources
+    assert (activity_entry.reference, "conid:70001") in passed_sources
 
     out_dir = publish_build(tmp_path, result, beancount=True)
     ledger_text = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
@@ -233,13 +230,11 @@ def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> 
     import_file(
         tmp_path,
         BROKERAGE_EXAMPLES / "flex-opening.xml",
-        scope="ibkr-feed",
         bindings={"1": "ibkr"},
     )
     import_file(
         tmp_path,
         BROKERAGE_EXAMPLES / "flex-activity.xml",
-        scope="ibkr-feed",
     )
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
@@ -319,13 +314,11 @@ def test_disposals_parquet_preserves_null_for_unknown_basis(tmp_path: Path) -> N
     import_file(
         tmp_path,
         BROKERAGE_EXAMPLES / "flex-opening.xml",
-        scope="ibkr-feed",
         bindings={"1": "ibkr"},
     )
     import_file(
         tmp_path,
         BROKERAGE_EXAMPLES / "flex-activity.xml",
-        scope="ibkr-feed",
     )
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))

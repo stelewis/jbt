@@ -65,14 +65,20 @@ set = { category = "expenses" }
 
 ## 3. Import raw downloads
 
-`jbt import` auto-detects the format (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`), archives the original bytes in `vault/<sha256>`, and prompts once to bind any new account sections. Subsequent imports from the same feed bind automatically.
+`jbt import` auto-detects the format (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`), archives the original bytes in `vault/<sha256>`, derives a canonical reference (`<account>/<YYYY-MM-DD>..<YYYY-MM-DD>`), and prompts once to bind any new account sections. Subsequent imports from the same account bind automatically.
 
 ```bash
-jbt import --root "$ROOT" --scope bank-feed examples/checking-card/main.ofx
-jbt import --root "$ROOT" --scope bank-feed examples/checking-card/prior.ofx
+jbt import --root "$ROOT" examples/checking-card/main.ofx examples/checking-card/prior.ofx
 ```
 
-For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
+For recurring monthly or interim downloads, set `inbox = "~/Downloads/jbt-inbox"` (or a relative folder like `inbox = "inbox"`) in `jbt.toml`, then run `jbt import` with no path arguments:
+
+```bash
+jbt import --root "$ROOT" --dry-run          # preview new vs already-archived files
+jbt import --root "$ROOT" --clean            # import and delete verified-archived files from inbox
+```
+
+Directory scans skip unrecognized clutter (such as dotfiles or notes) and never delete files that were skipped or failed extraction. For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
 
 ## 4. Build and reconcile
 
@@ -122,7 +128,7 @@ method = "FIFO"           # or "LIFO", "STRICT", or "AVERAGE" with inventory = "
 inventory = "individual"  # or "pooled"
 acquisition_fees = "capitalized"
 beancount = "EXAMPLE"
-aliases = [{ scope = "ibkr-feed", token = "conid:70001" }]
+aliases = [{ scope = "ibkr-flex", token = "conid:70001" }]
 ```
 
 Beancount renders exact lot cost specs (`{11 USD, 2025-10-06}`) and explicitly rejects pooled inventory or non-terminating unit costs rather than fabricating lots or rounding away basis.

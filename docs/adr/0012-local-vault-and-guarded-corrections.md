@@ -28,9 +28,9 @@ Git tracks configuration, rules, manual entries, source bindings, corrections, a
 
 ### Preserve raw evidence in a SHA-256 verified vault
 
-Imported source files are copied byte-for-byte into an immutable content-addressed archive at `vault/<sha256>`, leaving original inbox files untouched. Each archived object is written via temporary file, `fsync`, and atomic rename.
+Imported source files are copied byte-for-byte into an immutable content-addressed archive at `vault/<sha256>`, leaving original inbox files untouched by default (an explicit `--clean` flag removes originals only after verifying the stored vault digest and committed manifest). Each archived object is written via temporary file, `fsync`, and atomic rename.
 
-`sources.json` records each archived source reference, its SHA-256 digest, original filename, selected importer, scope, import timestamp, and confirmed section-to-account bindings. Every build reads raw bytes from `vault/<sha256>` and verifies the SHA-256 digest before extraction. A missing or corrupt vault object fails the build explicitly rather than silently skipping the source or falling back to surviving files.
+`sources.json` records each archived source's canonical reference, SHA-256 digest, original filename, selected importer, import timestamp, confirmed section-to-account bindings, and masked section hints (never raw account numbers). Every build reads raw bytes from `vault/<sha256>` and verifies the SHA-256 digest before extraction. A missing or corrupt vault object fails the build explicitly rather than silently skipping the source or falling back to surviving files.
 
 ### Serialize writes and publish outputs atomically
 

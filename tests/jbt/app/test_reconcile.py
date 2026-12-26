@@ -48,6 +48,7 @@ def _config(*, opening_date: date | None = date(2026, 1, 1)) -> ProjectConfig:
         timezone="Etc/UTC",
         beancount_start=None,
         vault_dir=Path("vault"),
+        inbox_dir=None,
         accounts=(
             AccountConfig(
                 key="checking",
@@ -210,10 +211,9 @@ def _source(ref: str, sha_char: str, payload: bytes) -> ExtractedSource:
         reference=ref,
         sha256=sha_char * 64,
         importer="ofx",
-        scope="bank",
         original_name=f"{ref}.ofx",
         imported_at="2026-02-01T00:00:00Z",
-        section_ids={},
+        section_hints={},
         bindings={sec_id: "checking"},
     )
     return ExtractedSource(entry, ext)

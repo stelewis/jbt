@@ -8,7 +8,7 @@ from importlib.metadata import entry_points
 from typing import TYPE_CHECKING
 
 from jbt.app.config import AccountBasis, AccountConfig, ConfigError, ProjectConfig
-from jbt.app.vault import SourceEntry, read_verified_bytes
+from jbt.app.vault import SourceEntry, mask_account_id, read_verified_bytes
 from jbt.checks.coverage import Claim, Period
 from jbt.checks.source import (
     AssertionKind,
@@ -189,7 +189,7 @@ def extract_bytes(data: bytes, *, importer_name: str) -> Extraction:
 
 def extract_source(vault_dir: Path, entry: SourceEntry) -> ExtractedSource | None:
     """Read verified bytes from vault_dir and extract if an importer is bound."""
-    if entry.importer is None or entry.scope is None:
+    if entry.importer is None:
         return None
     data = read_verified_bytes(vault_dir, entry.sha256)
     extraction = extract_bytes(data, importer_name=entry.importer)
@@ -321,7 +321,7 @@ def _transaction_movement(
     payload = record.payload
     if not isinstance(payload, Transaction):
         return None
-    scope_key = SemanticKey(entry.scope or entry.reference)
+    scope_key = SemanticKey(entry.importer or entry.reference)
     sec_id = record.section.section_id
     tz = account.timezone
     role = account.date_role
@@ -403,7 +403,7 @@ def _balance_observations(
     is_trade_date = meaning == "trade_date_position"
     basis = AccountBasis.TRADE_DATE if is_trade_date else AccountBasis.POSTED
     date_role = TimeRole.TRADED if is_trade_date else TimeRole.POSTED
-    scope_key = SemanticKey(entry.scope or entry.reference)
+    scope_key = SemanticKey(entry.importer or entry.reference)
     sec_key = SemanticKey(record.section.section_id)
     acc_key = SemanticKey(account.key)
     observed: list[ObservedBalance] = []
@@ -412,7 +412,7 @@ def _balance_observations(
         bal = ObservedBalance(
             source_ref=entry.reference,
             account=account.key,
-            commodity=_resolve_commodity(config, entry.scope, holding.commodity),
+            commodity=_resolve_commodity(config, entry.importer, holding.commodity),
             when=when,
             basis=basis,
             kind=kind,
@@ -480,7 +480,11 @@ def _collect_section_evidence(
     for section in item.extraction.sections:
         sec_id = section.ref.section_id
         if sec_id not in entry.bindings:
-            unbound.append(UnboundSection(entry.reference, sec_id, section.ref.account))
+            unbound.append(
+                UnboundSection(
+                    entry.reference, sec_id, mask_account_id(section.ref.account)
+                )
+            )
             continue
         account = _resolve_bound_account(accounts, entry, sec_id)
         if account is None:
@@ -616,9 +620,9 @@ def _price_observation(
     return ObservedPrice(
         source_ref=entry.reference,
         when=when,
-        commodity=_resolve_commodity(config, entry.scope, payload.commodity),
+        commodity=_resolve_commodity(config, entry.importer, payload.commodity),
         quote_commodity=_resolve_commodity(
-            config, entry.scope, payload.quote_commodity
+            config, entry.importer, payload.quote_commodity
         ),
         rate=payload.rate,
     )
@@ -643,7 +647,7 @@ def collect_observations(
     for item in extracted:
         entry = item.entry
         ext = item.extraction
-        scope_key = SemanticKey(entry.scope or entry.reference)
+        scope_key = SemanticKey(entry.importer or entry.reference)
         status_map = {(m.token, m.event): m.state for m in ext.status_mappings}
         unsupported.extend(
             UnsupportedItem(entry.reference, u.locator, u.family, u.reason)
