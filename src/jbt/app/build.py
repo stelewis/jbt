@@ -424,7 +424,7 @@ def _extract_bindings(
     ignored: list[IgnoredSection] = []
     seen: set[tuple[str, str]] = set()
     for item in extracted:
-        scope = SemanticKey(item.entry.importer or item.entry.reference)
+        scope = SemanticKey(item.entry.importer)
         for sec_id, acc_key in item.entry.bindings.items():
             pair = (scope.value, sec_id)
             if pair in seen:
@@ -750,11 +750,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     transfers = load_transfers(root)
     authored_manual = manual_events(config, load_manual_transactions(root))
 
-    extracted = tuple(
-        item
-        for entry in sources
-        if (item := extract_source(config.vault_dir, entry)) is not None
-    )
+    extracted = tuple(extract_source(config.vault_dir, entry) for entry in sources)
     collected = collect_observations(config, extracted)
     openings, opening_lots = _opening_events_and_lots(config)
     action_events, action_scopes = _corporate_action_events_and_scopes(config)

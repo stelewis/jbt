@@ -949,16 +949,23 @@ def load_config(root: Path) -> ProjectConfig:
     )
 
 
-def starter_config(entity: str, *, vault: str | None = None) -> str:
+def starter_config(
+    entity: str, *, vault: str | None = None, inbox: str | None = None
+) -> str:
     """Starter jbt.toml template written by `jbt init`."""
     validated = EntityId(entity)
     vault_line = f"vault = {json.dumps(vault)}\n" if vault is not None else ""
+    inbox_line = (
+        f"inbox = {json.dumps(inbox)}\n"
+        if inbox is not None
+        else '# inbox = "~/Downloads"\n'
+    )
     return (
         f'entity = "{validated.value}"\n'
         'default_currency = "USD"\n'
         'timezone = "Etc/UTC"\n'
         f"{vault_line}"
-        '# inbox = "~/Downloads/jbt-inbox"\n'
+        f"{inbox_line}"
         "\n"
         "# [accounts.checking]\n"
         '# name = "Checking"\n'

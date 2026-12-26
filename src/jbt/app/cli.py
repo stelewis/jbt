@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from jbt.app.corrections import SplitItem
+    from jbt.app.workflows import BindAction
 
 _CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 _AS_OF_HELP = "Reporting date (defaults to latest observed date)."
@@ -102,13 +103,19 @@ def _interactive_prompter(
     _sec_id: str,
     hint: str,
     account_keys: tuple[str, ...],
-) -> str | None:
-    choices = [*account_keys, "ignore"]
+) -> str | BindAction:
+    from jbt.app.workflows import BindAction  # noqa: PLC0415
+
+    choices = [*account_keys, BindAction.IGNORE.value, BindAction.SKIP.value]
     choice = click.prompt(
         f"Bind section {index} ({hint})",
         type=click.Choice(choices, case_sensitive=False),
     )
-    return None if choice == "ignore" else choice
+    if choice == BindAction.SKIP.value:
+        return BindAction.SKIP
+    if choice == BindAction.IGNORE.value:
+        return BindAction.IGNORE
+    return choice
 
 
 def _fail(exc: Exception) -> None:
@@ -144,12 +151,18 @@ def cli() -> None:
     default=None,
     help="Vault directory for archived source blobs.  [default: <root>/vault]",
 )
-def cmd_init(root: Path, entity: str, vault: str | None) -> None:
+@click.option(
+    "--inbox",
+    type=click.Path(),
+    default=None,
+    help="Inbox directory scanned by default during `jbt import`.",
+)
+def cmd_init(root: Path, entity: str, vault: str | None, inbox: str | None) -> None:
     """Initialize a new jbt workspace."""
     from jbt.app.workflows import init_project  # noqa: PLC0415
 
     try:
-        init_project(root, entity=entity, vault=vault)
+        init_project(root, entity=entity, vault=vault, inbox=inbox)
     except _cli_errors() as exc:
         _fail(exc)
     click.echo(f"Initialized jbt workspace in {root}")
@@ -186,6 +199,8 @@ def _echo_import_item(item: object, *, dry_run: bool) -> None:
         )
     elif item.kind == ImportOutcomeKind.SKIPPED:
         click.echo(f"Skipped {item.path.name} ({item.reason})")
+        for line in item.notes:
+            click.echo(line)
     elif item.kind == ImportOutcomeKind.ERROR:
         click.secho(f"Error {item.path.name}: {item.reason}", fg="red", err=True)
 

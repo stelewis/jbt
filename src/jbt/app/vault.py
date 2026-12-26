@@ -30,6 +30,19 @@ class VaultError(ValueError):
     """Integrity, custody, or manifest error in the local archive."""
 
 
+_SOURCE_ENTRY_KEYS = frozenset(
+    {
+        "reference",
+        "sha256",
+        "original_name",
+        "importer",
+        "imported_at",
+        "bindings",
+        "section_hints",
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class SourceEntry:
     """One archived source file and its confirmed account bindings."""
@@ -37,7 +50,7 @@ class SourceEntry:
     reference: str
     sha256: str
     original_name: str
-    importer: str | None
+    importer: str
     imported_at: str
     bindings: dict[str, str | None]
     section_hints: dict[str, str]
@@ -163,18 +176,6 @@ def _require_json_str(item: Mapping[str, object], key: str, location: str) -> st
     return value
 
 
-def _optional_json_str(
-    item: Mapping[str, object], key: str, location: str
-) -> str | None:
-    value = item.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value:
-        message = f"{location}.{key}: expected string or null"
-        raise VaultError(message)
-    return value
-
-
 def _parse_bindings_map(raw: object, location: str) -> dict[str, str | None]:
     if not isinstance(raw, dict):
         message = f"{location}: expected object"
@@ -220,12 +221,16 @@ def load_sources(root: Path) -> tuple[SourceEntry, ...]:
         if not isinstance(item, dict):
             message = f"{loc}: expected object"
             raise VaultError(message)
+        unknown = sorted(set(item) - _SOURCE_ENTRY_KEYS)
+        if unknown:
+            message = f"{loc}: unknown key(s): {', '.join(unknown)}"
+            raise VaultError(message)
         entries.append(
             SourceEntry(
                 reference=_require_json_str(item, "reference", loc),
                 sha256=_require_digest(item.get("sha256"), f"{loc}.sha256"),
                 original_name=_require_json_str(item, "original_name", loc),
-                importer=_optional_json_str(item, "importer", loc),
+                importer=_require_json_str(item, "importer", loc),
                 imported_at=_require_json_str(item, "imported_at", loc),
                 bindings=_parse_bindings_map(
                     item.get("bindings", {}), f"{loc}.bindings"

@@ -71,14 +71,14 @@ set = { category = "expenses" }
 jbt import --root "$ROOT" examples/checking-card/main.ofx examples/checking-card/prior.ofx
 ```
 
-For recurring monthly or interim downloads, set `inbox = "~/Downloads/jbt-inbox"` (or a relative folder like `inbox = "inbox"`) in `jbt.toml`, then run `jbt import` with no path arguments:
+For recurring monthly or interim downloads, pass `jbt init --inbox ~/Downloads` (or set `inbox = "~/Downloads"` in `jbt.toml`), then run `jbt import` with no path arguments:
 
 ```bash
 jbt import --root "$ROOT" --dry-run          # preview new vs already-archived files
 jbt import --root "$ROOT" --clean            # import and delete verified-archived files from inbox
 ```
 
-Directory scans skip unrecognized clutter (such as dotfiles or notes) and never delete files that were skipped or failed extraction. For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
+Every archived file must resolve all of its sections and bind at least one declared account. In interactive mode, choose `skip` to leave another entity's or undeclared account's file untouched in `~/Downloads`, or `ignore` to exclude an unwanted section inside a multi-account file you are importing. Directory scans with `--no-prompt` automatically skip unbound files and unrecognized clutter, and `--clean` never deletes skipped or errored files. For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
 
 ## 4. Build and reconcile
 

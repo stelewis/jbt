@@ -53,6 +53,7 @@ from jbt.app.vault import (
     publish_outputs_atomic,
     read_verified_bytes,
     remembered_bindings,
+    resolve_inbox_dir,
     resolve_vault_dir,
     save_sources,
     sha256_bytes,
@@ -77,7 +78,15 @@ if TYPE_CHECKING:
     from jbt.model.events import Event
     from jbt.observations.model import Extraction, Section
 
-type BindPrompter = Callable[[int, str, str, tuple[str, ...]], str | None]
+
+class BindAction(StrEnum):
+    """Non-account binding choices returned by an interactive prompter."""
+
+    IGNORE = "ignore"
+    SKIP = "skip"
+
+
+type BindPrompter = Callable[[int, str, str, tuple[str, ...]], str | BindAction]
 
 
 class ImportOutcomeKind(StrEnum):
@@ -137,15 +146,18 @@ def init_project(
     *,
     entity: str = "personal",
     vault: str | None = None,
+    inbox: str | None = None,
 ) -> None:
     """Create a starter jbt workspace with config, rules, .gitignore, and vault."""
-    starter = starter_config(entity, vault=vault)
+    starter = starter_config(entity, vault=vault, inbox=inbox)
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / CONFIG_FILENAME
     if config_path.exists():
         message = f"{config_path} already exists"
         raise ConfigError(message)
     resolve_vault_dir(root, vault).mkdir(parents=True, exist_ok=True)
+    if (inbox_path := resolve_inbox_dir(root, inbox)) is not None:
+        inbox_path.mkdir(parents=True, exist_ok=True)
     write_text_atomic(config_path, starter)
     write_text_atomic(root / RULES_FILENAME, starter_rules())
     write_text_atomic(root / SOURCES_FILENAME, "[]\n")
@@ -270,6 +282,19 @@ def _resolve_section_target(
     return False, None
 
 
+@dataclass(frozen=True, slots=True)
+class _BindResult:
+    bindings: dict[str, str | None]
+    section_hints: dict[str, str]
+    notes: tuple[str, ...]
+    skipped: bool
+    has_unbound: bool
+
+    @property
+    def has_bound_account(self) -> bool:
+        return any(target is not None for target in self.bindings.values())
+
+
 def _bind_sections(
     ext: Extraction,
     *,
@@ -279,12 +304,13 @@ def _bind_sections(
     existing_bindings: Mapping[str, str | None] | None = None,
     prompter: BindPrompter | None = None,
     dry_run: bool = False,
-) -> tuple[dict[str, str | None], dict[str, str], list[str]]:
+) -> _BindResult:
     known_accounts = config.account_map()
     account_keys = tuple(sorted(known_accounts))
     bindings: dict[str, str | None] = {}
     section_hints: dict[str, str] = {}
     notes: list[str] = []
+    has_unbound = False
     single_default = (
         config.accounts[0].key
         if len(ext.sections) == 1 and len(config.accounts) == 1
@@ -301,7 +327,16 @@ def _bind_sections(
         if not matched and single_default is not None:
             matched, target = True, single_default
         if not matched and not dry_run and prompter is not None and account_keys:
-            target = prompter(index, sec_id, hint, account_keys)
+            choice = prompter(index, sec_id, hint, account_keys)
+            if choice == BindAction.SKIP:
+                return _BindResult(
+                    bindings=bindings,
+                    section_hints=section_hints,
+                    notes=tuple(notes),
+                    skipped=True,
+                    has_unbound=True,
+                )
+            target = None if choice == BindAction.IGNORE else choice
             matched = True
 
         if matched:
@@ -312,6 +347,8 @@ def _bind_sections(
                 )
                 raise ConfigError(message)
             bindings[sec_id] = target
+        else:
+            has_unbound = True
 
         txn_count = sum(
             1
@@ -336,7 +373,13 @@ def _bind_sections(
             f"  section {index} ({hint}): "
             f"{txn_count} txns, {bal_count} balances {status}"
         )
-    return bindings, section_hints, notes
+    return _BindResult(
+        bindings=bindings,
+        section_hints=section_hints,
+        notes=tuple(notes),
+        skipped=False,
+        has_unbound=has_unbound,
+    )
 
 
 def _scan_directory(directory: Path, *, recursive: bool) -> list[Path]:
@@ -431,6 +474,88 @@ def _verify_and_clean(
     return True
 
 
+def _process_existing_candidate(
+    ctx: _ImportContext,
+    entries: list[SourceEntry],
+    idx: int,
+    source_path: Path,
+    data: bytes,
+) -> ImportItemResult:
+    existing = entries[idx]
+    digest = existing.sha256
+    if not ctx.provided:
+        cleaned = False
+        if ctx.clean:
+            if ctx.dry_run:
+                read_verified_bytes(ctx.config.vault_dir, digest)
+                cleaned = True
+            else:
+                cleaned = _verify_and_clean(
+                    source_path,
+                    vault_dir=ctx.config.vault_dir,
+                    entries=entries,
+                    digest=digest,
+                    dry_run=False,
+                )
+        return ImportItemResult(
+            path=source_path,
+            kind=ImportOutcomeKind.ALREADY_ARCHIVED,
+            entry=existing,
+            notes=(f"already imported as {existing.reference!r}",),
+            cleaned=cleaned,
+        )
+
+    active_importer = existing.importer
+    extracted = extract_bytes(data, importer_name=active_importer)
+    bound = _bind_sections(
+        extracted,
+        config=ctx.config,
+        provided=ctx.provided,
+        remembered=remembered_bindings(tuple(entries), importer=active_importer),
+        existing_bindings=existing.bindings,
+        prompter=ctx.prompter,
+        dry_run=ctx.dry_run,
+    )
+    if bound.skipped:
+        return ImportItemResult(
+            path=source_path,
+            kind=ImportOutcomeKind.SKIPPED,
+            reason="skipped by user",
+        )
+    if bound.has_unbound or not bound.has_bound_account:
+        message = (
+            f"{source_path.name}: rebinding must resolve every section and "
+            "bind at least one declared account"
+        )
+        raise VaultError(message)
+    updated = replace(
+        existing,
+        bindings=bound.bindings,
+        section_hints=bound.section_hints,
+    )
+    if not ctx.dry_run:
+        entries[idx] = updated
+        save_sources(ctx.root, tuple(entries))
+    cleaned = (
+        _verify_and_clean(
+            source_path,
+            vault_dir=ctx.config.vault_dir,
+            entries=entries,
+            digest=digest,
+            dry_run=ctx.dry_run,
+        )
+        if ctx.clean
+        else False
+    )
+    return ImportItemResult(
+        path=source_path,
+        kind=ImportOutcomeKind.REBOUND,
+        entry=updated,
+        notes=bound.notes,
+        cleaned=cleaned,
+    )
+
+
 def _process_candidate(
     ctx: _ImportContext,
     entries: list[SourceEntry],
@@ -446,84 +571,13 @@ def _process_candidate(
     resolved_importer, data = loaded
 
     digest = sha256_bytes(data)
-    existing_refs = {e.reference: e.sha256 for e in entries}
     for idx, existing in enumerate(entries):
-        if existing.sha256 != digest:
-            continue
-        if not ctx.provided:
-            cleaned = False
-            if ctx.clean:
-                if ctx.dry_run:
-                    read_verified_bytes(ctx.config.vault_dir, digest)
-                    cleaned = True
-                else:
-                    cleaned = _verify_and_clean(
-                        source_path,
-                        vault_dir=ctx.config.vault_dir,
-                        entries=entries,
-                        digest=digest,
-                        dry_run=False,
-                    )
-            return ImportItemResult(
-                path=source_path,
-                kind=ImportOutcomeKind.ALREADY_ARCHIVED,
-                entry=existing,
-                notes=(f"already imported as {existing.reference!r}",),
-                cleaned=cleaned,
-            )
+        if existing.sha256 == digest:
+            return _process_existing_candidate(ctx, entries, idx, source_path, data)
 
-        active_importer = existing.importer or resolved_importer
-        extracted = extract_bytes(data, importer_name=active_importer)
-        updated_bindings, section_hints, notes = _bind_sections(
-            extracted,
-            config=ctx.config,
-            provided=ctx.provided,
-            remembered=remembered_bindings(tuple(entries), importer=active_importer),
-            existing_bindings=existing.bindings,
-            prompter=ctx.prompter,
-            dry_run=ctx.dry_run,
-        )
-        new_ref = existing.reference
-        if not any(v is not None for v in existing.bindings.values()) and any(
-            v is not None for v in updated_bindings.values()
-        ):
-            new_ref = _derive_reference(
-                extracted,
-                bindings=updated_bindings,
-                importer=active_importer,
-                sha256=digest,
-                existing_refs=existing_refs,
-            )
-        updated = replace(
-            existing,
-            reference=new_ref,
-            bindings=updated_bindings,
-            section_hints=section_hints,
-        )
-        if not ctx.dry_run:
-            entries[idx] = updated
-            save_sources(ctx.root, tuple(entries))
-        cleaned = (
-            _verify_and_clean(
-                source_path,
-                vault_dir=ctx.config.vault_dir,
-                entries=entries,
-                digest=digest,
-                dry_run=ctx.dry_run,
-            )
-            if ctx.clean
-            else False
-        )
-        return ImportItemResult(
-            path=source_path,
-            kind=ImportOutcomeKind.REBOUND,
-            entry=updated,
-            notes=tuple(notes),
-            cleaned=cleaned,
-        )
-
+    existing_refs = {e.reference: e.sha256 for e in entries}
     extracted = extract_bytes(data, importer_name=resolved_importer)
-    resolved_bindings, section_hints, notes = _bind_sections(
+    bound = _bind_sections(
         extracted,
         config=ctx.config,
         provided=ctx.provided,
@@ -531,9 +585,35 @@ def _process_candidate(
         prompter=ctx.prompter,
         dry_run=ctx.dry_run,
     )
+    if bound.skipped:
+        return ImportItemResult(
+            path=source_path,
+            kind=ImportOutcomeKind.SKIPPED,
+            reason="skipped by user",
+        )
+    if bound.has_unbound:
+        if explicit and not ctx.dry_run:
+            message = (
+                f"{source_path.name}: unbound section(s); "
+                "run interactively or pass --bind"
+            )
+            raise VaultError(message)
+        return ImportItemResult(
+            path=source_path,
+            kind=ImportOutcomeKind.SKIPPED,
+            notes=bound.notes,
+            reason="unbound section(s)",
+        )
+    if not bound.has_bound_account:
+        return ImportItemResult(
+            path=source_path,
+            kind=ImportOutcomeKind.SKIPPED,
+            notes=bound.notes,
+            reason="no bound accounts",
+        )
     resolved_ref = _derive_reference(
         extracted,
-        bindings=resolved_bindings,
+        bindings=bound.bindings,
         importer=resolved_importer,
         sha256=digest,
         existing_refs=existing_refs,
@@ -544,8 +624,8 @@ def _process_candidate(
         original_name=source_path.name,
         importer=resolved_importer,
         imported_at=now_utc_iso(),
-        bindings=resolved_bindings,
-        section_hints=section_hints,
+        bindings=bound.bindings,
+        section_hints=bound.section_hints,
     )
     if not ctx.dry_run:
         store_bytes(ctx.config.vault_dir, data)
@@ -566,7 +646,7 @@ def _process_candidate(
         path=source_path,
         kind=ImportOutcomeKind.IMPORTED,
         entry=entry,
-        notes=tuple(notes),
+        notes=bound.notes,
         cleaned=cleaned,
     )
 

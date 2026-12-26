@@ -187,10 +187,8 @@ def extract_bytes(data: bytes, *, importer_name: str) -> Extraction:
     return extract(resolve_importer(importer_name), data)
 
 
-def extract_source(vault_dir: Path, entry: SourceEntry) -> ExtractedSource | None:
-    """Read verified bytes from vault_dir and extract if an importer is bound."""
-    if entry.importer is None:
-        return None
+def extract_source(vault_dir: Path, entry: SourceEntry) -> ExtractedSource:
+    """Read verified bytes from vault_dir and extract with the bound importer."""
     data = read_verified_bytes(vault_dir, entry.sha256)
     extraction = extract_bytes(data, importer_name=entry.importer)
     return ExtractedSource(entry=entry, extraction=extraction)
@@ -321,7 +319,7 @@ def _transaction_movement(
     payload = record.payload
     if not isinstance(payload, Transaction):
         return None
-    scope_key = SemanticKey(entry.importer or entry.reference)
+    scope_key = SemanticKey(entry.importer)
     sec_id = record.section.section_id
     tz = account.timezone
     role = account.date_role
@@ -403,7 +401,7 @@ def _balance_observations(
     is_trade_date = meaning == "trade_date_position"
     basis = AccountBasis.TRADE_DATE if is_trade_date else AccountBasis.POSTED
     date_role = TimeRole.TRADED if is_trade_date else TimeRole.POSTED
-    scope_key = SemanticKey(entry.importer or entry.reference)
+    scope_key = SemanticKey(entry.importer)
     sec_key = SemanticKey(record.section.section_id)
     acc_key = SemanticKey(account.key)
     observed: list[ObservedBalance] = []
@@ -647,7 +645,7 @@ def collect_observations(
     for item in extracted:
         entry = item.entry
         ext = item.extraction
-        scope_key = SemanticKey(entry.importer or entry.reference)
+        scope_key = SemanticKey(entry.importer)
         status_map = {(m.token, m.event): m.state for m in ext.status_mappings}
         unsupported.extend(
             UnsupportedItem(entry.reference, u.locator, u.family, u.reason)

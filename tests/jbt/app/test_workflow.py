@@ -172,7 +172,7 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
         run_build(tmp_path, as_of=date(2026, 1, 31))
 
     (tmp_path / "sources.json").write_text('[{"bad": 1}]', encoding="utf-8")
-    with pytest.raises(VaultError, match="reference"):
+    with pytest.raises(VaultError, match="unknown key"):
         load_sources(tmp_path)
 
     with pytest.raises(VaultError, match="invalid SHA-256"):
@@ -187,17 +187,24 @@ def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:
     init_project(tmp_path)
     _write_checking_card_config(tmp_path)
 
-    # Import prior.ofx with no bindings first, then rebind via a second import.
-    unbound, _ = import_file(tmp_path, EXAMPLES / "prior.ofx")
-    assert not unbound.bindings
-    assert unbound.reference == "ofx/2025-12-31"
+    # Explicit import without resolving all sections is rejected rather than archived.
+    with pytest.raises(VaultError, match="unbound section"):
+        import_file(tmp_path, EXAMPLES / "prior.ofx")
+    assert load_sources(tmp_path) == ()
+
+    # Import with section 2 ignored, then rebind section 2 to card.
+    initial, _ = import_file(
+        tmp_path,
+        EXAMPLES / "prior.ofx",
+        bindings={"1": "checking", "2": None},
+    )
+    assert initial.bindings[next(iter(initial.bindings))] == "checking"
     rebound, _ = import_file(
         tmp_path,
         EXAMPLES / "prior.ofx",
         bindings={"1": "checking", "2": "card"},
     )
     assert set(rebound.bindings.values()) == {"checking", "card"}
-    assert rebound.reference == "checking+card/2025-12-31"
     # Re-importing identical bytes does not duplicate entries.
     dup, _ = import_file(tmp_path, EXAMPLES / "prior.ofx")
     assert dup.reference == rebound.reference
@@ -477,19 +484,7 @@ def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> 
     init_project(tmp_path)
     _write_checking_card_config(tmp_path)
 
-    import_file(
-        tmp_path,
-        EXAMPLES / "main.ofx",
-        bindings={"1": "checking"},
-    )
-    unbound_res = run_build(tmp_path, as_of=date(2026, 1, 31))
-    assert not unbound_res.ok
-    assert len(unbound_res.unbound_sections) == 1
-    assert unbound_res.unbound_sections[0].provider_account == "...CARD"
-    assert "Unbound source sections:" in format_build_summary(unbound_res)
-    assert "Unbound source sections:" in format_review(unbound_res)
-
-    # Explicitly ignoring section 2 clears the unbound-section block.
+    # Explicitly ignoring section 2 imports cleanly and passes build.
     import_file(
         tmp_path,
         EXAMPLES / "main.ofx",
@@ -498,6 +493,19 @@ def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> 
     ignored_res = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert ignored_res.ok
     assert not ignored_res.unbound_sections
+
+    # Defense-in-depth: if sources.json drops a section binding, build must fail closed.
+    sources_path = tmp_path / "sources.json"
+    raw = json.loads(sources_path.read_text(encoding="utf-8"))
+    raw[0]["bindings"] = {k: v for k, v in raw[0]["bindings"].items() if v is not None}
+    sources_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    unbound_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    assert not unbound_res.ok
+    assert len(unbound_res.unbound_sections) == 1
+    assert unbound_res.unbound_sections[0].provider_account == "...CARD"
+    assert "Unbound source sections:" in format_build_summary(unbound_res)
+    assert "Unbound source sections:" in format_review(unbound_res)
 
 
 def test_coverage_window_checks_monthly_cycle_and_partial_csv(
@@ -824,18 +832,22 @@ def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
     assert len(payload["source_check_failures"]) == 1
 
 
-def test_init_vault_config_resolution(
+def test_init_vault_and_inbox_config_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workspace = tmp_path / "workspace"
     fake_home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(fake_home))
 
-    init_project(workspace, vault="~/Sync/finances-vault")
-    expected = fake_home / "Sync" / "finances-vault"
-    assert expected.is_dir()
+    init_project(workspace, vault="~/Sync/finances-vault", inbox="~/Downloads")
+    expected_vault = fake_home / "Sync" / "finances-vault"
+    expected_inbox = fake_home / "Downloads"
+    assert expected_vault.is_dir()
+    assert expected_inbox.is_dir()
     assert not (workspace / "vault").exists()
-    assert load_config(workspace).vault_dir == expected
+    cfg = load_config(workspace)
+    assert cfg.vault_dir == expected_vault
+    assert cfg.inbox_dir == expected_inbox
     assert "vault/\n" in (workspace / ".gitignore").read_text(encoding="utf-8")
 
 
@@ -873,9 +885,9 @@ def test_multi_institution_ofx_disambiguation_and_masked_hints(tmp_path: Path) -
     bofa_entry, _ = import_file(tmp_path, bofa_file, bindings={"1": "bofa_checking"})
     assert bofa_entry.reference == "bofa_checking/2026-01-01..2026-01-31"
 
-    # Importing Chase with the same ACCTID must stay unbound, never misbound to BofA.
-    chase_unbound, _ = import_file(tmp_path, chase_file)
-    assert not chase_unbound.bindings
+    # Importing Chase with the same ACCTID must be rejected as unbound, never misbound.
+    with pytest.raises(VaultError, match="unbound section"):
+        import_file(tmp_path, chase_file)
 
     chase_entry, _ = import_file(tmp_path, chase_file, bindings={"1": "chase_savings"})
     assert chase_entry.reference == "chase_savings/2026-01-01..2026-01-31"
@@ -897,11 +909,10 @@ def test_multi_institution_ofx_disambiguation_and_masked_hints(tmp_path: Path) -
     assert "...4821" in raw_manifest
 
 
-def test_inbox_import_dry_run_and_clean(tmp_path: Path) -> None:
+def test_inbox_import_dry_run_skip_and_clean(tmp_path: Path) -> None:
     runner = CliRunner()
-    init_project(tmp_path)
     inbox = tmp_path / "inbox"
-    inbox.mkdir()
+    init_project(tmp_path, inbox="inbox")
     _write_checking_card_config(tmp_path)
     (tmp_path / "jbt.toml").write_text(
         (tmp_path / "jbt.toml")
@@ -913,45 +924,59 @@ def test_inbox_import_dry_run_and_clean(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # Seed inbox with two valid OFX files, clutter, a hidden dotfile, and a broken OFX.
-    (inbox / "stmt-main.ofx").write_bytes((EXAMPLES / "main.ofx").read_bytes())
+    # Bind checking/card once via main.ofx so future inbox runs auto-bind them.
+    import_file(
+        tmp_path,
+        EXAMPLES / "main.ofx",
+        bindings={"1": "checking", "2": "card"},
+    )
+
+    # Seed inbox with: a known-account file, another entity's unbound file, clutter,
+    # a hidden dotfile, and a broken OFX.
     (inbox / "stmt-prior.ofx").write_bytes((EXAMPLES / "prior.ofx").read_bytes())
+    (inbox / "other-entity.ofx").write_text(
+        _ofx_bank("20260101", "20260201", "", bal_amt="50.00", acct_id="OTHER-9999"),
+        encoding="utf-8",
+    )
     (inbox / "notes.txt").write_text("ignore me", encoding="utf-8")
     (inbox / ".DS_Store").write_bytes(b"\x00")
     (inbox / "broken.ofx").write_text("<OFX>not-valid", encoding="utf-8")
 
-    # Dry-run with --clean mutates nothing.
+    # Dry-run with --clean mutates nothing and shows unbound file as skipped.
     dry = runner.invoke(
         cli, ["import", "--root", str(tmp_path), "--dry-run", "--clean"]
     )
     assert dry.exit_code == 2  # broken.ofx produces a batch error
     assert "Dry run" in dry.output
-    assert "Would import stmt-main.ofx" in dry.output
+    assert "Would import stmt-prior.ofx" in dry.output
+    assert "Skipped other-entity.ofx (unbound section(s))" in dry.output
     assert "Skipped notes.txt" in dry.output
-    assert "would clean" in dry.output
-    assert load_sources(tmp_path) == ()
-    assert (inbox / "stmt-main.ofx").exists()
+    assert len(load_sources(tmp_path)) == 1
+    assert (inbox / "stmt-prior.ofx").exists()
 
-    # Real import with --no-prompt --clean archives valid files (even unbound) and
-    # cleans them, while leaving skipped clutter and errored files untouched.
+    # Non-interactive --clean imports & cleans known accounts, while leaving another
+    # entity's unbound file, clutter, and broken files untouched in inbox/.
     real = runner.invoke(
         cli, ["import", "--root", str(tmp_path), "--no-prompt", "--clean"]
     )
-    assert real.exit_code == 2  # broken.ofx errored, valid files still committed
+    assert real.exit_code == 2
     assert len(load_sources(tmp_path)) == 2
-    assert not (inbox / "stmt-main.ofx").exists()
     assert not (inbox / "stmt-prior.ofx").exists()
+    assert (inbox / "other-entity.ofx").exists()
     assert (inbox / "notes.txt").exists()
     assert (inbox / ".DS_Store").exists()
     assert (inbox / "broken.ofx").exists()
 
-    # Dropping an already-archived file back into inbox and running --clean removes it.
+    # Interactive 'skip' also leaves other-entity.ofx untouched even with --clean,
+    # while an already-archived duplicate is verified and cleaned.
     (inbox / "broken.ofx").unlink()
     (inbox / "dup.ofx").write_bytes((EXAMPLES / "main.ofx").read_bytes())
     again = runner.invoke(
-        cli, ["import", "--root", str(tmp_path), "--no-prompt", "--clean"]
+        cli, ["import", "--root", str(tmp_path), "--clean"], input="skip\n"
     )
     assert again.exit_code == 0
     assert "Already archived: dup.ofx" in again.output
+    assert "Skipped other-entity.ofx (skipped by user)" in again.output
     assert not (inbox / "dup.ofx").exists()
+    assert (inbox / "other-entity.ofx").exists()
     assert (inbox / "notes.txt").exists()
