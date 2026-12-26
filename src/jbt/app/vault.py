@@ -312,6 +312,40 @@ def now_utc_iso() -> str:
     return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_inside_vault(path: Path, vault_dir: Path) -> bool:
+    """Return True when path resolves to the vault directory or an object within it."""
+    try:
+        resolved_vault = vault_dir.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        message = f"cannot resolve path {path}: {exc}"
+        raise VaultError(message) from None
+    return resolved_path == resolved_vault or resolved_path.is_relative_to(
+        resolved_vault
+    )
+
+
+def clean_archived_source(
+    source_path: Path,
+    *,
+    vault_dir: Path,
+    digest: str,
+    dry_run: bool,
+    already_in_vault: bool,
+) -> bool:
+    """Verify vault custody and remove an original inbox file, never a vault blob."""
+    if is_inside_vault(source_path, vault_dir):
+        message = f"refusing to clean vault object {source_path}"
+        raise VaultError(message)
+    if dry_run:
+        if already_in_vault:
+            read_verified_bytes(vault_dir, digest)
+        return True
+    read_verified_bytes(vault_dir, digest)
+    source_path.unlink()
+    return True
+
+
 def _safe_staging_path(staging_resolved: Path, rel_name: str) -> Path:
     rel_path = Path(rel_name)
     if (
@@ -362,17 +396,16 @@ def publish_outputs_atomic(
     root: Path,
     files: Mapping[str, bytes],
     *,
-    symlinks: Mapping[str, Path] | None = None,
-    validate_staging: Callable[[Path], None] | None = None,
+    symlinks: Mapping[str, Path],
+    validate_staging: Callable[[Path], None] | None,
 ) -> Path:
     """Atomically replace out/ with a complete, coherent set of build outputs."""
     out_dir = root / OUT_DIR
     staging = Path(tempfile.mkdtemp(dir=root, prefix=".out-staging-"))
     backup = root / ".out-previous"
-    links = symlinks or {}
     try:
         staging_resolved = staging.resolve()
-        _stage_outputs(staging_resolved, files, links)
+        _stage_outputs(staging_resolved, files, symlinks)
         if validate_staging is not None:
             validate_staging(staging_resolved)
         if backup.exists():

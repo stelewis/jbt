@@ -189,7 +189,7 @@ def _render_event(
     capitalized_postings: set[str],
     used_accounts: set[str],
     used_commodities: set[str],
-    txn_documents: tuple[str, ...] = (),
+    txn_documents: tuple[str, ...],
 ) -> list[str]:
     payee = f" {_quote(event.payee)}" if event.payee else ""
     narration = _quote(event.narration or event.description or "")

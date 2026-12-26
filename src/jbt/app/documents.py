@@ -32,8 +32,8 @@ if TYPE_CHECKING:
     from jbt.model.events import Event
 
 DOCUMENTS_FILENAME = "documents.json"
-DOCUMENTS_OUT_DIR = "documents"
-ENTITY_FOLDER = "_entity"
+_DOCUMENTS_OUT_DIR = "documents"
+_ENTITY_FOLDER = "_entity"
 
 _SLUG_MAX_LEN = 64
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$", re.ASCII)
@@ -74,6 +74,14 @@ class DocumentKind(StrEnum):
     CONTRACT = "contract"
 
 
+class DocumentTargetKind(StrEnum):
+    """Closed vocabulary of supported document attachment target kinds."""
+
+    TRANSACTION = "transaction"
+    ACCOUNT = "account"
+    ENTITY = "entity"
+
+
 @dataclass(frozen=True, slots=True)
 class DocumentPeriod:
     """Inclusive civil date span covered by a periodic document."""
@@ -95,7 +103,7 @@ class DocumentPeriod:
 class DocumentExpected:
     """Guarded transaction facts checked before accepting a document link."""
 
-    date: str
+    when: date
     account: str
     amount: str
     commodity: str
@@ -149,18 +157,17 @@ class StaleDocument:
     reason: str
 
 
-def sanitize_slug(raw: str) -> str:
-    """Normalize free text into a safe lowercase kebab-case slug."""
+def derive_slug(raw: str) -> str | None:
+    """Derive a lowercase kebab-case slug from free text, or None if empty."""
     collapsed = _SLUG_SPLIT_RE.sub("-", raw.lower()).strip("-")
     if len(collapsed) > _SLUG_MAX_LEN:
         collapsed = collapsed[:_SLUG_MAX_LEN].rstrip("-")
     if not collapsed or _SLUG_RE.fullmatch(collapsed) is None:
-        message = f"invalid document slug {raw!r}; expected letters or digits"
-        raise DocumentError(message)
+        return None
     return collapsed
 
 
-def validate_slug(value: str | None, location: str = "slug") -> str | None:
+def validate_slug(value: str | None, *, location: str) -> str | None:
     """Validate an explicit kebab-case slug without silently rewriting it."""
     if value is None:
         return None
@@ -173,8 +180,7 @@ def validate_slug(value: str | None, location: str = "slug") -> str | None:
     return value
 
 
-def sanitize_extension(filename: str) -> str:
-    """Return a validated lowercase file extension or empty string if absent."""
+def _sanitize_extension(filename: str) -> str:
     dot = filename.rfind(".")
     if dot <= 0:
         return ""
@@ -210,7 +216,7 @@ def snapshot_document_expected(event: Event) -> DocumentExpected:
         )
         raise DocumentError(message)
     return DocumentExpected(
-        date=event.when.isoformat(),
+        when=event.when,
         account=position_leg.account.value,
         amount=format_decimal(position_leg.amount),
         commodity=position_leg.commodity.value,
@@ -275,7 +281,7 @@ def _parse_expected(raw: object, location: str) -> DocumentExpected:
         raise DocumentError(message)
     _reject_unknown(raw, _EXPECTED_KEYS, location)
     return DocumentExpected(
-        date=_req_str(raw, "date", location),
+        when=_parse_iso_date(raw.get("date"), f"{location}.date"),
         account=_req_str(raw, "account", location),
         amount=_req_str(raw, "amount", location),
         commodity=_req_str(raw, "commodity", location),
@@ -287,21 +293,23 @@ def _parse_target(raw: object, location: str) -> DocumentTarget:
     if not isinstance(raw, dict):
         message = f"{location}: expected object"
         raise DocumentError(message)
-    kind = _req_str(raw, "type", location)
-    if kind == "transaction":
+    raw_kind = _req_str(raw, "type", location)
+    try:
+        kind = DocumentTargetKind(raw_kind)
+    except ValueError:
+        message = f"{location}.type: unsupported target type {raw_kind!r}"
+        raise DocumentError(message) from None
+    if kind == DocumentTargetKind.TRANSACTION:
         _reject_unknown(raw, _TXN_TARGET_KEYS, location)
         return TransactionTarget(
             txn_id=_req_str(raw, "txn_id", location),
             expected=_parse_expected(raw.get("expected"), f"{location}.expected"),
         )
-    if kind == "account":
+    if kind == DocumentTargetKind.ACCOUNT:
         _reject_unknown(raw, _ACCOUNT_TARGET_KEYS, location)
         return AccountTarget(account=_req_str(raw, "account", location))
-    if kind == "entity":
-        _reject_unknown(raw, _ENTITY_TARGET_KEYS, location)
-        return EntityTarget()
-    message = f"{location}.type: unsupported target type {kind!r}"
-    raise DocumentError(message)
+    _reject_unknown(raw, _ENTITY_TARGET_KEYS, location)
+    return EntityTarget()
 
 
 def _parse_digest(raw: object, location: str) -> str:
@@ -368,7 +376,7 @@ def load_documents(root: Path) -> tuple[DocumentEntry, ...]:
                 kind=kind,
                 when=_parse_iso_date(item.get("date"), f"{loc}.date"),
                 period=_parse_period(item.get("period"), f"{loc}.period"),
-                slug=validate_slug(_opt_str(item, "slug", loc), f"{loc}.slug"),
+                slug=validate_slug(_opt_str(item, "slug", loc), location=f"{loc}.slug"),
                 attached_at=_req_str(item, "attached_at", loc),
                 targets=targets,
             )
@@ -379,10 +387,10 @@ def load_documents(root: Path) -> tuple[DocumentEntry, ...]:
 def _serialize_target(target: DocumentTarget) -> dict[str, object]:
     if isinstance(target, TransactionTarget):
         return {
-            "type": "transaction",
+            "type": DocumentTargetKind.TRANSACTION.value,
             "txn_id": target.txn_id,
             "expected": {
-                "date": target.expected.date,
+                "date": target.expected.when.isoformat(),
                 "account": target.expected.account,
                 "amount": target.expected.amount,
                 "commodity": target.expected.commodity,
@@ -390,8 +398,8 @@ def _serialize_target(target: DocumentTarget) -> dict[str, object]:
             },
         }
     if isinstance(target, AccountTarget):
-        return {"type": "account", "account": target.account}
-    return {"type": "entity"}
+        return {"type": DocumentTargetKind.ACCOUNT.value, "account": target.account}
+    return {"type": DocumentTargetKind.ENTITY.value}
 
 
 def save_documents(root: Path, entries: Sequence[DocumentEntry]) -> None:
@@ -432,13 +440,18 @@ def next_document_id(existing: Sequence[DocumentEntry]) -> str:
 def _guard_mismatches(
     expected: DocumentExpected, actual: DocumentExpected
 ) -> list[str]:
-    diffs: list[str] = []
-    for field in ("date", "account", "amount", "commodity", "description"):
-        exp_val = getattr(expected, field)
-        act_val = getattr(actual, field)
-        if exp_val != act_val:
-            diffs.append(f"{field}: expected {exp_val!r}, got {act_val!r}")
-    return diffs
+    pairs = (
+        ("date", expected.when.isoformat(), actual.when.isoformat()),
+        ("account", expected.account, actual.account),
+        ("amount", expected.amount, actual.amount),
+        ("commodity", expected.commodity, actual.commodity),
+        ("description", expected.description, actual.description),
+    )
+    return [
+        f"{name}: expected {exp_val!r}, got {act_val!r}"
+        for name, exp_val, act_val in pairs
+        if exp_val != act_val
+    ]
 
 
 def _check_transaction_target(
@@ -449,11 +462,7 @@ def _check_transaction_target(
 ) -> StaleDocument | None:
     event = events_by_id.get(target.txn_id)
     if event is None:
-        try:
-            expected_date = date.fromisoformat(target.expected.date)
-        except ValueError:
-            expected_date = None
-        if expected_date is not None and expected_date > as_of:
+        if target.expected.when > as_of:
             return None
         return StaleDocument(
             doc_id=doc_id,
@@ -523,26 +532,13 @@ def validate_documents(
     return tuple(active), tuple(stale)
 
 
-def is_inside_vault(path: Path, vault_dir: Path) -> bool:
-    """Return True when path resolves to the vault directory or an object within it."""
-    try:
-        resolved_vault = vault_dir.resolve()
-        resolved_path = path.resolve()
-    except OSError as exc:
-        message = f"cannot resolve path {path}: {exc}"
-        raise VaultError(message) from None
-    return resolved_path == resolved_vault or resolved_path.is_relative_to(
-        resolved_vault
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class ProjectedDocument:
     """One resolved (document, target) row with its canonical output path."""
 
     doc: DocumentEntry
     target: DocumentTarget
-    target_type: str
+    target_type: DocumentTargetKind
     target_id: str
     projected_path: str
 
@@ -586,10 +582,10 @@ def _claim_projection_path(
     safe_folder = _validate_segment(folder, "folder")
     safe_stem = _validate_segment(stem, "filename")
     candidates = (
-        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}{ext}",
-        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256[:6]}{ext}",
-        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256[:12]}{ext}",
-        f"{DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256}{ext}",
+        f"{_DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}{ext}",
+        f"{_DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256[:6]}{ext}",
+        f"{_DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256[:12]}{ext}",
+        f"{_DOCUMENTS_OUT_DIR}/{safe_folder}/{safe_stem}-{sha256}{ext}",
     )
     for rel_path in candidates:
         existing = claimed.get(rel_path)
@@ -617,12 +613,12 @@ def _document_stem(doc: DocumentEntry) -> str:
     return f"{date_part}_{doc.kind.value}{slug_part}"
 
 
-def _target_coords(target: DocumentTarget) -> tuple[str, str, str]:
+def _target_coords(target: DocumentTarget) -> tuple[str, DocumentTargetKind, str]:
     if isinstance(target, TransactionTarget):
-        return target.expected.account, "transaction", target.txn_id
+        return target.expected.account, DocumentTargetKind.TRANSACTION, target.txn_id
     if isinstance(target, AccountTarget):
-        return target.account, "account", target.account
-    return ENTITY_FOLDER, "entity", "entity"
+        return target.account, DocumentTargetKind.ACCOUNT, target.account
+    return _ENTITY_FOLDER, DocumentTargetKind.ENTITY, DocumentTargetKind.ENTITY.value
 
 
 def plan_document_paths(
@@ -633,13 +629,13 @@ def plan_document_paths(
     claimed: dict[str, str] = {}
     for src in sorted(sources, key=lambda s: (s.reference, s.sha256)):
         folder, stem = _source_folder_and_stem(src)
-        ext = sanitize_extension(src.original_name)
+        ext = _sanitize_extension(src.original_name)
         _claim_projection_path(claimed, folder, stem, ext, src.sha256)
 
     links: list[ProjectedDocument] = []
     for doc in sorted(documents, key=lambda d: (d.when, d.id)):
         stem = _document_stem(doc)
-        ext = sanitize_extension(doc.original_name)
+        ext = _sanitize_extension(doc.original_name)
         for target in doc.targets:
             folder, target_type, target_id = _target_coords(target)
             rel_path = _claim_projection_path(claimed, folder, stem, ext, doc.sha256)

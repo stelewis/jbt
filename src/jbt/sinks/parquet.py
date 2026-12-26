@@ -460,7 +460,7 @@ def _documents_table(result: BuildResult) -> pa.Table:
             "period_start": link.doc.period.start if link.doc.period else None,
             "period_end": link.doc.period.end if link.doc.period else None,
             "slug": link.doc.slug,
-            "target_type": link.target_type,
+            "target_type": link.target_type.value,
             "target_id": link.target_id,
             "projected_path": link.projected_path,
             "original_name": link.doc.original_name,

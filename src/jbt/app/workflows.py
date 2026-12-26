@@ -35,11 +35,10 @@ from jbt.app.documents import (
     DocumentTarget,
     EntityTarget,
     TransactionTarget,
-    is_inside_vault,
+    derive_slug,
     load_documents,
     next_document_id,
     plan_vault_projection,
-    sanitize_slug,
     save_documents,
     snapshot_document_expected,
     validate_slug,
@@ -63,13 +62,13 @@ from jbt.app.vault import (
     SOURCES_FILENAME,
     SourceEntry,
     VaultError,
+    clean_archived_source,
     detect_importer,
     load_sources,
     mask_account_id,
     now_utc_iso,
     project_lock,
     publish_outputs_atomic,
-    read_verified_bytes,
     remembered_bindings,
     resolve_inbox_dir,
     resolve_vault_dir,
@@ -502,18 +501,15 @@ def _clean_if_requested(
 ) -> bool:
     if not ctx.clean:
         return False
-    if is_inside_vault(source_path, ctx.config.vault_dir):
-        message = f"refusing to clean vault object {source_path}"
-        raise VaultError(message)
-    if ctx.dry_run:
-        if already_in_vault:
-            read_verified_bytes(ctx.config.vault_dir, digest)
-        return True
-    if not any(entry.sha256 == digest for entry in entries):
+    if not ctx.dry_run and not any(entry.sha256 == digest for entry in entries):
         return False
-    read_verified_bytes(ctx.config.vault_dir, digest)
-    source_path.unlink()
-    return True
+    return clean_archived_source(
+        source_path,
+        vault_dir=ctx.config.vault_dir,
+        digest=digest,
+        dry_run=ctx.dry_run,
+        already_in_vault=already_in_vault,
+    )
 
 
 def _process_existing_candidate(
@@ -850,7 +846,6 @@ class AttachResult:
     entry: DocumentEntry
     already_attached: bool
     cleaned: bool
-    dry_run: bool
 
 
 def _resolve_attach_targets(
@@ -906,37 +901,14 @@ def _resolve_attach_slug(
     single_event: Event | None,
 ) -> str | None:
     if slug is not None:
-        return validate_slug(slug, "slug")
+        return validate_slug(slug, location="slug")
     if single_event is not None:
         candidate = (
             single_event.payee or single_event.narration or single_event.description
         )
         if candidate:
-            try:
-                return sanitize_slug(candidate)
-            except DocumentError:
-                return None
+            return derive_slug(candidate)
     return None
-
-
-def _clean_attached_source(
-    source_path: Path,
-    *,
-    vault_dir: Path,
-    digest: str,
-    dry_run: bool,
-    already_in_vault: bool,
-) -> bool:
-    if is_inside_vault(source_path, vault_dir):
-        message = f"refusing to clean vault object {source_path}"
-        raise VaultError(message)
-    if dry_run:
-        if already_in_vault:
-            read_verified_bytes(vault_dir, digest)
-        return True
-    read_verified_bytes(vault_dir, digest)
-    source_path.unlink()
-    return True
 
 
 def attach_document(
@@ -985,7 +957,7 @@ def attach_document(
                 and item.targets == targets
             ):
                 cleaned = (
-                    _clean_attached_source(
+                    clean_archived_source(
                         source_path,
                         vault_dir=config.vault_dir,
                         digest=digest,
@@ -999,7 +971,6 @@ def attach_document(
                     entry=item,
                     already_attached=True,
                     cleaned=cleaned,
-                    dry_run=request.dry_run,
                 )
 
         entry = DocumentEntry(
@@ -1017,7 +988,7 @@ def attach_document(
             store_bytes(config.vault_dir, data)
             save_documents(root, (*existing, entry))
         cleaned = (
-            _clean_attached_source(
+            clean_archived_source(
                 source_path,
                 vault_dir=config.vault_dir,
                 digest=digest,
@@ -1031,7 +1002,6 @@ def attach_document(
             entry=entry,
             already_attached=False,
             cleaned=cleaned,
-            dry_run=request.dry_run,
         )
 
     if request.dry_run:

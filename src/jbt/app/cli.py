@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from jbt.app.corrections import SplitItem
+    from jbt.app.documents import DocumentKind, DocumentPeriod
     from jbt.app.workflows import BindAction, ImportItem
 
 _CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
@@ -579,7 +580,7 @@ def cmd_add(  # noqa: PLR0913, PLR0917
     click.echo(f"Added manual transaction {item.id} to manual.toml")
 
 
-def _parse_period_arg(raw: str | None) -> object:
+def _parse_period_arg(raw: str | None) -> DocumentPeriod | None:
     if raw is None:
         return None
     from jbt.app.documents import DocumentError, DocumentPeriod  # noqa: PLC0415
@@ -597,6 +598,35 @@ def _parse_period_arg(raw: str | None) -> object:
     return DocumentPeriod(start=start, end=end)
 
 
+class _DocumentKindParam(click.ParamType):
+    name = "KIND"
+
+    def convert(
+        self,
+        value: object,
+        param: click.Parameter | None,
+        ctx: click.Context | None,
+    ) -> object:
+        from jbt.app.documents import DocumentKind  # noqa: PLC0415
+
+        if isinstance(value, DocumentKind):
+            return value
+        if isinstance(value, str):
+            try:
+                return DocumentKind(value.lower())
+            except ValueError:
+                pass
+        allowed = ", ".join(k.value for k in DocumentKind)
+        return self.fail(
+            f"invalid document kind {value!r}; expected one of: {allowed}",
+            param,
+            ctx,
+        )
+
+
+DOCUMENT_KIND = _DocumentKindParam()
+
+
 @cli.command("attach")
 @click.argument("file_path", type=click.Path(path_type=Path))
 @click.option(
@@ -608,12 +638,11 @@ def _parse_period_arg(raw: str | None) -> object:
 )
 @click.option(
     "--kind",
-    type=click.Choice(
-        ["statement", "receipt", "invoice", "tax", "notice", "contract"],
-        case_sensitive=False,
-    ),
+    type=DOCUMENT_KIND,
     required=True,
-    help="Supporting document kind.",
+    help=(
+        "Supporting document kind (statement, receipt, invoice, tax, notice, contract)."
+    ),
 )
 @click.option(
     "--txn",
@@ -665,7 +694,7 @@ def _parse_period_arg(raw: str | None) -> object:
 def cmd_attach(  # noqa: PLR0913, PLR0917
     file_path: Path,
     root: Path,
-    kind: str,
+    kind: DocumentKind,
     txn_ids: tuple[str, ...],
     accounts: tuple[str, ...],
     when: date | None,
@@ -678,22 +707,19 @@ def cmd_attach(  # noqa: PLR0913, PLR0917
     clean: bool,
 ) -> None:
     """Archive a supporting document and link it to a financial target."""
-    from jbt.app.documents import DocumentKind, DocumentPeriod  # noqa: PLC0415
     from jbt.app.workflows import AttachRequest, attach_document  # noqa: PLC0415
 
     try:
-        parsed_period = _parse_period_arg(period_raw)
-        period = parsed_period if isinstance(parsed_period, DocumentPeriod) else None
         result = attach_document(
             root,
             file_path,
             AttachRequest(
-                kind=DocumentKind(kind.lower()),
+                kind=kind,
                 txn_ids=txn_ids,
                 accounts=accounts,
                 entity=attach_entity,
                 when=when,
-                period=period,
+                period=_parse_period_arg(period_raw),
                 slug=slug,
                 as_of=as_of,
                 dry_run=dry_run,
