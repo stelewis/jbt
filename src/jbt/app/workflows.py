@@ -26,6 +26,23 @@ from jbt.app.corrections import (
     snapshot_expected,
     validate_splits,
 )
+from jbt.app.documents import (
+    AccountTarget,
+    DocumentEntry,
+    DocumentError,
+    DocumentKind,
+    DocumentPeriod,
+    DocumentTarget,
+    EntityTarget,
+    TransactionTarget,
+    is_inside_vault,
+    load_documents,
+    next_document_id,
+    sanitize_slug,
+    save_documents,
+    snapshot_document_expected,
+    validate_slug,
+)
 from jbt.app.extract import extract_bytes, resolve_importer
 from jbt.app.manual import (
     ManualTransaction,
@@ -484,6 +501,9 @@ def _clean_if_requested(
 ) -> bool:
     if not ctx.clean:
         return False
+    if is_inside_vault(source_path, ctx.config.vault_dir):
+        message = f"refusing to clean vault object {source_path}"
+        raise VaultError(message)
     if ctx.dry_run:
         if already_in_vault:
             read_verified_bytes(ctx.config.vault_dir, digest)
@@ -804,6 +824,219 @@ def add_manual_transaction(
         build_manual_event(config, resolved)
         append_manual_transaction(root, resolved)
         return resolved
+
+
+@dataclass(frozen=True, slots=True)
+class AttachRequest:
+    """Parameters for archiving and linking one supporting document."""
+
+    kind: DocumentKind
+    txn_ids: tuple[str, ...] = ()
+    accounts: tuple[str, ...] = ()
+    entity: bool = False
+    when: date | None = None
+    period: DocumentPeriod | None = None
+    slug: str | None = None
+    as_of: date | None = None
+    dry_run: bool = False
+    clean: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AttachResult:
+    """Outcome of attaching a supporting document to the vault."""
+
+    entry: DocumentEntry
+    already_attached: bool
+    cleaned: bool
+    dry_run: bool
+
+
+def _resolve_attach_targets(
+    root: Path,
+    config: ProjectConfig,
+    *,
+    txn_ids: Sequence[str],
+    accounts: Sequence[str],
+    entity: bool,
+    as_of: date | None,
+) -> tuple[tuple[DocumentTarget, ...], Event | None]:
+    known_accounts = config.account_map()
+    targets: list[DocumentTarget] = []
+    single_event: Event | None = None
+
+    if txn_ids:
+        build_res = run_build(root, as_of=as_of)
+        resolved_events: list[Event] = []
+        for raw_id in txn_ids:
+            event = find_event(build_res, raw_id)
+            targets.append(
+                TransactionTarget(
+                    txn_id=event.identity.value,
+                    expected=snapshot_document_expected(event),
+                )
+            )
+            resolved_events.append(event)
+        if len(resolved_events) == 1 and not accounts and not entity:
+            single_event = resolved_events[0]
+
+    for acc_key in accounts:
+        if acc_key not in known_accounts:
+            declared = ", ".join(sorted(known_accounts))
+            message = f"unknown account {acc_key!r}; declared accounts: {declared}"
+            raise ConfigError(message)
+        targets.append(AccountTarget(account=acc_key))
+
+    if entity:
+        targets.append(EntityTarget())
+
+    if not targets:
+        message = "specify at least one target (--txn, --account, or --entity)"
+        raise DocumentError(message)
+    if len(set(targets)) != len(targets):
+        message = "duplicate attachment target specified"
+        raise DocumentError(message)
+    return tuple(targets), single_event
+
+
+def _resolve_attach_slug(
+    slug: str | None,
+    *,
+    single_event: Event | None,
+) -> str | None:
+    if slug is not None:
+        return validate_slug(slug, "slug")
+    if single_event is not None:
+        candidate = (
+            single_event.payee or single_event.narration or single_event.description
+        )
+        if candidate:
+            try:
+                return sanitize_slug(candidate)
+            except DocumentError:
+                return None
+    return None
+
+
+def _clean_attached_source(
+    source_path: Path,
+    *,
+    vault_dir: Path,
+    digest: str,
+    dry_run: bool,
+    already_in_vault: bool,
+) -> bool:
+    if is_inside_vault(source_path, vault_dir):
+        message = f"refusing to clean vault object {source_path}"
+        raise VaultError(message)
+    if dry_run:
+        if already_in_vault:
+            read_verified_bytes(vault_dir, digest)
+        return True
+    read_verified_bytes(vault_dir, digest)
+    source_path.unlink()
+    return True
+
+
+def attach_document(
+    root: Path,
+    source_path: Path,
+    request: AttachRequest,
+) -> AttachResult:
+    """Archive a supporting document in vault/ and record its targets."""
+    if not source_path.is_file():
+        message = f"document path is not a regular file: {source_path}"
+        raise VaultError(message)
+    config = load_config(root)
+    data = source_path.read_bytes()
+    digest = sha256_bytes(data)
+
+    def _run() -> AttachResult:
+        targets, single_event = _resolve_attach_targets(
+            root,
+            config,
+            txn_ids=request.txn_ids,
+            accounts=request.accounts,
+            entity=request.entity,
+            as_of=request.as_of,
+        )
+        resolved_date = request.when
+        if resolved_date is None and request.period is not None:
+            resolved_date = request.period.end
+        if resolved_date is None and single_event is not None:
+            resolved_date = single_event.when
+        if resolved_date is None:
+            message = (
+                "specify --date (or --period) when attaching to accounts, "
+                "entity, or multiple targets"
+            )
+            raise DocumentError(message)
+
+        resolved_slug = _resolve_attach_slug(request.slug, single_event=single_event)
+        existing = load_documents(root)
+        for item in existing:
+            if (
+                item.sha256 == digest
+                and item.kind == request.kind
+                and item.when == resolved_date
+                and item.period == request.period
+                and item.slug == resolved_slug
+                and item.targets == targets
+            ):
+                cleaned = (
+                    _clean_attached_source(
+                        source_path,
+                        vault_dir=config.vault_dir,
+                        digest=digest,
+                        dry_run=request.dry_run,
+                        already_in_vault=True,
+                    )
+                    if request.clean
+                    else False
+                )
+                return AttachResult(
+                    entry=item,
+                    already_attached=True,
+                    cleaned=cleaned,
+                    dry_run=request.dry_run,
+                )
+
+        entry = DocumentEntry(
+            id=next_document_id(existing),
+            sha256=digest,
+            original_name=source_path.name,
+            kind=request.kind,
+            when=resolved_date,
+            period=request.period,
+            slug=resolved_slug,
+            attached_at=now_utc_iso(),
+            targets=targets,
+        )
+        if not request.dry_run:
+            store_bytes(config.vault_dir, data)
+            save_documents(root, (*existing, entry))
+        cleaned = (
+            _clean_attached_source(
+                source_path,
+                vault_dir=config.vault_dir,
+                digest=digest,
+                dry_run=request.dry_run,
+                already_in_vault=False,
+            )
+            if request.clean
+            else False
+        )
+        return AttachResult(
+            entry=entry,
+            already_attached=False,
+            cleaned=cleaned,
+            dry_run=request.dry_run,
+        )
+
+    if request.dry_run:
+        return _run()
+    with project_lock(root):
+        return _run()
 
 
 def publish_build(

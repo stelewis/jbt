@@ -156,7 +156,8 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
         f"Uncategorized: {len(result.uncategorized)}  |  "
         f"Blocked: {len(result.blocked)}  |  "
         f"Stale fixes: {len(result.stale_corrections)}  |  "
-        f"Stale transfers: {len(result.stale_transfers)}"
+        f"Stale transfers: {len(result.stale_transfers)}  |  "
+        f"Stale docs: {len(result.stale_documents)}"
     )
     _append_sections(
         lines,
@@ -173,6 +174,13 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
                 [
                     f"  {stale.transfer_id}: {stale.reason}"
                     for stale in result.stale_transfers
+                ],
+            ),
+            (
+                "Stale documents:",
+                [
+                    f"  {stale.doc_id} ({stale.target}): {stale.reason}"
+                    for stale in result.stale_documents
                 ],
             ),
             (
@@ -283,6 +291,13 @@ def format_review(result: BuildResult) -> str:
                 [
                     f"  {stale.transfer_id}  {stale.reason}"
                     for stale in result.stale_transfers
+                ],
+            ),
+            (
+                "Stale documents:",
+                [
+                    f"  {stale.doc_id}  {stale.target}  {stale.reason}"
+                    for stale in result.stale_documents
                 ],
             ),
             (
@@ -550,6 +565,10 @@ def build_json(result: BuildResult) -> dict[str, object]:
         "stale_transfers": [
             {"id": s.transfer_id, "reason": s.reason} for s in result.stale_transfers
         ],
+        "stale_documents": [
+            {"id": s.doc_id, "target": s.target, "reason": s.reason}
+            for s in result.stale_documents
+        ],
         "unsupported": _serialize_unsupported(result.unsupported),
         "unbound_sections": _serialize_unbound(result.unbound_sections),
         "coverage": [
@@ -567,6 +586,7 @@ def review_json(result: BuildResult) -> dict[str, object]:
         "blocked": [d.identity.value for d in result.blocked],
         "stale_corrections": [s.correction_id for s in result.stale_corrections],
         "stale_transfers": [s.transfer_id for s in result.stale_transfers],
+        "stale_documents": [s.doc_id for s in result.stale_documents],
         "unsupported": _serialize_unsupported(result.unsupported),
         "unbound_sections": _serialize_unbound(result.unbound_sections),
         "source_check_failures": [

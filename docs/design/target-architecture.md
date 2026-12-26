@@ -104,7 +104,7 @@ Authoritative storage consists of whole-file immutable objects in `vault/<sha256
 
 Every build reads every referenced vault object locally and verifies its SHA-256 digest before extraction; a digest-shaped filename proves neither integrity nor origin. Tooling never garbage-collects irreplaceable inputs, and missing or corrupt objects fail the build explicitly rather than silently disappearing from the source inventory.
 
-Unbound evidence such as receipts and policy documents can be archived without producing transactions; a typed evidence link associates it with records it supports.
+Supporting documents such as receipts, invoices, tax certificates, and policy documents can be archived without producing transactions; each must carry a typed attachment linking it to the transaction, account, or entity it substantiates.
 
 ## Extraction contract
 

@@ -22,6 +22,12 @@ from jbt.app.corrections import (
     apply_corrections,
     load_corrections,
 )
+from jbt.app.documents import (
+    DocumentEntry,
+    StaleDocument,
+    load_documents,
+    validate_documents,
+)
 from jbt.app.extract import (
     ExtractedSource,
     ObservedBalance,
@@ -116,6 +122,7 @@ class BuildResult:
     as_of: date
     as_of_explicit: bool
     sources: tuple[SourceEntry, ...]
+    documents: tuple[DocumentEntry, ...]
     book: Book
     balances: tuple[ObservedBalance, ...]
     prices: tuple[ObservedPrice, ...]
@@ -125,6 +132,7 @@ class BuildResult:
     blocked: tuple[Determination, ...]
     stale_corrections: tuple[StaleCorrection, ...]
     stale_transfers: tuple[StaleTransfer, ...]
+    stale_documents: tuple[StaleDocument, ...]
     unsupported: tuple[UnsupportedItem, ...]
     coverage: tuple[CoverageOutcome, ...]
     lifecycle_violations: tuple[LifecycleViolation, ...]
@@ -151,6 +159,7 @@ class BuildResult:
             or self.blocked
             or self.stale_corrections
             or self.stale_transfers
+            or self.stale_documents
             or self.unsupported
             or self.unbound_sections
         )
@@ -746,6 +755,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     config = load_config(root)
     rules = load_rules(root, config.entity)
     sources = load_sources(root)
+    documents = load_documents(root)
     corrections = load_corrections(root)
     transfers = load_transfers(root)
     authored_manual = manual_events(config, load_manual_transactions(root))
@@ -762,6 +772,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
             *(m.when for m in collected.movements),
             *(o.when for o in authored_all),
             *(b.when for b in collected.balances),
+            *(d.when for d in documents),
         ]
         horizon = max(all_dates) if all_dates else datetime.now(tz=UTC).date()
 
@@ -805,6 +816,9 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     booked = book(book_inputs, transferred)
 
     events = booked.resolution.events
+    active_documents, stale_documents = validate_documents(
+        config, documents, events, as_of=horizon
+    )
     source_checks = _evaluate_source_checks(
         collected.source_intervals, collected.source_points, horizon
     )
@@ -828,6 +842,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
         as_of=horizon,
         as_of_explicit=as_of is not None,
         sources=sources,
+        documents=active_documents,
         book=booked,
         balances=collected.balances,
         prices=collected.prices,
@@ -837,6 +852,7 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
         blocked=blocked,
         stale_corrections=stale,
         stale_transfers=stale_transfers,
+        stale_documents=stale_documents,
         unsupported=collected.unsupported,
         coverage=coverage,
         lifecycle_violations=lifecycle_violations,

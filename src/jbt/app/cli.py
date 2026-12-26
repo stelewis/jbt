@@ -23,12 +23,14 @@ _AS_OF_HELP = "Reporting date (defaults to latest observed date)."
 def _cli_errors() -> tuple[type[Exception], ...]:
     from jbt.app.config import ConfigError  # noqa: PLC0415
     from jbt.app.corrections import CorrectionError  # noqa: PLC0415
+    from jbt.app.documents import DocumentError  # noqa: PLC0415
     from jbt.app.transfers import TransferError  # noqa: PLC0415
     from jbt.app.vault import VaultError  # noqa: PLC0415
 
     return (
         ConfigError,
         CorrectionError,
+        DocumentError,
         TransferError,
         VaultError,
         ValueError,
@@ -575,6 +577,153 @@ def cmd_add(  # noqa: PLR0913, PLR0917
     except _cli_errors() as exc:
         _fail(exc)
     click.echo(f"Added manual transaction {item.id} to manual.toml")
+
+
+def _parse_period_arg(raw: str | None) -> object:
+    if raw is None:
+        return None
+    from jbt.app.documents import DocumentError, DocumentPeriod  # noqa: PLC0415
+
+    if ".." not in raw:
+        message = f"invalid period {raw!r}; expected YYYY-MM-DD..YYYY-MM-DD"
+        raise DocumentError(message)
+    start_str, end_str = raw.split("..", 1)
+    try:
+        start = date.fromisoformat(start_str.strip())
+        end = date.fromisoformat(end_str.strip())
+    except ValueError:
+        message = f"invalid period {raw!r}; expected YYYY-MM-DD..YYYY-MM-DD"
+        raise DocumentError(message) from None
+    return DocumentPeriod(start=start, end=end)
+
+
+@cli.command("attach")
+@click.argument("file_path", type=click.Path(path_type=Path))
+@click.option(
+    "--root",
+    type=click.Path(path_type=Path),
+    default=Path(),
+    show_default=True,
+    help="Workspace directory.",
+)
+@click.option(
+    "--kind",
+    type=click.Choice(
+        ["statement", "receipt", "invoice", "tax", "notice", "contract"],
+        case_sensitive=False,
+    ),
+    required=True,
+    help="Supporting document kind.",
+)
+@click.option(
+    "--txn",
+    "txn_ids",
+    multiple=True,
+    help="Transaction ID or suffix to substantiate (repeatable).",
+)
+@click.option(
+    "--account",
+    "accounts",
+    multiple=True,
+    help="Account key from jbt.toml to substantiate (repeatable).",
+)
+@click.option(
+    "--entity",
+    "attach_entity",
+    is_flag=True,
+    help="Attach to the workspace entity as a whole.",
+)
+@click.option(
+    "--date",
+    "when",
+    type=ISO_DATE,
+    default=None,
+    help="Document date (inferred for single --txn or from --period end).",
+)
+@click.option(
+    "--period",
+    "period_raw",
+    default=None,
+    help="Inclusive period as YYYY-MM-DD..YYYY-MM-DD.",
+)
+@click.option(
+    "--slug",
+    default=None,
+    help="Lowercase kebab-case label (inferred from payee/narration for single --txn).",
+)
+@click.option("--as-of", type=ISO_DATE, default=None, help=_AS_OF_HELP)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Preview attachment and cleanup without modifying anything.",
+)
+@click.option(
+    "--clean",
+    is_flag=True,
+    help="Remove original file after verifying archive custody in vault/.",
+)
+def cmd_attach(  # noqa: PLR0913, PLR0917
+    file_path: Path,
+    root: Path,
+    kind: str,
+    txn_ids: tuple[str, ...],
+    accounts: tuple[str, ...],
+    when: date | None,
+    period_raw: str | None,
+    slug: str | None,
+    as_of: date | None,
+    *,
+    attach_entity: bool,
+    dry_run: bool,
+    clean: bool,
+) -> None:
+    """Archive a supporting document and link it to a financial target."""
+    from jbt.app.documents import DocumentKind, DocumentPeriod  # noqa: PLC0415
+    from jbt.app.workflows import AttachRequest, attach_document  # noqa: PLC0415
+
+    try:
+        parsed_period = _parse_period_arg(period_raw)
+        period = parsed_period if isinstance(parsed_period, DocumentPeriod) else None
+        result = attach_document(
+            root,
+            file_path,
+            AttachRequest(
+                kind=DocumentKind(kind.lower()),
+                txn_ids=txn_ids,
+                accounts=accounts,
+                entity=attach_entity,
+                when=when,
+                period=period,
+                slug=slug,
+                as_of=as_of,
+                dry_run=dry_run,
+                clean=clean,
+            ),
+        )
+    except _cli_errors() as exc:
+        _fail(exc)
+
+    clean_tag = (
+        " [would clean]"
+        if result.cleaned and dry_run
+        else " [cleaned]"
+        if result.cleaned
+        else ""
+    )
+    entry = result.entry
+    if result.already_attached:
+        click.echo(
+            f"Already attached: {file_path.name} as {entry.id} "
+            f"(sha256={entry.sha256[:12]}){clean_tag}"
+        )
+        return
+    verb = "Would attach" if dry_run else "Attached"
+    slug_part = f"_{entry.slug}" if entry.slug else ""
+    click.echo(
+        f"{verb} {file_path.name} as {entry.id} "
+        f"({entry.when.isoformat()}_{entry.kind.value}{slug_part}, "
+        f"sha256={entry.sha256[:12]}){clean_tag}"
+    )
 
 
 @cli.command(
