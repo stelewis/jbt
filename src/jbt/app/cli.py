@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from jbt.app.corrections import SplitItem
-    from jbt.app.workflows import BindAction
+    from jbt.app.workflows import BindAction, ImportItem
 
 _CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 _AS_OF_HELP = "Reporting date (defaults to latest observed date)."
@@ -168,41 +168,91 @@ def cmd_init(root: Path, entity: str, vault: str | None, inbox: str | None) -> N
     click.echo(f"Initialized jbt workspace in {root}")
 
 
-def _echo_import_item(item: object, *, dry_run: bool) -> None:
-    from jbt.app.workflows import ImportItemResult, ImportOutcomeKind  # noqa: PLC0415
-
-    if not isinstance(item, ImportItemResult):
-        return
-    clean_tag = (
-        " [would clean]"
-        if item.cleaned and dry_run
-        else " [cleaned]"
-        if item.cleaned
-        else ""
+def _echo_import_item(item: ImportItem, *, dry_run: bool) -> None:
+    from jbt.app.workflows import (  # noqa: PLC0415
+        ArchivedItem,
+        ArchiveStatus,
+        ImportErrorItem,
+        SkippedItem,
     )
-    if item.kind == ImportOutcomeKind.IMPORTED and item.entry is not None:
-        verb = "Would import" if dry_run else "Imported"
-        click.echo(
-            f"{verb} {item.path.name} as {item.entry.reference!r} "
-            f"({item.entry.importer}, sha256={item.entry.sha256[:12]}){clean_tag}"
-        )
-        for line in item.notes:
-            click.echo(line)
-    elif item.kind == ImportOutcomeKind.REBOUND and item.entry is not None:
-        verb = "Would update bindings for" if dry_run else "Updated bindings for"
-        click.echo(f"{verb} {item.path.name} as {item.entry.reference!r}{clean_tag}")
-        for line in item.notes:
-            click.echo(line)
-    elif item.kind == ImportOutcomeKind.ALREADY_ARCHIVED and item.entry is not None:
-        click.echo(
-            f"Already archived: {item.path.name} ({item.entry.reference!r}){clean_tag}"
-        )
-    elif item.kind == ImportOutcomeKind.SKIPPED:
-        click.echo(f"Skipped {item.path.name} ({item.reason})")
-        for line in item.notes:
-            click.echo(line)
-    elif item.kind == ImportOutcomeKind.ERROR:
-        click.secho(f"Error {item.path.name}: {item.reason}", fg="red", err=True)
+
+    match item:
+        case ArchivedItem(
+            path=path, status=status, entry=entry, notes=notes, cleaned=cleaned
+        ):
+            clean_tag = (
+                " [would clean]"
+                if cleaned and dry_run
+                else " [cleaned]"
+                if cleaned
+                else ""
+            )
+            if status == ArchiveStatus.IMPORTED:
+                verb = "Would import" if dry_run else "Imported"
+                click.echo(
+                    f"{verb} {path.name} as {entry.reference!r} "
+                    f"({entry.importer}, sha256={entry.sha256[:12]}){clean_tag}"
+                )
+                for line in notes:
+                    click.echo(line)
+            elif status == ArchiveStatus.REBOUND:
+                verb = (
+                    "Would update bindings for" if dry_run else "Updated bindings for"
+                )
+                click.echo(f"{verb} {path.name} as {entry.reference!r}{clean_tag}")
+                for line in notes:
+                    click.echo(line)
+            else:
+                click.echo(
+                    f"Already archived: {path.name} ({entry.reference!r}){clean_tag}"
+                )
+        case SkippedItem(path=path, reason=reason, notes=notes):
+            click.echo(f"Skipped {path.name} ({reason})")
+            for line in notes:
+                click.echo(line)
+        case ImportErrorItem(path=path, reason=reason):
+            click.secho(f"Error {path.name}: {reason}", fg="red", err=True)
+
+
+def _echo_import_summary(
+    items: Sequence[ImportItem], *, dry_run: bool, clean: bool
+) -> None:
+    from jbt.app.workflows import (  # noqa: PLC0415
+        ArchivedItem,
+        ArchiveStatus,
+        ImportErrorItem,
+        SkippedItem,
+    )
+
+    imported = rebound = archived = skipped = errors = cleaned_count = 0
+    for item in items:
+        match item:
+            case ArchivedItem(status=status, cleaned=cleaned):
+                cleaned_count += int(cleaned)
+                if status == ArchiveStatus.IMPORTED:
+                    imported += 1
+                elif status == ArchiveStatus.REBOUND:
+                    rebound += 1
+                else:
+                    archived += 1
+            case SkippedItem():
+                skipped += 1
+            case ImportErrorItem():
+                errors += 1
+
+    summary_parts = [
+        f"{imported} imported",
+        f"{rebound} rebound" if rebound else None,
+        f"{archived} already archived",
+        f"{skipped} skipped" if skipped else None,
+        f"{errors} error(s)" if errors else None,
+        f"{cleaned_count} {'would be cleaned' if dry_run else 'cleaned'}"
+        if clean
+        else None,
+    ]
+    click.echo(
+        "Summary: " + ", ".join(part for part in summary_parts if part is not None)
+    )
 
 
 @cli.command("import")
@@ -254,7 +304,7 @@ def cmd_import(
     clean: bool,
 ) -> None:
     """Archive and import source files, directories, or the configured inbox."""
-    from jbt.app.workflows import ImportOutcomeKind, import_paths  # noqa: PLC0415
+    from jbt.app.workflows import import_paths  # noqa: PLC0415
 
     try:
         explicit = _parse_bind_args(bind_args)
@@ -279,33 +329,11 @@ def cmd_import(
         click.echo(f"No files found in {target}.")
         return
 
-    counts = dict.fromkeys(ImportOutcomeKind, 0)
-    cleaned_count = 0
     for item in batch.items:
-        counts[item.kind] += 1
-        cleaned_count += int(item.cleaned)
         _echo_import_item(item, dry_run=dry_run)
 
     if len(batch.items) > 1 or batch.source_label is not None or dry_run:
-        summary_parts = [
-            f"{counts[ImportOutcomeKind.IMPORTED]} imported",
-            f"{counts[ImportOutcomeKind.REBOUND]} rebound"
-            if counts[ImportOutcomeKind.REBOUND]
-            else None,
-            f"{counts[ImportOutcomeKind.ALREADY_ARCHIVED]} already archived",
-            f"{counts[ImportOutcomeKind.SKIPPED]} skipped"
-            if counts[ImportOutcomeKind.SKIPPED]
-            else None,
-            f"{counts[ImportOutcomeKind.ERROR]} error(s)"
-            if counts[ImportOutcomeKind.ERROR]
-            else None,
-            f"{cleaned_count} {'would be cleaned' if dry_run else 'cleaned'}"
-            if clean
-            else None,
-        ]
-        click.echo(
-            "Summary: " + ", ".join(part for part in summary_parts if part is not None)
-        )
+        _echo_import_summary(batch.items, dry_run=dry_run, clean=clean)
     if batch.has_errors:
         raise SystemExit(2)
 

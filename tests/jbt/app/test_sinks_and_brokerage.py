@@ -12,7 +12,7 @@ from beancount import loader
 from jbt.app.build import run_build
 from jbt.app.config import ConfigError, load_config
 from jbt.app.reconcile import ReconciliationStatus
-from jbt.app.workflows import import_file, init_project, publish_build
+from jbt.app.workflows import ArchivedItem, import_paths, init_project, publish_build
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
@@ -68,12 +68,11 @@ def test_checking_card_beancount_and_duckdb_tables(tmp_path: Path) -> None:
         'set = { category = "expenses" }\n',
         encoding="utf-8",
     )
-    import_file(
+    import_paths(
         tmp_path,
-        CHECKING_EXAMPLES / "main.ofx",
+        (CHECKING_EXAMPLES / "main.ofx", CHECKING_EXAMPLES / "prior.ofx"),
         bindings={"1": "checking", "2": "card"},
     )
-    import_file(tmp_path, CHECKING_EXAMPLES / "prior.ofx")
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert result.ok
@@ -159,15 +158,17 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     init_project(tmp_path)
     _write_ibkr_config(tmp_path, inventory="individual")
 
-    import_file(
+    batch = import_paths(
         tmp_path,
-        BROKERAGE_EXAMPLES / "flex-opening.xml",
+        (
+            BROKERAGE_EXAMPLES / "flex-opening.xml",
+            BROKERAGE_EXAMPLES / "flex-activity.xml",
+        ),
         bindings={"1": "ibkr"},
     )
-    activity_entry, _ = import_file(
-        tmp_path,
-        BROKERAGE_EXAMPLES / "flex-activity.xml",
-    )
+    activity_item = batch.items[1]
+    assert isinstance(activity_item, ArchivedItem)
+    activity_entry = activity_item.entry
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert result.ok
@@ -227,14 +228,13 @@ def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> 
     init_project(tmp_path)
     _write_ibkr_config(tmp_path, inventory="pooled")
 
-    import_file(
+    import_paths(
         tmp_path,
-        BROKERAGE_EXAMPLES / "flex-opening.xml",
+        (
+            BROKERAGE_EXAMPLES / "flex-opening.xml",
+            BROKERAGE_EXAMPLES / "flex-activity.xml",
+        ),
         bindings={"1": "ibkr"},
-    )
-    import_file(
-        tmp_path,
-        BROKERAGE_EXAMPLES / "flex-activity.xml",
     )
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
@@ -287,19 +287,21 @@ def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
         encoding="utf-8",
     )
 
-    f_entry, _ = import_file(
+    f_item = import_paths(
         tmp_path,
-        BROKERAGE_EXAMPLES / "fidelity-history.csv",
+        (BROKERAGE_EXAMPLES / "fidelity-history.csv",),
         bindings={"1": "fidelity"},
-    )
-    assert f_entry.importer == "fidelity-history"
+    ).items[0]
+    assert isinstance(f_item, ArchivedItem)
+    assert f_item.entry.importer == "fidelity-history"
 
-    v_entry, _ = import_file(
+    v_item = import_paths(
         tmp_path,
-        BROKERAGE_EXAMPLES / "vanguard-history.csv",
+        (BROKERAGE_EXAMPLES / "vanguard-history.csv",),
         bindings={"1": "vanguard"},
-    )
-    assert v_entry.importer == "vanguard-history"
+    ).items[0]
+    assert isinstance(v_item, ArchivedItem)
+    assert v_item.entry.importer == "vanguard-history"
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert format_decimal(result.account_totals["vanguard", "exmp"]) == "3.5"
@@ -311,14 +313,13 @@ def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
 def test_disposals_parquet_preserves_null_for_unknown_basis(tmp_path: Path) -> None:
     init_project(tmp_path)
     _write_ibkr_config(tmp_path, inventory="individual")
-    import_file(
+    import_paths(
         tmp_path,
-        BROKERAGE_EXAMPLES / "flex-opening.xml",
+        (
+            BROKERAGE_EXAMPLES / "flex-opening.xml",
+            BROKERAGE_EXAMPLES / "flex-activity.xml",
+        ),
         bindings={"1": "ibkr"},
-    )
-    import_file(
-        tmp_path,
-        BROKERAGE_EXAMPLES / "flex-activity.xml",
     )
 
     result = run_build(tmp_path, as_of=date(2026, 1, 31))

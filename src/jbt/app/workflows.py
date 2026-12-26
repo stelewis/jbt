@@ -89,40 +89,57 @@ class BindAction(StrEnum):
 type BindPrompter = Callable[[int, str, str, tuple[str, ...]], str | BindAction]
 
 
-class ImportOutcomeKind(StrEnum):
-    """Per-file outcome reported by a batch or single-file import."""
+class ArchiveStatus(StrEnum):
+    """How an archived candidate was recorded in the vault manifest."""
 
     IMPORTED = "imported"
     REBOUND = "rebound"
     ALREADY_ARCHIVED = "already_archived"
-    SKIPPED = "skipped"
-    ERROR = "error"
 
 
 @dataclass(frozen=True, slots=True)
-class ImportItemResult:
-    """Result of inspecting or importing one candidate file."""
+class ArchivedItem:
+    """A candidate verified in the vault and recorded in sources.json."""
 
     path: Path
-    kind: ImportOutcomeKind
-    entry: SourceEntry | None = None
-    notes: tuple[str, ...] = ()
-    cleaned: bool = False
-    reason: str | None = None
+    status: ArchiveStatus
+    entry: SourceEntry
+    notes: tuple[str, ...]
+    cleaned: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedItem:
+    """A candidate intentionally left untouched without archiving."""
+
+    path: Path
+    reason: str
+    notes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ImportErrorItem:
+    """A directory-scan candidate that failed validation or extraction."""
+
+    path: Path
+    reason: str
+
+
+type ImportItem = ArchivedItem | SkippedItem | ImportErrorItem
 
 
 @dataclass(frozen=True, slots=True)
 class ImportBatchResult:
     """Aggregated outcome of an import run over one or more files or directories."""
 
-    items: tuple[ImportItemResult, ...]
+    items: tuple[ImportItem, ...]
     dry_run: bool
-    source_label: str | None = None
+    source_label: str | None
 
     @property
     def has_errors(self) -> bool:
         """True when any candidate failed with an error."""
-        return any(item.kind == ImportOutcomeKind.ERROR for item in self.items)
+        return any(isinstance(item, ImportErrorItem) for item in self.items)
 
 
 _GITIGNORE_FILENAME = ".gitignore"
@@ -167,7 +184,7 @@ def init_project(
         write_text_atomic(gitignore_path, _STARTER_GITIGNORE)
 
 
-def section_hint(section: Section) -> str:
+def _section_hint(section: Section) -> str:
     """Build a privacy-safe, human-readable label for a provider account section."""
     ctx = dict(section.account_context)
     acct_type = ctx.get("ACCTTYPE") or (
@@ -297,37 +314,41 @@ class _BindResult:
 
 def _bind_sections(
     ext: Extraction,
+    ctx: _ImportContext,
     *,
-    config: ProjectConfig,
-    provided: Mapping[str, str | None],
     remembered: Mapping[str, str | None],
-    existing_bindings: Mapping[str, str | None] | None = None,
-    prompter: BindPrompter | None = None,
-    dry_run: bool = False,
+    existing_bindings: Mapping[str, str | None] | None,
 ) -> _BindResult:
-    known_accounts = config.account_map()
+    known_accounts = ctx.config.account_map()
     account_keys = tuple(sorted(known_accounts))
     bindings: dict[str, str | None] = {}
     section_hints: dict[str, str] = {}
     notes: list[str] = []
     has_unbound = False
     single_default = (
-        config.accounts[0].key
-        if len(ext.sections) == 1 and len(config.accounts) == 1
+        ctx.config.accounts[0].key
+        if len(ext.sections) == 1 and len(ctx.config.accounts) == 1
         else None
     )
 
     for index, section in enumerate(ext.sections, start=1):
         sec_id = section.ref.section_id
-        hint = section_hint(section)
+        hint = _section_hint(section)
         section_hints[sec_id] = hint
-        matched, target = _resolve_section_target(index, sec_id, provided, remembered)
+        matched, target = _resolve_section_target(
+            index, sec_id, ctx.provided, remembered
+        )
         if not matched and existing_bindings and sec_id in existing_bindings:
             matched, target = True, existing_bindings[sec_id]
         if not matched and single_default is not None:
             matched, target = True, single_default
-        if not matched and not dry_run and prompter is not None and account_keys:
-            choice = prompter(index, sec_id, hint, account_keys)
+        if (
+            not matched
+            and not ctx.dry_run
+            and ctx.prompter is not None
+            and account_keys
+        ):
+            choice = ctx.prompter(index, sec_id, hint, account_keys)
             if choice == BindAction.SKIP:
                 return _BindResult(
                     bindings=bindings,
@@ -361,7 +382,9 @@ def _bind_sections(
             if r.section.section_id == sec_id
             and isinstance(r.payload, BalanceAssertion)
         )
-        unbound_label = "UNBOUND (would prompt)" if dry_run else "UNBOUND (pass --bind)"
+        unbound_label = (
+            "UNBOUND (would prompt)" if ctx.dry_run else "UNBOUND (pass --bind)"
+        )
         status = (
             f"-> {target}"
             if matched and target is not None
@@ -395,8 +418,8 @@ def _scan_directory(directory: Path, *, recursive: bool) -> list[Path]:
     return found
 
 
-def discover_import_candidates(
-    paths: Sequence[Path], *, recursive: bool = False
+def _discover_import_candidates(
+    paths: Sequence[Path], *, recursive: bool
 ) -> tuple[tuple[Path, bool], ...]:
     """Expand files and directories into deduplicated (path, is_explicit) pairs."""
     candidates: list[tuple[Path, bool]] = []
@@ -427,7 +450,7 @@ def _read_candidate_bytes(
     *,
     importer: str | None,
     explicit: bool,
-) -> tuple[str, bytes] | ImportItemResult:
+) -> tuple[str, bytes] | SkippedItem | ImportErrorItem:
     with source_path.open("rb") as handle:
         head = handle.read(2048)
     resolved_importer = importer or detect_importer(source_path, head)
@@ -438,11 +461,7 @@ def _read_candidate_bytes(
                 "pass --importer (ofx, ibkr-flex, fidelity-history, vanguard-history)"
             )
             raise VaultError(message)
-        return ImportItemResult(
-            path=source_path,
-            kind=ImportOutcomeKind.SKIPPED,
-            reason="unrecognized format",
-        )
+        return SkippedItem(path=source_path, reason="unrecognized format", notes=())
     max_bytes = resolve_importer(resolved_importer).maximum_bytes
     if source_path.stat().st_size > max_bytes:
         message = (
@@ -451,25 +470,27 @@ def _read_candidate_bytes(
         )
         if explicit:
             raise VaultError(message)
-        return ImportItemResult(
-            path=source_path, kind=ImportOutcomeKind.ERROR, reason=message
-        )
+        return ImportErrorItem(path=source_path, reason=message)
     return resolved_importer, source_path.read_bytes()
 
 
-def _verify_and_clean(
+def _clean_if_requested(
+    ctx: _ImportContext,
     source_path: Path,
-    *,
-    vault_dir: Path,
     entries: Sequence[SourceEntry],
     digest: str,
-    dry_run: bool,
+    *,
+    already_in_vault: bool,
 ) -> bool:
-    if dry_run:
+    if not ctx.clean:
+        return False
+    if ctx.dry_run:
+        if already_in_vault:
+            read_verified_bytes(ctx.config.vault_dir, digest)
         return True
     if not any(entry.sha256 == digest for entry in entries):
         return False
-    read_verified_bytes(vault_dir, digest)
+    read_verified_bytes(ctx.config.vault_dir, digest)
     source_path.unlink()
     return True
 
@@ -480,26 +501,16 @@ def _process_existing_candidate(
     idx: int,
     source_path: Path,
     data: bytes,
-) -> ImportItemResult:
+) -> ImportItem:
     existing = entries[idx]
     digest = existing.sha256
     if not ctx.provided:
-        cleaned = False
-        if ctx.clean:
-            if ctx.dry_run:
-                read_verified_bytes(ctx.config.vault_dir, digest)
-                cleaned = True
-            else:
-                cleaned = _verify_and_clean(
-                    source_path,
-                    vault_dir=ctx.config.vault_dir,
-                    entries=entries,
-                    digest=digest,
-                    dry_run=False,
-                )
-        return ImportItemResult(
+        cleaned = _clean_if_requested(
+            ctx, source_path, entries, digest, already_in_vault=True
+        )
+        return ArchivedItem(
             path=source_path,
-            kind=ImportOutcomeKind.ALREADY_ARCHIVED,
+            status=ArchiveStatus.ALREADY_ARCHIVED,
             entry=existing,
             notes=(f"already imported as {existing.reference!r}",),
             cleaned=cleaned,
@@ -509,19 +520,12 @@ def _process_existing_candidate(
     extracted = extract_bytes(data, importer_name=active_importer)
     bound = _bind_sections(
         extracted,
-        config=ctx.config,
-        provided=ctx.provided,
+        ctx,
         remembered=remembered_bindings(tuple(entries), importer=active_importer),
         existing_bindings=existing.bindings,
-        prompter=ctx.prompter,
-        dry_run=ctx.dry_run,
     )
     if bound.skipped:
-        return ImportItemResult(
-            path=source_path,
-            kind=ImportOutcomeKind.SKIPPED,
-            reason="skipped by user",
-        )
+        return SkippedItem(path=source_path, reason="skipped by user", notes=())
     if bound.has_unbound or not bound.has_bound_account:
         message = (
             f"{source_path.name}: rebinding must resolve every section and "
@@ -536,20 +540,12 @@ def _process_existing_candidate(
     if not ctx.dry_run:
         entries[idx] = updated
         save_sources(ctx.root, tuple(entries))
-    cleaned = (
-        _verify_and_clean(
-            source_path,
-            vault_dir=ctx.config.vault_dir,
-            entries=entries,
-            digest=digest,
-            dry_run=ctx.dry_run,
-        )
-        if ctx.clean
-        else False
+    cleaned = _clean_if_requested(
+        ctx, source_path, entries, digest, already_in_vault=True
     )
-    return ImportItemResult(
+    return ArchivedItem(
         path=source_path,
-        kind=ImportOutcomeKind.REBOUND,
+        status=ArchiveStatus.REBOUND,
         entry=updated,
         notes=bound.notes,
         cleaned=cleaned,
@@ -562,11 +558,11 @@ def _process_candidate(
     source_path: Path,
     *,
     explicit: bool,
-) -> ImportItemResult:
+) -> ImportItem:
     loaded = _read_candidate_bytes(
         source_path, importer=ctx.importer, explicit=explicit
     )
-    if isinstance(loaded, ImportItemResult):
+    if not isinstance(loaded, tuple):
         return loaded
     resolved_importer, data = loaded
 
@@ -579,18 +575,12 @@ def _process_candidate(
     extracted = extract_bytes(data, importer_name=resolved_importer)
     bound = _bind_sections(
         extracted,
-        config=ctx.config,
-        provided=ctx.provided,
+        ctx,
         remembered=remembered_bindings(tuple(entries), importer=resolved_importer),
-        prompter=ctx.prompter,
-        dry_run=ctx.dry_run,
+        existing_bindings=None,
     )
     if bound.skipped:
-        return ImportItemResult(
-            path=source_path,
-            kind=ImportOutcomeKind.SKIPPED,
-            reason="skipped by user",
-        )
+        return SkippedItem(path=source_path, reason="skipped by user", notes=())
     if bound.has_unbound:
         if explicit and not ctx.dry_run:
             message = (
@@ -598,18 +588,12 @@ def _process_candidate(
                 "run interactively or pass --bind"
             )
             raise VaultError(message)
-        return ImportItemResult(
-            path=source_path,
-            kind=ImportOutcomeKind.SKIPPED,
-            notes=bound.notes,
-            reason="unbound section(s)",
+        return SkippedItem(
+            path=source_path, reason="unbound section(s)", notes=bound.notes
         )
     if not bound.has_bound_account:
-        return ImportItemResult(
-            path=source_path,
-            kind=ImportOutcomeKind.SKIPPED,
-            notes=bound.notes,
-            reason="no bound accounts",
+        return SkippedItem(
+            path=source_path, reason="no bound accounts", notes=bound.notes
         )
     resolved_ref = _derive_reference(
         extracted,
@@ -631,20 +615,12 @@ def _process_candidate(
         store_bytes(ctx.config.vault_dir, data)
         entries.append(entry)
         save_sources(ctx.root, tuple(entries))
-    cleaned = (
-        _verify_and_clean(
-            source_path,
-            vault_dir=ctx.config.vault_dir,
-            entries=entries,
-            digest=digest,
-            dry_run=ctx.dry_run,
-        )
-        if ctx.clean
-        else False
+    cleaned = _clean_if_requested(
+        ctx, source_path, entries, digest, already_in_vault=False
     )
-    return ImportItemResult(
+    return ArchivedItem(
         path=source_path,
-        kind=ImportOutcomeKind.IMPORTED,
+        status=ArchiveStatus.IMPORTED,
         entry=entry,
         notes=bound.notes,
         cleaned=cleaned,
@@ -653,7 +629,7 @@ def _process_candidate(
 
 def import_paths(
     root: Path,
-    paths: Sequence[Path] = (),
+    paths: Sequence[Path],
     *,
     importer: str | None = None,
     bindings: Mapping[str, str | None] | None = None,
@@ -662,7 +638,7 @@ def import_paths(
     dry_run: bool = False,
     clean: bool = False,
 ) -> ImportBatchResult:
-    """Import one or more files/directories, or the configured inbox if omitted."""
+    """Import one or more files/directories, or the configured inbox if empty."""
     config = load_config(root)
     source_label: str | None = None
     if not paths:
@@ -677,7 +653,7 @@ def import_paths(
     else:
         target_paths = tuple(paths)
 
-    candidates = discover_import_candidates(target_paths, recursive=recursive)
+    candidates = _discover_import_candidates(target_paths, recursive=recursive)
     ctx = _ImportContext(
         root=root,
         config=config,
@@ -690,18 +666,14 @@ def import_paths(
 
     def _run() -> ImportBatchResult:
         entries = list(load_sources(root))
-        results: list[ImportItemResult] = []
+        results: list[ImportItem] = []
         for source_path, explicit in candidates:
             try:
                 item = _process_candidate(ctx, entries, source_path, explicit=explicit)
-            except (VaultError, ExtractionError, ValueError) as exc:
+            except (VaultError, ExtractionError) as exc:
                 if explicit:
                     raise
-                item = ImportItemResult(
-                    path=source_path,
-                    kind=ImportOutcomeKind.ERROR,
-                    reason=str(exc),
-                )
+                item = ImportErrorItem(path=source_path, reason=str(exc))
             results.append(item)
         return ImportBatchResult(
             items=tuple(results), dry_run=dry_run, source_label=source_label
@@ -711,29 +683,6 @@ def import_paths(
         return _run()
     with project_lock(root):
         return _run()
-
-
-def import_file(
-    root: Path,
-    source_path: Path,
-    *,
-    importer: str | None = None,
-    bindings: Mapping[str, str | None] | None = None,
-    prompter: BindPrompter | None = None,
-) -> tuple[SourceEntry, list[str]]:
-    """Archive one raw file, extract it, and apply remembered or explicit bindings."""
-    batch = import_paths(
-        root,
-        (source_path,),
-        importer=importer,
-        bindings=bindings,
-        prompter=prompter,
-    )
-    item = batch.items[0]
-    if item.entry is None:
-        message = item.reason or f"failed to import {source_path.name}"
-        raise VaultError(message)
-    return item.entry, list(item.notes)
 
 
 def find_event(result: BuildResult, txn_id: str) -> Event:

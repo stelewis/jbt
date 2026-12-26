@@ -232,11 +232,9 @@ def load_sources(root: Path) -> tuple[SourceEntry, ...]:
                 original_name=_require_json_str(item, "original_name", loc),
                 importer=_require_json_str(item, "importer", loc),
                 imported_at=_require_json_str(item, "imported_at", loc),
-                bindings=_parse_bindings_map(
-                    item.get("bindings", {}), f"{loc}.bindings"
-                ),
+                bindings=_parse_bindings_map(item.get("bindings"), f"{loc}.bindings"),
                 section_hints=_parse_str_map(
-                    item.get("section_hints", {}), f"{loc}.section_hints"
+                    item.get("section_hints"), f"{loc}.section_hints"
                 ),
             )
         )
