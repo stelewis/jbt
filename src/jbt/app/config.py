@@ -225,6 +225,18 @@ class ProjectConfig:
         """Index instruments by their stable TOML key."""
         return {instrument.key: instrument for instrument in self.instruments}
 
+    def cost_instruments(self) -> frozenset[str]:
+        """Exclude cost-tracked holdings from cash transfer clearing."""
+        return frozenset(
+            i.key for i in self.instruments if i.measurement == MeasurementKind.COST
+        )
+
+    def currencies(self) -> set[str]:
+        """Cash symbols available to importers and standing rules."""
+        return {self.default_currency} | {
+            code for account in self.accounts for code in account.all_currencies
+        }
+
 
 def decl_record_id(entity: EntityId, key: str) -> RecordId:
     """Create a deterministic declaration RecordId from a human key."""
@@ -297,9 +309,10 @@ def _require_table(raw: object, location: str) -> Mapping[str, object]:
     return raw
 
 
-def _reject_unknown_keys(
-    mapping: Mapping[str, object], allowed: frozenset[str], location: str
+def reject_unknown_keys(
+    mapping: Mapping[str, object], allowed: frozenset[str] | set[str], location: str
 ) -> None:
+    """Reject misspelled TOML fields before applying defaults."""
     unknown = set(mapping) - allowed
     if unknown:
         message = f"{location}: unknown key(s): {', '.join(sorted(unknown))}"
@@ -327,7 +340,7 @@ _OPENING_KEYS = frozenset({"date", "amount", "currency"})
 
 def _parse_opening(raw: object, location: str) -> OpeningConfig:
     table = _require_table(raw, location)
-    _reject_unknown_keys(table, _OPENING_KEYS, location)
+    reject_unknown_keys(table, _OPENING_KEYS, location)
     when = parse_date(table.get("date"), f"{location}.date")
     amount = parse_decimal(table.get("amount"), location=f"{location}.amount")
     currency = _nullable_str(table, "currency", location)
@@ -348,6 +361,20 @@ def _parse_opening_lots(raw: object, location: str) -> tuple[OpeningLotConfig, .
     for idx, item in enumerate(raw):
         loc = f"{location}[{idx}]"
         table = _require_table(item, loc)
+        reject_unknown_keys(
+            table,
+            {
+                "date",
+                "instrument",
+                "units",
+                "acquired",
+                "principal",
+                "fees",
+                "currency",
+                "broker_lot",
+            },
+            loc,
+        )
         lots.append(
             OpeningLotConfig(
                 when=parse_date(table.get("date"), f"{loc}.date"),
@@ -392,7 +419,7 @@ def _parse_coverage_periods(
     for idx, item in enumerate(raw):
         ploc = f"{location}[{idx}]"
         table = _require_table(item, ploc)
-        _reject_unknown_keys(table, frozenset({"start", "end", "due"}), ploc)
+        reject_unknown_keys(table, frozenset({"start", "end", "due"}), ploc)
         start = parse_date(table.get("start"), f"{ploc}.start")
         end = parse_date(table.get("end"), f"{ploc}.end")
         try:
@@ -442,7 +469,7 @@ def _parse_coverage(
     raw: object, location: str, *, opening: OpeningConfig | None
 ) -> CoverageConfig:
     table = _require_table(raw, location)
-    _reject_unknown_keys(table, _COVERAGE_KEYS, location)
+    reject_unknown_keys(table, _COVERAGE_KEYS, location)
     cadence_raw = _require_str(table, "cadence", location)
     try:
         cadence = Cadence(cadence_raw)
@@ -492,6 +519,25 @@ def _parse_account(
         message = f"{loc}: expected table"
         raise ConfigError(message)
     SemanticKey(key)
+    reject_unknown_keys(
+        body,
+        {
+            "kind",
+            "name",
+            "currency",
+            "basis",
+            "timezone",
+            "beancount",
+            "opened",
+            "closed",
+            "opening",
+            "coverage",
+            "cash_currencies",
+            "opening_lots",
+            "beancount_holdings",
+        },
+        loc,
+    )
     kind_raw = _require_str(body, "kind", loc)
     try:
         kind = AccountKind(kind_raw)
@@ -580,6 +626,17 @@ def _parse_accounts(
     )
 
 
+_COST_METHODS = {
+    InventoryMethod.INDIVIDUAL: {
+        BookingMethod.FIFO,
+        BookingMethod.LIFO,
+        BookingMethod.STRICT,
+    },
+    InventoryMethod.POOLED: {BookingMethod.AVERAGE},
+    InventoryMethod.QUANTITY: set(),
+}
+
+
 def _parse_instruments(raw: object) -> tuple[InstrumentConfig, ...]:
     if raw is None:
         return ()
@@ -593,6 +650,20 @@ def _parse_instruments(raw: object) -> tuple[InstrumentConfig, ...]:
             message = f"{loc}: expected table"
             raise ConfigError(message)
         SemanticKey(key)
+        reject_unknown_keys(
+            body,
+            {
+                "name",
+                "kind",
+                "aliases",
+                "measurement",
+                "inventory",
+                "method",
+                "acquisition_fees",
+                "beancount",
+            },
+            loc,
+        )
         raw_aliases = body.get("aliases", [])
         if not isinstance(raw_aliases, list):
             message = f"{loc}.aliases: expected list"
@@ -603,6 +674,7 @@ def _parse_instruments(raw: object) -> tuple[InstrumentConfig, ...]:
                 aliases.append(InstrumentAlias(token=item.strip(), scope=None))
             elif isinstance(item, dict):
                 aloc = f"{loc}.aliases[{idx}]"
+                reject_unknown_keys(item, {"token", "scope"}, aloc)
                 token = _require_str(item, "token", aloc)
                 scope = _nullable_str(item, "scope", aloc)
                 aliases.append(InstrumentAlias(token=token, scope=scope))
@@ -623,6 +695,14 @@ def _parse_instruments(raw: object) -> tuple[InstrumentConfig, ...]:
         method = BookingMethod(
             _optional_str(body, "method", loc, default=default_method)
         )
+        if (
+            measurement == MeasurementKind.COST
+            and method not in _COST_METHODS[inventory]
+        ):
+            message = (
+                f"{loc}: incompatible cost inventory {inventory} and method {method}"
+            )
+            raise ConfigError(message)
         fees = FeeTreatment(
             _optional_str(body, "acquisition_fees", loc, default="capitalized")
         )
@@ -655,6 +735,7 @@ def _parse_categories(raw: object) -> tuple[CategoryConfig, ...]:
             message = f"{loc}: expected table"
             raise ConfigError(message)
         SemanticKey(key)
+        reject_unknown_keys(body, {"name", "type", "beancount"}, loc)
         kind_raw = _require_str(body, "type", loc)
         try:
             kind = CategoryKind(kind_raw)
@@ -718,7 +799,7 @@ def _parse_action_outputs(
     for idx, item in enumerate(raw):
         oloc = f"{location}[{idx}]"
         table = _require_table(item, oloc)
-        _reject_unknown_keys(table, _ACTION_OUTPUT_KEYS, oloc)
+        reject_unknown_keys(table, _ACTION_OUTPUT_KEYS, oloc)
         out_id = _require_str(table, "id", oloc)
         if out_id == "cash" or out_id.startswith("basis:"):
             message = f"{oloc}.id: {out_id!r} is reserved for cash or basis effect keys"
@@ -787,7 +868,7 @@ def _parse_action_cash(
     account: AccountConfig,
 ) -> ActionCashConfig:
     table = _require_table(raw, location)
-    _reject_unknown_keys(table, _ACTION_CASH_KEYS, location)
+    reject_unknown_keys(table, _ACTION_CASH_KEYS, location)
     currency = _nullable_str(table, "currency", location) or account.currency
     if currency not in set(account.all_currencies):
         message = (
@@ -815,7 +896,7 @@ def _parse_corporate_action(
     instrument_map: Mapping[str, InstrumentConfig],
 ) -> CorporateActionConfig:
     table = _require_table(entry, loc)
-    _reject_unknown_keys(table, _ACTION_KEYS, loc)
+    reject_unknown_keys(table, _ACTION_KEYS, loc)
     action_id = _require_str(table, "id", loc)
     if action_id in seen_ids:
         message = f"{loc}.id: duplicate corporate action id {action_id!r}"
@@ -895,6 +976,26 @@ def _parse_corporate_actions(
     )
 
 
+def _validate_positions(account: AccountConfig, instruments: set[str]) -> None:
+    loc = f"accounts.{account.key}"
+    cash = account.all_currencies
+    holdings = instruments if account.kind == AccountKind.BROKERAGE else set()
+    if account.opening and account.opening.currency not in (None, *cash):
+        message = f"{loc}.opening: undeclared currency {account.opening.currency!r}"
+        raise ConfigError(message)
+    for commodity in account.beancount_holdings or {}:
+        if commodity not in cash and commodity not in holdings:
+            message = f"{loc}.beancount_holdings: unknown commodity {commodity!r}"
+            raise ConfigError(message)
+    for index, lot in enumerate(account.opening_lots):
+        if lot.instrument not in holdings:
+            message = (
+                f"{loc}.opening_lots[{index}]: unknown instrument "
+                f"{lot.instrument!r} for this account"
+            )
+            raise ConfigError(message)
+
+
 def load_config(root: Path) -> ProjectConfig:
     """Load jbt.toml from a project root."""
     path = root / CONFIG_FILENAME
@@ -902,6 +1003,22 @@ def load_config(root: Path) -> ProjectConfig:
         message = f"missing {CONFIG_FILENAME} in {root}"
         raise ConfigError(message)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
+    reject_unknown_keys(
+        data,
+        {
+            "entity",
+            "default_currency",
+            "timezone",
+            "vault",
+            "inbox",
+            "accounts",
+            "instruments",
+            "categories",
+            "beancount",
+            "corporate_actions",
+        },
+        CONFIG_FILENAME,
+    )
     entity = EntityId(_require_str(data, "entity", CONFIG_FILENAME))
     default_currency = _optional_str(
         data, "default_currency", CONFIG_FILENAME, default="USD"
@@ -914,11 +1031,15 @@ def load_config(root: Path) -> ProjectConfig:
         beancount_table = _require_table(
             data["beancount"], f"{CONFIG_FILENAME}.beancount"
         )
+        reject_unknown_keys(beancount_table, {"start"}, "beancount")
         beancount_start = _optional_date(beancount_table, "start", "beancount")
     accounts = _parse_accounts(
         data.get("accounts"), default_currency=default_currency, default_tz=timezone
     )
     instruments = _parse_instruments(data.get("instruments"))
+    instrument_keys = {i.key for i in instruments}
+    for account in accounts:
+        _validate_positions(account, instrument_keys)
     categories = _parse_categories(data.get("categories"))
     corporate_actions = _parse_corporate_actions(
         data.get("corporate_actions"),

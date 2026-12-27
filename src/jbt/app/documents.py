@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from dataclasses import dataclass
@@ -11,6 +10,13 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jbt.app.guards import (
+    ExpectedFacts,
+    parse_expected,
+    snapshot_expected,
+    transaction_id,
+)
+from jbt.app.manifests import optional_str, record, records, required_str
 from jbt.app.vault import (
     OUT_DIR,
     SourceEntry,
@@ -21,8 +27,7 @@ from jbt.app.vault import (
 )
 from jbt.domain.errors import IdentityError
 from jbt.domain.ids import validate_digest
-from jbt.domain.numbers import format_decimal
-from jbt.domain.quantity import EventState, LegKind
+from jbt.domain.quantity import EventState
 from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
@@ -53,7 +58,6 @@ _DOC_KEYS = frozenset(
     }
 )
 _PERIOD_KEYS = frozenset({"start", "end"})
-_EXPECTED_KEYS = frozenset({"date", "account", "amount", "commodity", "description"})
 _TXN_TARGET_KEYS = frozenset({"type", "txn_id", "expected"})
 _ACCOUNT_TARGET_KEYS = frozenset({"type", "account"})
 _ENTITY_TARGET_KEYS = frozenset({"type"})
@@ -100,22 +104,11 @@ class DocumentPeriod:
 
 
 @dataclass(frozen=True, slots=True)
-class DocumentExpected:
-    """Guarded transaction facts checked before accepting a document link."""
-
-    when: date
-    account: str
-    amount: str
-    commodity: str
-    description: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class TransactionTarget:
     """Attachment substantiating one guarded transaction event."""
 
     txn_id: str
-    expected: DocumentExpected
+    expected: ExpectedFacts
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +181,7 @@ def _sanitize_extension(filename: str) -> str:
     return candidate if _EXT_RE.fullmatch(candidate) else ""
 
 
-def snapshot_document_expected(event: Event) -> DocumentExpected:
+def snapshot_document_expected(event: Event) -> ExpectedFacts:
     """Capture guarded facts for a transaction target, including its account."""
     if event.kind != EventKind.TRANSACTION:
         message = (
@@ -201,54 +194,11 @@ def snapshot_document_expected(event: Event) -> DocumentExpected:
             f"cannot attach document to retracted transaction {event.identity.value}"
         )
         raise DocumentError(message)
-    position_leg = next(
-        (
-            leg
-            for leg in event.legs
-            if leg.kind == LegKind.POSITION and leg.account is not None
-        ),
-        None,
-    )
-    if position_leg is None or position_leg.account is None:
-        message = (
-            f"cannot attach document to transaction {event.identity.value} "
-            "without an account position leg"
-        )
+    expected = snapshot_expected(event)
+    if expected is None:
+        message = f"transaction {event.identity.value} has no account position"
         raise DocumentError(message)
-    return DocumentExpected(
-        when=event.when,
-        account=position_leg.account.value,
-        amount=format_decimal(position_leg.amount),
-        commodity=position_leg.commodity.value,
-        description=event.description,
-    )
-
-
-def _reject_unknown(
-    mapping: Mapping[str, object], allowed: frozenset[str], location: str
-) -> None:
-    unknown = sorted(set(mapping) - allowed)
-    if unknown:
-        message = f"{location}: unexpected key(s): {', '.join(unknown)}"
-        raise DocumentError(message)
-
-
-def _req_str(mapping: Mapping[str, object], key: str, location: str) -> str:
-    value = mapping.get(key)
-    if not isinstance(value, str) or not value:
-        message = f"{location}.{key}: expected non-empty string"
-        raise DocumentError(message)
-    return value
-
-
-def _opt_str(mapping: Mapping[str, object], key: str, location: str) -> str | None:
-    value = mapping.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        message = f"{location}.{key}: expected string or null"
-        raise DocumentError(message)
-    return value
+    return expected
 
 
 def _parse_iso_date(raw: object, location: str) -> date:
@@ -268,24 +218,10 @@ def _parse_period(raw: object, location: str) -> DocumentPeriod | None:
     if not isinstance(raw, dict):
         message = f"{location}: expected object or null"
         raise DocumentError(message)
-    _reject_unknown(raw, _PERIOD_KEYS, location)
+    record(raw, _PERIOD_KEYS, location)
     return DocumentPeriod(
         start=_parse_iso_date(raw.get("start"), f"{location}.start"),
         end=_parse_iso_date(raw.get("end"), f"{location}.end"),
-    )
-
-
-def _parse_expected(raw: object, location: str) -> DocumentExpected:
-    if not isinstance(raw, dict):
-        message = f"{location}: expected object"
-        raise DocumentError(message)
-    _reject_unknown(raw, _EXPECTED_KEYS, location)
-    return DocumentExpected(
-        when=_parse_iso_date(raw.get("date"), f"{location}.date"),
-        account=_req_str(raw, "account", location),
-        amount=_req_str(raw, "amount", location),
-        commodity=_req_str(raw, "commodity", location),
-        description=_opt_str(raw, "description", location),
     )
 
 
@@ -293,22 +229,22 @@ def _parse_target(raw: object, location: str) -> DocumentTarget:
     if not isinstance(raw, dict):
         message = f"{location}: expected object"
         raise DocumentError(message)
-    raw_kind = _req_str(raw, "type", location)
+    raw_kind = required_str(raw, "type", location)
     try:
         kind = DocumentTargetKind(raw_kind)
     except ValueError:
         message = f"{location}.type: unsupported target type {raw_kind!r}"
         raise DocumentError(message) from None
     if kind == DocumentTargetKind.TRANSACTION:
-        _reject_unknown(raw, _TXN_TARGET_KEYS, location)
+        record(raw, _TXN_TARGET_KEYS, location)
         return TransactionTarget(
-            txn_id=_req_str(raw, "txn_id", location),
-            expected=_parse_expected(raw.get("expected"), f"{location}.expected"),
+            txn_id=transaction_id(raw, "txn_id", location),
+            expected=parse_expected(raw.get("expected"), f"{location}.expected"),
         )
     if kind == DocumentTargetKind.ACCOUNT:
-        _reject_unknown(raw, _ACCOUNT_TARGET_KEYS, location)
-        return AccountTarget(account=_req_str(raw, "account", location))
-    _reject_unknown(raw, _ENTITY_TARGET_KEYS, location)
+        record(raw, _ACCOUNT_TARGET_KEYS, location)
+        return AccountTarget(account=required_str(raw, "account", location))
+    record(raw, _ENTITY_TARGET_KEYS, location)
     return EntityTarget()
 
 
@@ -326,32 +262,9 @@ def _parse_digest(raw: object, location: str) -> str:
 
 def load_documents(root: Path) -> tuple[DocumentEntry, ...]:
     """Load supporting document attachments from documents.json if present."""
-    path = root / DOCUMENTS_FILENAME
-    if not path.exists():
-        return ()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        message = f"{DOCUMENTS_FILENAME}: invalid JSON: {exc}"
-        raise DocumentError(message) from None
-    if not isinstance(raw, list):
-        message = f"{DOCUMENTS_FILENAME}: expected JSON array"
-        raise DocumentError(message)
-
     entries: list[DocumentEntry] = []
-    seen_ids: set[str] = set()
-    for index, item in enumerate(raw):
-        loc = f"{DOCUMENTS_FILENAME}[{index}]"
-        if not isinstance(item, dict):
-            message = f"{loc}: expected object"
-            raise DocumentError(message)
-        _reject_unknown(item, _DOC_KEYS, loc)
-        doc_id = _req_str(item, "id", loc)
-        if doc_id in seen_ids:
-            message = f"{loc}.id: duplicate document id {doc_id!r}"
-            raise DocumentError(message)
-        seen_ids.add(doc_id)
-        raw_kind = _req_str(item, "kind", loc)
+    for loc, doc_id, item in records(root / DOCUMENTS_FILENAME, _DOC_KEYS):
+        raw_kind = required_str(item, "kind", loc)
         try:
             kind = DocumentKind(raw_kind)
         except ValueError:
@@ -372,12 +285,14 @@ def load_documents(root: Path) -> tuple[DocumentEntry, ...]:
             DocumentEntry(
                 id=doc_id,
                 sha256=_parse_digest(item.get("sha256"), f"{loc}.sha256"),
-                original_name=_req_str(item, "original_name", loc),
+                original_name=required_str(item, "original_name", loc),
                 kind=kind,
                 when=_parse_iso_date(item.get("date"), f"{loc}.date"),
                 period=_parse_period(item.get("period"), f"{loc}.period"),
-                slug=validate_slug(_opt_str(item, "slug", loc), location=f"{loc}.slug"),
-                attached_at=_req_str(item, "attached_at", loc),
+                slug=validate_slug(
+                    optional_str(item, "slug", loc), location=f"{loc}.slug"
+                ),
+                attached_at=required_str(item, "attached_at", loc),
                 targets=targets,
             )
         )
@@ -389,13 +304,7 @@ def _serialize_target(target: DocumentTarget) -> dict[str, object]:
         return {
             "type": DocumentTargetKind.TRANSACTION.value,
             "txn_id": target.txn_id,
-            "expected": {
-                "date": target.expected.when.isoformat(),
-                "account": target.expected.account,
-                "amount": target.expected.amount,
-                "commodity": target.expected.commodity,
-                "description": target.expected.description,
-            },
+            "expected": target.expected.to_json(),
         }
     if isinstance(target, AccountTarget):
         return {"type": DocumentTargetKind.ACCOUNT.value, "account": target.account}
@@ -428,18 +337,7 @@ def save_documents(root: Path, entries: Sequence[DocumentEntry]) -> None:
     write_json_atomic(root / DOCUMENTS_FILENAME, payload)
 
 
-def next_document_id(existing: Sequence[DocumentEntry]) -> str:
-    """Generate the next sequential document ID (doc-0001, doc-0002, ...)."""
-    highest = 0
-    for item in existing:
-        if item.id.startswith("doc-") and item.id[4:].isdigit():
-            highest = max(highest, int(item.id[4:]))
-    return f"doc-{highest + 1:04d}"
-
-
-def _guard_mismatches(
-    expected: DocumentExpected, actual: DocumentExpected
-) -> list[str]:
+def _guard_mismatches(expected: ExpectedFacts, actual: ExpectedFacts) -> list[str]:
     pairs = (
         ("date", expected.when.isoformat(), actual.when.isoformat()),
         ("account", expected.account, actual.account),

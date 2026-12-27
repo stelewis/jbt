@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from jbt.app.build import _extract_symbols, run_build
+from jbt.app.build import run_build
 from jbt.app.config import (
     AccountBasis,
     AccountConfig,
@@ -20,6 +20,7 @@ from jbt.app.extract import (
     collect_observations,
     extract_bytes,
 )
+from jbt.app.policies import extract_symbols
 from jbt.app.reconcile import ReconciliationStatus, reconcile_balances
 from jbt.app.vault import SourceEntry, save_sources
 from jbt.checks.results import CheckStatus
@@ -289,7 +290,7 @@ def test_unmapped_status_and_missing_posting_date_are_located() -> None:
         )
         source = replace(item, extraction=replace(item.extraction, records=(row,)))
         with pytest.raises(ExtractionError, match=f"{code}: jan:row-1"):
-            collect_observations(config, (source,), _extract_symbols(config))
+            collect_observations(config, (source,), extract_symbols(config))
 
 
 def test_broker_matches_reach_the_source_movement() -> None:
@@ -311,7 +312,7 @@ def test_broker_matches_reach_the_source_movement() -> None:
         payload=Transaction({"posted": "2026-01-05"}, {}, None, None, None, (sale,)),
     )
     source = replace(item, extraction=replace(item.extraction, records=(row,)))
-    collected = collect_observations(config, (source,), _extract_symbols(config))
+    collected = collect_observations(config, (source,), extract_symbols(config))
     (match,) = collected.movements[0].legs[0].matches
     assert (match.label, match.units) == ("lot-b", units)
 
@@ -338,7 +339,7 @@ def test_unsupported_action_blocks_instead_of_disappearing() -> None:
     )
     source = replace(item, extraction=replace(item.extraction, records=(row,)))
     (issue,) = collect_observations(
-        config, (source,), _extract_symbols(config)
+        config, (source,), extract_symbols(config)
     ).unsupported
     assert (issue.source_ref, issue.locator, issue.family) == (
         "jan",
@@ -422,7 +423,7 @@ def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
         ),
     )
     config = _config()
-    collected = collect_observations(config, (prior, jan), _extract_symbols(config))
+    collected = collect_observations(config, (prior, jan), extract_symbols(config))
     outcomes = [
         c
         for c in evaluate_source_checks(
@@ -461,7 +462,7 @@ def test_cross_extract_revision_marks_source_check_not_evaluable() -> None:
         ),
     )
     config = _config()
-    collected = collect_observations(config, (jan, feb), _extract_symbols(config))
+    collected = collect_observations(config, (jan, feb), extract_symbols(config))
     feb_outcomes = [
         c
         for c in evaluate_source_checks(

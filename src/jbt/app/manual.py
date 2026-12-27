@@ -6,7 +6,13 @@ import tomllib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from jbt.app.config import ConfigError, decl_record_id, parse_date, parse_decimal
+from jbt.app.config import (
+    ConfigError,
+    decl_record_id,
+    parse_date,
+    parse_decimal,
+    reject_unknown_keys,
+)
 from jbt.app.vault import write_text_atomic
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, SemanticKey
@@ -38,8 +44,8 @@ _TOML_ESCAPES = {
 
 
 @dataclass(frozen=True, slots=True)
-class ManualSplit:
-    """One category allocation inside a split manual transaction."""
+class SplitItem:
+    """One category allocation in a manual entry or correction."""
 
     category: str
     amount: ExactDecimal
@@ -57,25 +63,26 @@ class ManualTransaction:
     category: str | None = None
     payee: str | None = None
     narration: str | None = None
-    splits: tuple[ManualSplit, ...] = ()
+    splits: tuple[SplitItem, ...] = ()
 
 
-def _parse_manual_splits(raw: object, location: str) -> tuple[ManualSplit, ...]:
+def _parse_manual_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
     if not isinstance(raw, list):
         message = f"{location}: expected list of tables"
         raise ConfigError(message)
-    splits: list[ManualSplit] = []
+    splits: list[SplitItem] = []
     for sidx, sp in enumerate(raw, start=1):
         sloc = f"{location}[{sidx}]"
         if not isinstance(sp, dict):
             message = f"{sloc}: expected table"
             raise ConfigError(message)
+        reject_unknown_keys(sp, {"category", "amount"}, sloc)
         scat = sp.get("category")
         if not isinstance(scat, str) or not scat.strip():
             message = f"{sloc}.category: expected string"
             raise ConfigError(message)
         samt = parse_decimal(sp.get("amount"), location=f"{sloc}.amount")
-        splits.append(ManualSplit(category=scat.strip(), amount=samt))
+        splits.append(SplitItem(category=scat.strip(), amount=samt))
     return tuple(splits)
 
 
@@ -93,6 +100,21 @@ def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
     if not isinstance(entry, dict):
         message = f"{location}: expected table"
         raise ConfigError(message)
+    reject_unknown_keys(
+        entry,
+        {
+            "id",
+            "date",
+            "account",
+            "amount",
+            "currency",
+            "category",
+            "payee",
+            "narration",
+            "splits",
+        },
+        location,
+    )
     txn_id = entry.get("id")
     if not isinstance(txn_id, str) or not txn_id.strip():
         message = f"{location}.id: expected non-empty string"
@@ -110,6 +132,9 @@ def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
     payee = _opt_str(entry, "payee", location)
     narration = _opt_str(entry, "narration", location)
     splits = _parse_manual_splits(entry.get("splits", []), f"{location}.splits")
+    if "splits" in entry and not splits:
+        message = f"{location}.splits: expected at least one split"
+        raise ConfigError(message)
     if category is not None and splits:
         message = f"{location}: specify either 'category' or 'splits', not both"
         raise ConfigError(message)
@@ -126,12 +151,16 @@ def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
     )
 
 
-def load_manual_transactions(root: Path) -> tuple[ManualTransaction, ...]:
-    """Load authored transactions from manual.toml if present."""
+def read_manual(root: Path) -> str:
+    """Keep the original TOML, including comments, for appending."""
     path = root / MANUAL_FILENAME
-    if not path.exists():
-        return ()
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def parse_manual(text: str) -> tuple[ManualTransaction, ...]:
+    """Decode manual entries and reject colliding authored identities."""
+    data = tomllib.loads(text)
+    reject_unknown_keys(data, {"transaction"}, MANUAL_FILENAME)
     raw = data.get("transaction", [])
     if not isinstance(raw, list):
         message = f"{MANUAL_FILENAME}: 'transaction' must be an array of tables"
@@ -151,6 +180,9 @@ def load_manual_transactions(root: Path) -> tuple[ManualTransaction, ...]:
 
 def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
     """Validate and convert one ManualTransaction into a resolved model Event."""
+    if not item.id or item.id != item.id.strip():
+        message = f"invalid manual transaction id {item.id!r}"
+        raise ConfigError(message)
     SemanticKey(item.id)
     if item.category is not None and item.splits:
         message = f"manual.{item.id}: specify either 'category' or 'splits', not both"
@@ -162,7 +194,10 @@ def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
     if acc is None:
         message = f"manual.{item.id}: unknown account {item.account!r}"
         raise ConfigError(message)
-    commodity = item.currency or acc.currency
+    commodity = item.currency if item.currency is not None else acc.currency
+    if commodity not in acc.all_currencies:
+        message = f"manual.{item.id}: undeclared currency {commodity!r} for {acc.key}"
+        raise ConfigError(message)
     pos_key = acc.position_key(commodity)
     anchor = AuthoredAnchor(SemanticKey(f"manual-{item.id}"))
     occurrence = Occurrence(anchor, SemanticKey("transaction"))
@@ -241,11 +276,11 @@ def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
     )
 
 
-def manual_events(
-    config: ProjectConfig, transactions: tuple[ManualTransaction, ...]
-) -> tuple[Event, ...]:
-    """Convert authored ManualTransactions into resolved model Events."""
-    return tuple(build_manual_event(config, item) for item in transactions)
+def manual_events(config: ProjectConfig, root: Path) -> tuple[Event, ...]:
+    """Resolve the manual entries against the current declarations."""
+    return tuple(
+        build_manual_event(config, item) for item in parse_manual(read_manual(root))
+    )
 
 
 def _toml_str(text: str) -> str:
@@ -260,7 +295,9 @@ def _toml_str(text: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def append_manual_transaction(root: Path, item: ManualTransaction) -> None:
+def append_manual_transaction(
+    root: Path, item: ManualTransaction, *, existing: str
+) -> None:
     """Append one authored transaction block atomically to manual.toml."""
     path = root / MANUAL_FILENAME
     lines = [
@@ -286,6 +323,9 @@ def append_manual_transaction(root: Path, item: ManualTransaction) -> None:
         )
         lines.append(f"splits = [{rendered}]")
     block = "\n".join(lines) + "\n"
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
     prefix = f"{existing.rstrip()}\n\n" if existing.strip() else ""
-    write_text_atomic(path, prefix + block)
+    candidate = prefix + block
+    # An inline TOML array cannot be extended by an array of tables.
+    if existing.strip():
+        tomllib.loads(candidate)
+    write_text_atomic(path, candidate)

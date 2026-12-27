@@ -80,11 +80,11 @@ Each asserted position uses an exact running total on the account's date basis. 
 
 **Exit:** an intermediate mismatch still fails when the final balance agrees; an account without assertions reports `unverified`; a manual entry cannot conceal a broken source equation. Compare elapsed time and peak memory on the same synthetic multi-year history before and after, outside the test gate.
 
-### 7. Simplify edits and application boundaries
+### 7. Simplify edits and application boundaries — Completed
 
-1. **Durable inputs.** Apply closed-key validation consistently to supported TOML and JSON records. Reject duplicate IDs, invalid references and conflicting choices at the owning boundary. A misspelled coverage key must not silently disable checking; an unknown edit field must not vanish on append. Keep changed historical targets reviewable as stale, not malformed.
-2. **Guarded edits.** Give correction and transfer expected facts one parser and serializer. Require the cost-tracked instrument policy explicitly. Under the writer lock, use one loaded collection for the build, unique ID allocation and write. Pass only changed events to resolution. Keep the two financial operations distinct.
-3. **Coordination.** Separate batch import from unrelated [workflows](../../src/jbt/app/workflows.py). Move authored event and policy construction out of [build orchestration](../../src/jbt/app/build.py) where a cohesive owner exists. Keep the CLI thin; do not split modules just to shorten files.
+1. **Durable inputs.** Closed TOML and JSON records reject misspelled fields, duplicate identities and invalid declarations. An unknown edit field cannot vanish on append.
+2. **Guarded edits.** Corrections, transfers and transaction attachments share [account-aware guards](../../src/jbt/app/guards.py). Writers reuse the complete loaded manifests for the build, ID allocation and write. Corrections and transfers apply only changed events, with an explicit cost-instrument policy for transfers.
+3. **Coordination.** [Batch import](../../src/jbt/app/imports.py) owns discovery, binding and archiving. [Build orchestration](../../src/jbt/app/build.py) consumes [authored events](../../src/jbt/app/authored.py) and [merge and booking policies](../../src/jbt/app/policies.py).
 
 **Exit:** malformed edits leave durable inputs unchanged, valid edits survive rebuilding and stale links remain visible. Reuse the import, correction and transfer histories; test individual parsing failures without a full build.
 

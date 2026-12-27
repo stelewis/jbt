@@ -18,7 +18,11 @@ from jbt.app.formatters import (
     format_review,
     review_json,
 )
+from jbt.app.imports import ArchivedItem, ArchiveStatus, import_paths
+from jbt.app.manifests import ManifestError
+from jbt.app.manual import parse_manual
 from jbt.app.reconcile import ReconciliationStatus
+from jbt.app.rules import load_rules
 from jbt.app.transfers import TransferError
 from jbt.app.vault import (
     VaultError,
@@ -28,11 +32,8 @@ from jbt.app.vault import (
     vault_path,
 )
 from jbt.app.workflows import (
-    ArchivedItem,
-    ArchiveStatus,
     BuildBlockedError,
     fix_transaction,
-    import_paths,
     init_project,
     link_transfer,
     publish_build,
@@ -197,6 +198,60 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
         publish_build(tmp_path, stale_run, beancount=False)
     assert not (tmp_path / "out").exists()
 
+    data[0]["expected"]["amount"] = corr.expected.amount
+    data[0]["set"]["catgeory"] = "fees"
+    original = json.dumps(data).encode()
+    corr_path.write_bytes(original)
+    with pytest.raises(ManifestError, match=r"set: unknown key.*catgeory"):
+        fix_transaction(tmp_path, target.identity.value, category="fees")
+    assert corr_path.read_bytes() == original
+
+    del data[0]["set"]["catgeory"]
+    data[0]["id"] = "corr-0002"
+    corr_path.write_text(json.dumps(data * 2), encoding="utf-8")
+    with pytest.raises(ManifestError, match="duplicate id"):
+        load_corrections(tmp_path, before.config)
+    corr_path.write_text(json.dumps(data), encoding="utf-8")
+    added = fix_transaction(tmp_path, target.identity.value, payee="Market")
+    assert added.id == "corr-0003"
+    assert [c.id for c in load_corrections(tmp_path, before.config)] == [
+        "corr-0002",
+        "corr-0003",
+    ]
+
+
+def test_init_does_not_overwrite_surviving_decisions(tmp_path: Path) -> None:
+    path = tmp_path / "corrections.json"
+    path.write_bytes(b'[{"id":"keep"}]')
+    with pytest.raises(ConfigError, match="already exists"):
+        init_project(tmp_path)
+    assert path.read_bytes() == b'[{"id":"keep"}]'
+    assert not (tmp_path / "jbt.toml").exists()
+
+
+def test_closed_inputs_reject_misspelled_policy_and_invalid_references(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "jbt.toml"
+    path.write_text(
+        'entity="alice"\n[accounts.cash]\nkind="checking"\ncoverge={cadence="monthly"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=r"accounts.cash: unknown key.*coverge"):
+        load_config(tmp_path)
+    _write_checking_card_config(tmp_path)
+    config = load_config(tmp_path)
+    (tmp_path / "rules.toml").write_text(
+        '[[rule]]\nid="unused"\nequals={account="checking"}\nset={category="typo"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="unknown category 'typo'"):
+        load_rules(tmp_path, config)
+    with pytest.raises(ConfigError, match=r"unknown key.*amout"):
+        parse_manual(
+            '[[transaction]]\nid="one"\ndate=2026-01-01\naccount="checking"\namount=-1\nsplits=[{category="expenses",amount=1,amout=2}]'
+        )
+
 
 def test_project_lock_excludes_another_writer(tmp_path: Path) -> None:
     with (
@@ -256,15 +311,21 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
         run_build(tmp_path, as_of=date(2026, 1, 31))
 
     (tmp_path / "sources.json").write_text('[{"bad": 1}]', encoding="utf-8")
-    with pytest.raises(VaultError, match="unknown key"):
+    with pytest.raises(ManifestError, match="unknown key"):
+        load_sources(tmp_path)
+
+    (tmp_path / "sources.json").write_text(
+        '[{"bindings":{"section":"checking","section":null}}]', encoding="utf-8"
+    )
+    with pytest.raises(ManifestError, match="duplicate JSON key 'section'"):
         load_sources(tmp_path)
 
     with pytest.raises(VaultError, match="invalid SHA-256"):
         vault_path(tmp_path / "vault", "../../etc/passwd")
 
     (tmp_path / "corrections.json").write_text('[{"bad": 1}]', encoding="utf-8")
-    with pytest.raises(CorrectionError, match=r"corrections\.json\[0\]\.set"):
-        load_corrections(tmp_path)
+    with pytest.raises(ManifestError, match=r"corrections\.json\[0\]: unknown key"):
+        load_corrections(tmp_path, load_config(tmp_path))
 
 
 def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:

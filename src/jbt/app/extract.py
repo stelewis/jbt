@@ -199,6 +199,11 @@ def extract_source(vault_dir: Path, entry: SourceEntry) -> ExtractedSource:
     """Read verified bytes from vault_dir and extract with the bound importer."""
     data = read_verified_bytes(vault_dir, entry.sha256)
     extraction = extract_bytes(data, importer_name=entry.importer)
+    unknown = entry.bindings.keys() - {s.ref.section_id for s in extraction.sections}
+    if unknown:
+        sections = ", ".join(sorted(unknown))
+        message = f"{entry.reference}: bindings for unknown sections: {sections}"
+        raise ConfigError(message)
     return ExtractedSource(entry=entry, extraction=extraction)
 
 

@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from jbt.app.config import DEFAULT_TRANSFER_CATEGORY, decl_record_id
-from jbt.app.corrections import ExpectedFacts, snapshot_expected
+from jbt.app.guards import (
+    ExpectedFacts,
+    parse_expected,
+    snapshot_expected,
+    transaction_id,
+)
+from jbt.app.manifests import records, required_str
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
 from jbt.domain.quantity import EventState, LegKind
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     from jbt.model.events import Event, Leg
@@ -38,6 +42,15 @@ class TransferLink:
     expected_outgoing: ExpectedFacts
     expected_incoming: ExpectedFacts
 
+    def __post_init__(self) -> None:
+        """Reject invalid links independently of target availability."""
+        if not self.reason.strip():
+            message = f"{self.id}: expected non-empty reason"
+            raise TransferError(message)
+        if self.outgoing_txn_id == self.incoming_txn_id:
+            message = f"{self.id}: cannot link a transaction to itself"
+            raise TransferError(message)
+
 
 @dataclass(frozen=True, slots=True)
 class StaleTransfer:
@@ -47,66 +60,30 @@ class StaleTransfer:
     reason: str
 
 
-def _req_str(mapping: Mapping[str, object], key: str, location: str) -> str:
-    value = mapping.get(key)
-    if not isinstance(value, str) or not value:
-        message = f"{location}.{key}: expected non-empty string"
-        raise TransferError(message)
-    return value
-
-
-def _opt_str(mapping: Mapping[str, object], key: str, location: str) -> str | None:
-    value = mapping.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        message = f"{location}.{key}: expected string or null"
-        raise TransferError(message)
-    return value
-
-
-def _parse_expected(raw: object, location: str) -> ExpectedFacts:
-    if not isinstance(raw, dict):
-        message = f"{location}: expected object"
-        raise TransferError(message)
-    return ExpectedFacts(
-        date=_req_str(raw, "date", location),
-        amount=_req_str(raw, "amount", location),
-        commodity=_req_str(raw, "commodity", location),
-        description=_opt_str(raw, "description", location),
-    )
-
-
 def load_transfers(root: Path) -> tuple[TransferLink, ...]:
     """Load append-only transfer links from transfers.json if present."""
-    path = root / TRANSFERS_FILENAME
-    if not path.exists():
-        return ()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        message = f"{TRANSFERS_FILENAME}: invalid JSON: {exc}"
-        raise TransferError(message) from None
-    if not isinstance(raw, list):
-        message = f"{TRANSFERS_FILENAME}: expected JSON array"
-        raise TransferError(message)
     items: list[TransferLink] = []
-    for index, entry in enumerate(raw):
-        loc = f"{TRANSFERS_FILENAME}[{index}]"
-        if not isinstance(entry, dict):
-            message = f"{loc}: expected object"
-            raise TransferError(message)
+    keys = {
+        "id",
+        "outgoing_txn_id",
+        "incoming_txn_id",
+        "reason",
+        "created_at",
+        "expected_outgoing",
+        "expected_incoming",
+    }
+    for loc, identity, entry in records(root / TRANSFERS_FILENAME, keys):
         items.append(
             TransferLink(
-                id=_req_str(entry, "id", loc),
-                outgoing_txn_id=_req_str(entry, "outgoing_txn_id", loc),
-                incoming_txn_id=_req_str(entry, "incoming_txn_id", loc),
-                reason=_req_str(entry, "reason", loc),
-                created_at=_req_str(entry, "created_at", loc),
-                expected_outgoing=_parse_expected(
+                id=identity,
+                outgoing_txn_id=transaction_id(entry, "outgoing_txn_id", loc),
+                incoming_txn_id=transaction_id(entry, "incoming_txn_id", loc),
+                reason=required_str(entry, "reason", loc),
+                created_at=required_str(entry, "created_at", loc),
+                expected_outgoing=parse_expected(
                     entry.get("expected_outgoing"), f"{loc}.expected_outgoing"
                 ),
-                expected_incoming=_parse_expected(
+                expected_incoming=parse_expected(
                     entry.get("expected_incoming"), f"{loc}.expected_incoming"
                 ),
             )
@@ -114,10 +91,8 @@ def load_transfers(root: Path) -> tuple[TransferLink, ...]:
     return tuple(items)
 
 
-def append_transfer(root: Path, link: TransferLink) -> None:
-    """Append one transfer link atomically to transfers.json."""
-    existing = list(load_transfers(root))
-    existing.append(link)
+def save_transfers(root: Path, existing: tuple[TransferLink, ...]) -> None:
+    """Atomically replace the complete transfer manifest."""
     payload = [
         {
             "id": item.id,
@@ -125,27 +100,12 @@ def append_transfer(root: Path, link: TransferLink) -> None:
             "incoming_txn_id": item.incoming_txn_id,
             "reason": item.reason,
             "created_at": item.created_at,
-            "expected_outgoing": {
-                "date": item.expected_outgoing.date,
-                "amount": item.expected_outgoing.amount,
-                "commodity": item.expected_outgoing.commodity,
-                "description": item.expected_outgoing.description,
-            },
-            "expected_incoming": {
-                "date": item.expected_incoming.date,
-                "amount": item.expected_incoming.amount,
-                "commodity": item.expected_incoming.commodity,
-                "description": item.expected_incoming.description,
-            },
+            "expected_outgoing": item.expected_outgoing.to_json(),
+            "expected_incoming": item.expected_incoming.to_json(),
         }
         for item in existing
     ]
     write_json_atomic(root / TRANSFERS_FILENAME, payload)
-
-
-def next_transfer_id(existing: tuple[TransferLink, ...]) -> str:
-    """Generate the next sequential transfer link ID."""
-    return f"xfer-{len(existing) + 1:04d}"
 
 
 def _single_position_leg(event: Event) -> Leg | None:
@@ -157,7 +117,7 @@ def validate_transfer_pair(
     out_event: Event,
     in_event: Event,
     *,
-    cost_instruments: frozenset[str] = frozenset(),
+    cost_instruments: frozenset[str],
 ) -> None:
     """Validate that two events form a conserving non-cost internal transfer."""
     if EventState.RETRACTED in {out_event.state, in_event.state}:
@@ -215,7 +175,7 @@ def apply_transfers(
     resolution: Resolution,
     links: tuple[TransferLink, ...],
     *,
-    cost_instruments: frozenset[str] = frozenset(),
+    cost_instruments: frozenset[str],
 ) -> tuple[Resolution, tuple[StaleTransfer, ...]]:
     """Apply guarded, conserving transfer links to paired outgoing/incoming events."""
     if not links:
@@ -261,8 +221,4 @@ def apply_transfers(
 
     if not changed:
         return resolution, tuple(stale)
-    merged = {
-        event.identity: changed.get(event.identity, event)
-        for event in resolution.events
-    }
-    return resolution.with_events(merged).reclassified(), tuple(stale)
+    return resolution.with_events(changed).reclassified(), tuple(stale)

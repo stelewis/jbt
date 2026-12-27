@@ -46,12 +46,7 @@ Record-targeted human edits and supporting document links live in Git-tracked, a
 - `transfers.json` (`jbt link`) records conserving internal cash-transfer links pairing an outgoing `txn_id` and an incoming `txn_id`.
 - `documents.json` (`jbt attach`) records supporting documents (`statement`, `receipt`, `invoice`, `tax`, `notice`, `contract`) archived in `vault/<sha256>` and linked to one or more transactions, accounts, or the entity.
 
-Each entry carries a stable ID, human reason, creation timestamp, and an `expected` guard snapshot of the reviewed source-derived facts:
-
-- `date`
-- `amount`
-- `commodity`
-- `description`
+Each entry has a stable ID and creation timestamp. Corrections and transfers also require a reason. Each transaction target records the reviewed `account`, `date`, `amount`, `commodity` and `description`. The account is the declared key, not a display name or ledger path.
 
 Before applying a correction or transfer link during a build, `jbt` checks both that each target `txn_id` resolves in the merged event set and that every guarded field still matches the event's pre-correction facts. If a target is missing, any guarded fact has changed, or conservation no longer holds, the entry is not applied; it is surfaced explicitly as a stale correction or stale transfer for operator review.
 
@@ -59,7 +54,7 @@ Before applying a correction or transfer link during a build, `jbt` checks both 
 
 - Raw evidence is immutable and tamper-evident on every read, while `out/` can always be deleted and rebuilt deterministically from `vault/` and the Git-tracked inputs.
 - Standing policy (`jbt.toml`, `rules.toml`) stays clean and human-edited, while `fix` only appends to `corrections.json`.
-- A re-import that alters a transaction's date, amount, commodity, or description never silently inherits an old override; the operator sees the exact stale correction and decides how to resolve it.
+- Rebinding an account or revising a guarded fact requires review even if the transaction ID survives.
 - A blocked build or staging failure leaves previous output intact. The two renames are not atomic together: `out/` may briefly disappear, and an interrupted replacement can leave it absent. Read after a successful build; rerun after interruption. Continuous readers would need a different contract.
 - Historical comparison and auditability rely on Git history of the text inputs together with the retained `vault/` archive rather than a dedicated descriptor-pinned replay subsystem.
 
@@ -75,7 +70,7 @@ CLI correction commands would have to rewrite hand-maintained configuration file
 
 ### Guard corrections by `txn_id` alone
 
-An importer upgrade, revised statement, or reused provider key can change the facts under an existing identifier. Checking expected source facts (`date`, `amount`, `commodity`, `description`) prevents silent misapplication.
+An importer upgrade, revised statement or reused provider key can change the facts under an existing identifier. Checking the reviewed facts prevents silent misapplication.
 
 ### Retain per-attempt review directories and wheel-pinned replay descriptors
 

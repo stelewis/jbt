@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jbt.app.manifests import records, required_str
 from jbt.domain.errors import IdentityError
 from jbt.domain.ids import validate_digest
 
@@ -168,14 +169,6 @@ def write_json_atomic(path: Path, payload: object) -> None:
     write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
-def _require_json_str(item: Mapping[str, object], key: str, location: str) -> str:
-    value = item.get(key)
-    if not isinstance(value, str) or not value:
-        message = f"{location}.{key}: expected non-empty string"
-        raise VaultError(message)
-    return value
-
-
 def _parse_bindings_map(raw: object, location: str) -> dict[str, str | None]:
     if not isinstance(raw, dict):
         message = f"{location}: expected object"
@@ -204,34 +197,23 @@ def _parse_str_map(raw: object, location: str) -> dict[str, str]:
 
 def load_sources(root: Path) -> tuple[SourceEntry, ...]:
     """Load the ordered source manifest from sources.json."""
-    path = root / SOURCES_FILENAME
-    if not path.exists():
-        return ()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        message = f"{SOURCES_FILENAME}: invalid JSON: {exc}"
-        raise VaultError(message) from None
-    if not isinstance(raw, list):
-        message = f"{SOURCES_FILENAME}: expected JSON array"
-        raise VaultError(message)
     entries: list[SourceEntry] = []
-    for index, item in enumerate(raw):
-        loc = f"{SOURCES_FILENAME}[{index}]"
-        if not isinstance(item, dict):
-            message = f"{loc}: expected object"
+    seen: set[str] = set()
+    for loc, reference, item in records(
+        root / SOURCES_FILENAME, _SOURCE_ENTRY_KEYS, id_key="reference"
+    ):
+        digest = _require_digest(item.get("sha256"), f"{loc}.sha256")
+        if digest in seen:
+            message = f"{loc}: duplicate source digest {digest}"
             raise VaultError(message)
-        unknown = sorted(set(item) - _SOURCE_ENTRY_KEYS)
-        if unknown:
-            message = f"{loc}: unknown key(s): {', '.join(unknown)}"
-            raise VaultError(message)
+        seen.add(digest)
         entries.append(
             SourceEntry(
-                reference=_require_json_str(item, "reference", loc),
-                sha256=_require_digest(item.get("sha256"), f"{loc}.sha256"),
-                original_name=_require_json_str(item, "original_name", loc),
-                importer=_require_json_str(item, "importer", loc),
-                imported_at=_require_json_str(item, "imported_at", loc),
+                reference=reference,
+                sha256=digest,
+                original_name=required_str(item, "original_name", loc),
+                importer=required_str(item, "importer", loc),
+                imported_at=required_str(item, "imported_at", loc),
                 bindings=_parse_bindings_map(item.get("bindings"), f"{loc}.bindings"),
                 section_hints=_parse_str_map(
                     item.get("section_hints"), f"{loc}.section_hints"

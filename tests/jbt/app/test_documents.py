@@ -14,11 +14,11 @@ from jbt.app.documents import (
     DocumentPeriod,
     plan_vault_projection,
 )
+from jbt.app.imports import import_paths
 from jbt.app.vault import VaultError, clean_archived_source, store_bytes, vault_path
 from jbt.app.workflows import (
     AttachRequest,
     attach_document,
-    import_paths,
     init_project,
     publish_build,
 )

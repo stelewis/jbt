@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from jbt.app.config import ConfigError, decl_record_id, parse_decimal
+from jbt.app.guards import (
+    ExpectedFacts,
+    parse_expected,
+    snapshot_expected,
+    transaction_id,
+)
+from jbt.app.manifests import optional_str, record, records, required_str
+from jbt.app.manual import SplitItem
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
-from jbt.domain.numbers import ExactDecimal, format_decimal
+from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import EventState, LegKind, total
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Container
     from pathlib import Path
 
+    from jbt.app.config import ProjectConfig
     from jbt.model.events import Event, Leg
     from jbt.model.resolution import Resolution
 
@@ -24,24 +32,6 @@ CORRECTIONS_FILENAME = "corrections.json"
 
 class CorrectionError(ValueError):
     """Malformed or invalid correction entry."""
-
-
-@dataclass(frozen=True, slots=True)
-class ExpectedFacts:
-    """Target facts checked before applying a correction."""
-
-    date: str
-    amount: str
-    commodity: str
-    description: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class SplitItem:
-    """One category allocation in a conserving leg split."""
-
-    category: str
-    amount: ExactDecimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +49,24 @@ class Correction:
     tags: tuple[str, ...] = ()
     splits: tuple[SplitItem, ...] = ()
 
+    def __post_init__(self) -> None:
+        """Reject empty or competing edits before storing or applying them."""
+        if not self.reason.strip():
+            message = f"{self.id}: expected non-empty reason"
+            raise CorrectionError(message)
+        if self.category is not None and self.splits:
+            message = f"{self.id}: specify either 'category' or 'splits', not both"
+            raise CorrectionError(message)
+        if (
+            self.category is None
+            and self.payee is None
+            and self.narration is None
+            and not self.tags
+            and not self.splits
+        ):
+            message = f"{self.id}: empty correction"
+            raise CorrectionError(message)
+
 
 @dataclass(frozen=True, slots=True)
 class StaleCorrection:
@@ -69,63 +77,29 @@ class StaleCorrection:
     reason: str
 
 
-def snapshot_expected(event: Event) -> ExpectedFacts:
-    """Capture the stable source-derived facts used to guard a correction."""
-    position_leg = next(
-        (leg for leg in event.legs if leg.kind == LegKind.POSITION),
-        event.legs[0],
-    )
-    return ExpectedFacts(
-        date=event.when.isoformat(),
-        amount=format_decimal(position_leg.amount),
-        commodity=position_leg.commodity.value,
-        description=event.description,
-    )
-
-
-def _req_str(mapping: Mapping[str, object], key: str, location: str) -> str:
-    value = mapping.get(key)
-    if not isinstance(value, str) or not value:
-        message = f"{location}.{key}: expected non-empty string"
-        raise CorrectionError(message)
-    return value
-
-
-def _opt_str(mapping: Mapping[str, object], key: str, location: str) -> str | None:
-    value = mapping.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        message = f"{location}.{key}: expected string or null"
-        raise CorrectionError(message)
-    return value
-
-
-def _parse_expected(raw: object, location: str) -> ExpectedFacts:
-    if not isinstance(raw, dict):
-        message = f"{location}: expected object"
-        raise CorrectionError(message)
-    return ExpectedFacts(
-        date=_req_str(raw, "date", location),
-        amount=_req_str(raw, "amount", location),
-        commodity=_req_str(raw, "commodity", location),
-        description=_opt_str(raw, "description", location),
-    )
+def validate_categories(
+    category: str | None,
+    splits: tuple[SplitItem, ...],
+    known: Container[str],
+    *,
+    location: str,
+) -> None:
+    """Check both hand-written and command-supplied classifications."""
+    for key in (category, *(sp.category for sp in splits)):
+        if key is not None and key not in known:
+            message = f"{location}: unknown category {key!r}"
+            raise CorrectionError(message)
 
 
 def _parse_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        message = f"{location}: expected list"
+    if not isinstance(raw, list) or not raw:
+        message = f"{location}: expected non-empty list"
         raise CorrectionError(message)
     items: list[SplitItem] = []
-    for idx, entry in enumerate(raw):
+    for idx, item in enumerate(raw):
         sloc = f"{location}[{idx}]"
-        if not isinstance(entry, dict):
-            message = f"{sloc}: expected object"
-            raise CorrectionError(message)
-        cat = _req_str(entry, "category", sloc)
+        entry = record(item, {"category", "amount"}, sloc)
+        cat = required_str(entry, "category", sloc)
         try:
             amt = parse_decimal(entry.get("amount"), location=f"{sloc}.amount")
         except ConfigError as exc:
@@ -134,50 +108,40 @@ def _parse_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
     return tuple(items)
 
 
-def load_corrections(root: Path) -> tuple[Correction, ...]:
+def load_corrections(root: Path, config: ProjectConfig) -> tuple[Correction, ...]:
     """Load append-only corrections from corrections.json if present."""
-    path = root / CORRECTIONS_FILENAME
-    if not path.exists():
-        return ()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        message = f"{CORRECTIONS_FILENAME}: invalid JSON: {exc}"
-        raise CorrectionError(message) from None
-    if not isinstance(raw, list):
-        message = f"{CORRECTIONS_FILENAME}: expected JSON array"
-        raise CorrectionError(message)
     items: list[Correction] = []
-    for index, entry in enumerate(raw):
-        loc = f"{CORRECTIONS_FILENAME}[{index}]"
-        if not isinstance(entry, dict):
-            message = f"{loc}: expected object"
-            raise CorrectionError(message)
-        edits = entry.get("set")
-        if not isinstance(edits, dict):
-            message = f"{loc}.set: expected object"
-            raise CorrectionError(message)
+    categories = config.category_map()
+    keys = {"id", "txn_id", "reason", "created_at", "expected", "set"}
+    for loc, identity, entry in records(root / CORRECTIONS_FILENAME, keys):
+        edits = record(
+            entry.get("set"),
+            {"category", "payee", "narration", "tags", "splits"},
+            f"{loc}.set",
+        )
         raw_tags = edits.get("tags", [])
         if not isinstance(raw_tags, list) or not all(
             isinstance(t, str) for t in raw_tags
         ):
             message = f"{loc}.set.tags: expected list of strings"
             raise CorrectionError(message)
-        category = _opt_str(edits, "category", f"{loc}.set")
-        splits = _parse_splits(edits.get("splits"), f"{loc}.set.splits")
-        if category is not None and splits:
-            message = f"{loc}.set: specify either 'category' or 'splits', not both"
-            raise CorrectionError(message)
+        category = optional_str(edits, "category", f"{loc}.set")
+        splits = (
+            _parse_splits(edits["splits"], f"{loc}.set.splits")
+            if "splits" in edits
+            else ()
+        )
+        validate_categories(category, splits, categories, location=f"{loc}.set")
         items.append(
             Correction(
-                id=_req_str(entry, "id", loc),
-                txn_id=_req_str(entry, "txn_id", loc),
-                reason=_req_str(entry, "reason", loc),
-                created_at=_req_str(entry, "created_at", loc),
-                expected=_parse_expected(entry.get("expected"), f"{loc}.expected"),
+                id=identity,
+                txn_id=transaction_id(entry, "txn_id", loc),
+                reason=required_str(entry, "reason", loc),
+                created_at=required_str(entry, "created_at", loc),
+                expected=parse_expected(entry.get("expected"), f"{loc}.expected"),
                 category=category,
-                payee=_opt_str(edits, "payee", f"{loc}.set"),
-                narration=_opt_str(edits, "narration", f"{loc}.set"),
+                payee=optional_str(edits, "payee", f"{loc}.set"),
+                narration=optional_str(edits, "narration", f"{loc}.set"),
                 tags=tuple(raw_tags),
                 splits=splits,
             )
@@ -185,22 +149,15 @@ def load_corrections(root: Path) -> tuple[Correction, ...]:
     return tuple(items)
 
 
-def append_correction(root: Path, correction: Correction) -> None:
-    """Append one correction atomically to corrections.json."""
-    existing = list(load_corrections(root))
-    existing.append(correction)
+def save_corrections(root: Path, existing: tuple[Correction, ...]) -> None:
+    """Atomically replace the complete correction manifest."""
     payload = [
         {
             "id": item.id,
             "txn_id": item.txn_id,
             "reason": item.reason,
             "created_at": item.created_at,
-            "expected": {
-                "date": item.expected.date,
-                "amount": item.expected.amount,
-                "commodity": item.expected.commodity,
-                "description": item.expected.description,
-            },
+            "expected": item.expected.to_json(),
             "set": {
                 key: value
                 for key, value in (
@@ -227,11 +184,6 @@ def append_correction(root: Path, correction: Correction) -> None:
         for item in existing
     ]
     write_json_atomic(root / CORRECTIONS_FILENAME, payload)
-
-
-def next_correction_id(existing: tuple[Correction, ...]) -> str:
-    """Generate the next sequential human-readable correction ID."""
-    return f"corr-{len(existing) + 1:04d}"
 
 
 def validate_splits(
@@ -344,13 +296,13 @@ def apply_corrections(
                 )
             )
             continue
-        updated = _apply_to_event(event, correction)
+        try:
+            updated = _apply_to_event(event, correction)
+        except CorrectionError as exc:
+            stale.append(StaleCorrection(correction.id, correction.txn_id, str(exc)))
+            continue
         by_id[correction.txn_id] = updated
         changed[updated.identity] = updated
     if not changed:
         return resolution, tuple(stale)
-    merged = {
-        event.identity: changed.get(event.identity, event)
-        for event in resolution.events
-    }
-    return resolution.with_events(merged).reclassified(), tuple(stale)
+    return resolution.with_events(changed).reclassified(), tuple(stale)

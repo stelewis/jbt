@@ -5,7 +5,14 @@ from __future__ import annotations
 import tomllib
 from typing import TYPE_CHECKING
 
-from jbt.app.config import ConfigError, decl_record_id, parse_date, parse_decimal
+from jbt.app.config import (
+    ConfigError,
+    ProjectConfig,
+    decl_record_id,
+    parse_date,
+    parse_decimal,
+    reject_unknown_keys,
+)
 from jbt.domain.assignments import (
     EventReviewAssignment,
     EventTagsAssignment,
@@ -13,7 +20,7 @@ from jbt.domain.assignments import (
     EventTextField,
     LegCategoryAssignment,
 )
-from jbt.domain.ids import EntityId, SemanticKey
+from jbt.domain.ids import SemanticKey
 from jbt.domain.quantity import ReviewState
 from jbt.domain.rules import MatchType, MatchValue, Operator, Predicate
 from jbt.model.policy import Validity
@@ -138,12 +145,41 @@ def _parse_assignments(raw: object, rule_id: str) -> tuple[RuleAssignment, ...]:
     )
 
 
-def load_rules(root: Path, entity: EntityId) -> tuple[Rule, ...]:
+def _validate_references(rule: Rule, references: Mapping[str, set[str]]) -> None:
+    for predicate in rule.predicates:
+        allowed = references.get(predicate.field.value)
+        if allowed is None:
+            continue
+        for operand in predicate.operands:
+            if isinstance(operand, SemanticKey) and operand.value not in allowed:
+                message = (
+                    f"rule.{rule.key.value}: unknown {predicate.field.value} "
+                    f"{operand.value!r}"
+                )
+                raise ConfigError(message)
+    for assignment in rule.assignments:
+        if (
+            isinstance(assignment, LegCategoryAssignment)
+            and assignment.category is not None
+            and assignment.category.value not in references["postings.category_id"]
+        ):
+            key = assignment.category.value
+            message = f"rule.{rule.key.value}.set: unknown category {key!r}"
+            raise ConfigError(message)
+
+
+def load_rules(root: Path, config: ProjectConfig) -> tuple[Rule, ...]:
     """Load standing classification rules from rules.toml if present."""
     path = root / RULES_FILENAME
     if not path.exists():
         return ()
     data = tomllib.loads(path.read_text(encoding="utf-8"))
+    reject_unknown_keys(data, {"rule"}, RULES_FILENAME)
+    references = {
+        "postings.account_id": set(config.account_map()),
+        "postings.category_id": set(config.category_map()),
+        "postings.commodity_id": config.currencies() | set(config.instrument_map()),
+    }
     raw_rules = data.get("rule", [])
     if not isinstance(raw_rules, list):
         message = "rules.toml: 'rule' must be an array of tables ([[rule]])"
@@ -154,6 +190,11 @@ def load_rules(root: Path, entity: EntityId) -> tuple[Rule, ...]:
         if not isinstance(entry, dict):
             message = f"rules.toml: rule[{order}] must be a table"
             raise ConfigError(message)
+        reject_unknown_keys(
+            entry,
+            {"id", "equals", "contains", "in", "set"},
+            f"rules.toml.rule[{order}]",
+        )
         raw_id = entry.get("id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             message = f"rule[{order}].id: expected non-empty string"
@@ -163,16 +204,16 @@ def load_rules(root: Path, entity: EntityId) -> tuple[Rule, ...]:
             message = f"rules.toml: duplicate rule id {rule_id!r}"
             raise ConfigError(message)
         seen.add(rule_id)
-        rules.append(
-            Rule(
-                key=SemanticKey(rule_id),
-                declaration=decl_record_id(entity, f"rule-{rule_id}"),
-                order=order,
-                validity=Validity(None, None),
-                predicates=_parse_predicates(entry, rule_id),
-                assignments=_parse_assignments(entry.get("set"), rule_id),
-            )
+        rule = Rule(
+            key=SemanticKey(rule_id),
+            declaration=decl_record_id(config.entity, f"rule-{rule_id}"),
+            order=order,
+            validity=Validity(None, None),
+            predicates=_parse_predicates(entry, rule_id),
+            assignments=_parse_assignments(entry.get("set"), rule_id),
         )
+        _validate_references(rule, references)
+        rules.append(rule)
     return tuple(rules)
 
 

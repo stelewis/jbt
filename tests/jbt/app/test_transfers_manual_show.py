@@ -9,8 +9,9 @@ from click.testing import CliRunner
 
 from jbt.app.build import run_build
 from jbt.app.cli import cli
-from jbt.app.corrections import CorrectionError, SplitItem
+from jbt.app.corrections import CorrectionError
 from jbt.app.formatters import format_show
+from jbt.app.manual import SplitItem
 from jbt.app.transfers import TransferError
 from jbt.app.workflows import (
     fix_transaction,
@@ -219,3 +220,18 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
     _, errors, _ = loader.load_string(ledger)
     assert errors == []
     assert "Assets:Transfers:In-Transit" in ledger
+
+    # Reassigning a manual entry preserves its ID and amount, not its review.
+    fix = fix_transaction(tmp_path, out_txn.identity.value, payee="Bank")
+    path = tmp_path / "manual.toml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            'account = "checking"', 'account = "cash"'
+        ),
+        encoding="utf-8",
+    )
+    changed = run_build(tmp_path)
+    assert not changed.ok
+    assert [s.transfer_id for s in changed.stale_transfers] == [link.id]
+    assert [s.correction_id for s in changed.stale_corrections] == [fix.id]
+    assert len(changed.uncategorized) == 2

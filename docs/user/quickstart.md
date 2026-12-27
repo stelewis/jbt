@@ -113,7 +113,9 @@ jbt attach ~/Downloads/1099.pdf --root "$ROOT" --account checking --date 2026-03
 jbt add --root "$ROOT" --date 2026-01-10 --account cash --amount -4.50 --category expenses --payee "Corner Cafe" --narration "Coffee"
 ```
 
-Every fix, transfer link, and transaction document attachment records an expected-facts guard (`date`, `amount`, `commodity`, `description`, plus `account` for documents) in `corrections.json`, `transfers.json`, or `documents.json`. If a future re-import changes an underlying bank record, `jbt build` flags the stale edit or attachment instead of silently misapplying it. Manual entries are stored in Git-tracked `manual.toml`.
+Every fix, transfer link and transaction attachment records the reviewed account, date, amount, commodity and description. For example, moving an entry in `manual.toml` from checking to savings keeps its transaction ID but makes the old link stale. Review the affected entry in `corrections.json`, `transfers.json` or `documents.json` before publishing.
+
+Declare accounts, cash currencies and categories before using them. If a command reports an unknown field or duplicate ID, correct the named input; appending an edit will not discard the invalid field or choose between conflicting records.
 
 ## 6. Brokerage lots and average-cost pools
 

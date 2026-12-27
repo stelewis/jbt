@@ -74,7 +74,7 @@ A source-local pass cannot certify a model that later dropped a transaction. An 
 | Source manifest (`sources.json`) | Git-tracked record of archived files, selected importers, scopes, and confirmed section-to-account bindings |
 | Configuration (`jbt.toml`) | Git-tracked entity, accounts, instruments, opening inventories, civil-time and balance conventions, booking policies, tolerances, and sink paths |
 | Rules (`rules.toml`) | Git-tracked repeatable classification and enrichment rules evaluated in declared order |
-| Corrections (`corrections.json`) | Git-tracked, append-only record-targeted edits guarded by expected source facts (`date`, `amount`, `commodity`, `description`) |
+| Corrections (`corrections.json`) | Git-tracked, append-only record-targeted edits guarded by the reviewed transaction facts under [ADR 0012](../adr/0012-local-vault-and-guarded-corrections.md) |
 | Authored records | Versioned manual transactions, opening inventories, prices, notes, and imported legacy evidence |
 
 A booking policy belongs in `jbt.toml`; repeatable classification belongs in `rules.toml`; a decision about one particular transaction belongs in `corrections.json`. All three are Git-tracked inputs with explicit precedence.
@@ -279,7 +279,7 @@ Plugins are reviewed executable code. Source files and configuration cannot name
 | Preserve evidence | `jbt import` copies raw bytes into `vault/<sha256>` and records confirmed account bindings in `sources.json` without deleting the original file. |
 | Rebuild | `jbt build` validates inputs, runs the full deterministic pipeline, reconciles balances, and publishes the configured outputs together. |
 | Review | `jbt review` surfaces uncategorized movements, stale corrections, reconciliation status (`ok` / `fail` / `unverified`), and unsupported source items. |
-| Correct | `jbt fix` appends a guarded entry to `corrections.json` targeting a transaction ID with its expected source facts (`date`, `amount`, `commodity`, `description`). |
+| Correct | `jbt fix` appends a guarded entry to `corrections.json` targeting a transaction ID. |
 
 Financial policy lives in Git-tracked inputs (`jbt.toml`, `rules.toml`, `corrections.json`). Display flags change presentation only. Optional suggestion tools propose inputs for review without participating in deterministic builds.
 

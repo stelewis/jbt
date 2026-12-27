@@ -13,37 +13,12 @@ import click
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from jbt.app.corrections import SplitItem
     from jbt.app.documents import DocumentKind, DocumentPeriod
-    from jbt.app.workflows import BindAction, ImportItem
+    from jbt.app.imports import BindAction, ImportItem
+    from jbt.app.manual import SplitItem
 
 _CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 _AS_OF_HELP = "Reporting date (defaults to the latest dated evidence, not today)."
-
-
-def _cli_errors() -> tuple[type[Exception], ...]:
-    from jbt.app.config import ConfigError  # noqa: PLC0415
-    from jbt.app.corrections import CorrectionError  # noqa: PLC0415
-    from jbt.app.documents import DocumentError  # noqa: PLC0415
-    from jbt.app.transfers import TransferError  # noqa: PLC0415
-    from jbt.app.vault import VaultError  # noqa: PLC0415
-
-    return (
-        OSError,
-        ConfigError,
-        CorrectionError,
-        DocumentError,
-        TransferError,
-        VaultError,
-        ValueError,
-    )
-
-
-def _build_errors() -> tuple[type[Exception], ...]:
-    from jbt.sinks.beancount import BeancountRenderError  # noqa: PLC0415
-    from jbt.sinks.parquet import ParquetRenderError  # noqa: PLC0415
-
-    return (*_cli_errors(), BeancountRenderError, ParquetRenderError)
 
 
 class _IsoDateParam(click.ParamType):
@@ -77,13 +52,16 @@ def _parse_bind_args(raw: Sequence[str]) -> dict[str, str | None]:
         sec, target = item.split("=", 1)
         sec = sec.strip()
         target = target.strip()
+        if not sec or not target or sec in bindings:
+            message = f"empty or repeated section binding {item!r}"
+            raise ValueError(message)
         bindings[sec] = None if target.lower() in {"ignore", "none", "-"} else target
     return bindings
 
 
 def _parse_split_args(raw: Sequence[str]) -> tuple[SplitItem, ...]:
     from jbt.app.config import parse_decimal  # noqa: PLC0415
-    from jbt.app.corrections import SplitItem  # noqa: PLC0415
+    from jbt.app.manual import SplitItem  # noqa: PLC0415
 
     items: list[SplitItem] = []
     for entry in raw:
@@ -108,7 +86,7 @@ def _interactive_prompter(
     hint: str,
     account_keys: tuple[str, ...],
 ) -> str | BindAction:
-    from jbt.app.workflows import BindAction  # noqa: PLC0415
+    from jbt.app.imports import BindAction  # noqa: PLC0415
 
     choices = [*account_keys, BindAction.IGNORE.value, BindAction.SKIP.value]
     choice = click.prompt(
@@ -167,13 +145,13 @@ def cmd_init(root: Path, entity: str, vault: str | None, inbox: str | None) -> N
 
     try:
         init_project(root, entity=entity, vault=vault, inbox=inbox)
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     click.echo(f"Initialized jbt workspace in {root}")
 
 
 def _echo_import_item(item: ImportItem, *, dry_run: bool) -> None:
-    from jbt.app.workflows import (  # noqa: PLC0415
+    from jbt.app.imports import (  # noqa: PLC0415
         ArchivedItem,
         ArchiveStatus,
         ImportErrorItem,
@@ -221,7 +199,7 @@ def _echo_import_item(item: ImportItem, *, dry_run: bool) -> None:
 def _echo_import_summary(
     items: Sequence[ImportItem], *, dry_run: bool, clean: bool
 ) -> None:
-    from jbt.app.workflows import (  # noqa: PLC0415
+    from jbt.app.imports import (  # noqa: PLC0415
         ArchivedItem,
         ArchiveStatus,
         ImportErrorItem,
@@ -308,7 +286,7 @@ def cmd_import(
     clean: bool,
 ) -> None:
     """Archive and import source files, directories, or the configured inbox."""
-    from jbt.app.workflows import import_paths  # noqa: PLC0415
+    from jbt.app.imports import import_paths  # noqa: PLC0415
 
     try:
         explicit = _parse_bind_args(bind_args)
@@ -323,7 +301,7 @@ def cmd_import(
             dry_run=dry_run,
             clean=clean,
         )
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
 
     if dry_run:
@@ -380,7 +358,7 @@ def cmd_build(
     except BuildBlockedError as exc:
         if beancount:
             _fail(exc)
-    except _build_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     if as_json:
         click.echo(json.dumps(build_json(result), indent=2))
@@ -412,7 +390,7 @@ def cmd_review(
 
     try:
         result = run_build(root, as_of=as_of)
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     if as_json:
         click.echo(json.dumps(review_json(result), indent=2))
@@ -470,7 +448,7 @@ def cmd_fix(
             reason=reason,
             as_of=as_of,
         )
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     click.echo(f"Recorded {correction.id} for {correction.txn_id}")
 
@@ -510,7 +488,7 @@ def cmd_link(
             reason=reason,
             as_of=as_of,
         )
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     click.echo(
         f"Linked {link.id}: {link.outgoing_txn_id[:12]} -> {link.incoming_txn_id[:12]}"
@@ -553,14 +531,10 @@ def cmd_add(  # noqa: PLR0913, PLR0917
 ) -> None:
     """Add a manual transaction to manual.toml."""
     from jbt.app.config import parse_decimal  # noqa: PLC0415
-    from jbt.app.manual import ManualSplit, ManualTransaction  # noqa: PLC0415
+    from jbt.app.manual import ManualTransaction  # noqa: PLC0415
     from jbt.app.workflows import add_manual_transaction  # noqa: PLC0415
 
     try:
-        parsed_splits = tuple(
-            ManualSplit(category=sp.category, amount=sp.amount)
-            for sp in _parse_split_args(split_args)
-        )
         item = add_manual_transaction(
             root,
             ManualTransaction(
@@ -572,10 +546,10 @@ def cmd_add(  # noqa: PLR0913, PLR0917
                 category=category,
                 payee=payee,
                 narration=narration,
-                splits=parsed_splits,
+                splits=_parse_split_args(split_args),
             ),
         )
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     click.echo(f"Added manual transaction {item.id} to manual.toml")
 
@@ -726,7 +700,7 @@ def cmd_attach(  # noqa: PLR0913, PLR0917
                 clean=clean,
             ),
         )
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
 
     clean_tag = (
@@ -777,7 +751,7 @@ def cmd_show(
     try:
         result = run_build(root, as_of=as_of)
         output = format_show(result, txn_id)
-    except _cli_errors() as exc:
+    except (OSError, ValueError) as exc:
         _fail(exc)
     click.echo(output)
 

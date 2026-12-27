@@ -13,8 +13,9 @@ from beancount import loader
 
 from jbt.app.build import run_build
 from jbt.app.config import ConfigError, load_config
+from jbt.app.imports import ArchivedItem, import_paths
 from jbt.app.reconcile import ReconciliationStatus
-from jbt.app.workflows import ArchivedItem, import_paths, init_project, publish_build
+from jbt.app.workflows import init_project, publish_build
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
@@ -453,8 +454,7 @@ def _write_action_project(
         'currency = "USD"\n'
         'basis = "trade_date"\n'
         'beancount = "Assets:Broker:Cash"\n'
-        'beancount_holdings = { parent = "Assets:Broker:Parent", '
-        'child = "Assets:Broker:Child", acquirer = "Assets:Broker:Acquirer" }\n'
+        'beancount_holdings = { parent = "Assets:Broker:Parent" }\n'
         'opening = { date = 2026-01-01, amount = "100.00" }\n'
         f"opening_lots = [\n{opening_lots}\n]\n"
         "\n"
