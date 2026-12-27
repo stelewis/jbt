@@ -64,7 +64,7 @@ Sinks may flatten these distinctions into account paths and metadata. They must 
 
 ## Consequences
 
-Booking and reconciliation operate on typed positions and evidenced movements rather than one universal signed inventory. Assertions remain within an account but distinguish position-level scope from explicitly net scope, with a declared measurement and recognition basis. Gross claims against different counterparties cannot be checked by one net currency total; a cash balance cannot validate a contract's notional or reference state. The [tabular contract](../design/analysis-boundary.md#balances-prices-and-actions) owns scope fields and completeness checks.
+Booking and reconciliation need typed positions and evidenced movements rather than one universal signed inventory. Gross claims against different counterparties cannot be checked by one net currency total; a cash balance cannot validate a contract's notional or reference state. Require explicit assertion scope when a workflow distinguishes multiple positions in one account and commodity.
 
 Declared counterparty, custody, and contract terms create input obligations but make debts, short obligations, collateral, and derivative lifecycles representable. Kind alone is not a risk calculation, and recording an event does not certify an unstated market-path inference.
 

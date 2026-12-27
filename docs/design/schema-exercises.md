@@ -1,8 +1,8 @@
 # Schema Handoff Exercises
 
-These synthetic exercises test whether an independent implementer can carry the [acceptance histories](./acceptance.md) through the [tables](./analysis-boundary.md) and [declaration payloads](./declarations.md). Use projections for contracts with a producing workflow. Future-only histories preserve equations, unresolved choices and counterexamples without specifying a production schema.
+These synthetic exercises explore how an independent implementer could represent the [acceptance histories](./acceptance.md). Compare the required distinctions with the [published outputs](../developer/outputs.md) when a producing workflow needs them. Future-only histories preserve equations, unresolved choices and counterexamples without specifying a production schema.
 
-IDs below are readable aliases for generated IDs, all within entity `E`. Published rows use canonical IDs and exact revision digests. Table projections omit only unrelated descriptive/date/provenance columns, which the fixture must populate from its synthetic evidence. They do not define relaxed table schemas. Decimal notation in tables expands to normalized `N` with null source scale unless precision is explicitly stated. Every example uses recognized events unless specified otherwise; null and zero are never interchangeable.
+IDs below are readable aliases within entity `E`. The examples omit unrelated descriptive, date and provenance fields. Decimal notation denotes exact values. Every example uses recognized events unless specified otherwise; null and zero are never interchangeable.
 
 ## One brokerage account, several relationships
 

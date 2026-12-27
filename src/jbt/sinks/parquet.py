@@ -8,16 +8,19 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from jbt.app.documents import plan_document_paths
 from jbt.domain.numbers import ExactDecimal, format_decimal
-from jbt.domain.quantity import absolute
+from jbt.domain.quantity import absolute, total
 from jbt.domain.time import DATE_ROLES, TimeRole
 from jbt.model.booking.policy import Pool
 from jbt.model.events import event_dates
 
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
-    from jbt.model.booking.engine import Book
+    from jbt.app.documents import ProjectedDocument
+    from jbt.model.booking.records import Disposal, Weight
+    from jbt.model.events import Event, Leg
+
+    type Postings = dict[str, tuple[Event, Leg]]
 
 _DEC_PRECISION = 38
 _DEC_SCALE = 10
@@ -113,10 +116,7 @@ def _instruments_table(result: BuildResult) -> pa.Table:
 
 def _transactions_table(result: BuildResult) -> pa.Table:
     entity = result.config.entity.value
-    step_order = {
-        step.event.value: seq
-        for seq, step in enumerate(result.book.ordering.steps, start=1)
-    }
+    step_order = result.book.ordering.event_sequence()
     posted_idx = DATE_ROLES.index(TimeRole.POSTED)
     traded_idx = DATE_ROLES.index(TimeRole.TRADED)
     rows = []
@@ -161,32 +161,73 @@ def _transactions_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _postings_table(result: BuildResult) -> pa.Table:
-    entity = result.config.entity.value
-    weight_by_posting = {w.posting.value: w for w in result.book.weights}
-    rows = []
-    for event in result.book.resolution.events:
+def _index_postings(events: tuple[Event, ...]) -> Postings:
+    postings: Postings = {}
+    for event in events:
         for leg in event.legs:
             pid = event.leg_id(leg).value
-            weight = weight_by_posting.get(pid)
-            rows.append(
-                {
-                    "entity_id": entity,
-                    "txn_id": event.identity.value,
-                    "posting_id": pid,
-                    "leg_key": leg.key.value,
-                    "kind": leg.kind.value,
-                    "role": leg.role.value,
-                    "account_id": leg.account.value if leg.account else None,
-                    "position_id": leg.position.value if leg.position else None,
-                    "category_id": leg.category.value if leg.category else None,
-                    "commodity_id": leg.commodity.value,
-                    "amount": _dec(leg.amount),
-                    "amount_scale": leg.amount.scale,
-                    "weight_amount": _dec(weight.amount) if weight else None,
-                    "weight_commodity": weight.commodity.value if weight else None,
-                }
-            )
+            if pid in postings:
+                message = (
+                    f"duplicate posting {pid} in transaction {event.identity.value}"
+                )
+                raise ParquetRenderError(message)
+            postings[pid] = event, leg
+    return postings
+
+
+def _inventory_posting(postings: Postings, pid: str) -> tuple[Event, Leg]:
+    try:
+        return postings[pid]
+    except KeyError:
+        message = f"inventory change refers to missing posting {pid}"
+        raise ParquetRenderError(message) from None
+
+
+def _posting_weights(
+    weights: tuple[Weight, ...],
+) -> dict[str, tuple[ExactDecimal, str]]:
+    amounts: dict[str, tuple[ExactDecimal, str]] = {}
+    for weight in weights:
+        pid = weight.posting.value
+        currency = weight.commodity.value
+        amount = weight.amount
+        if pid in amounts:
+            prior, prior_currency = amounts[pid]
+            if currency != prior_currency:
+                message = (
+                    f"posting {pid} has mixed weight currencies "
+                    f"{prior_currency} and {currency}"
+                )
+                raise ParquetRenderError(message)
+            amount = total((prior, amount))
+        amounts[pid] = amount, currency
+    return amounts
+
+
+def _postings_table(result: BuildResult, postings: Postings) -> pa.Table:
+    entity = result.config.entity.value
+    weight_by_posting = _posting_weights(result.book.weights)
+    rows = []
+    for pid, (event, leg) in postings.items():
+        amount, currency = weight_by_posting.get(pid, (None, None))
+        rows.append(
+            {
+                "entity_id": entity,
+                "txn_id": event.identity.value,
+                "posting_id": pid,
+                "leg_key": leg.key.value,
+                "kind": leg.kind.value,
+                "role": leg.role.value,
+                "account_id": leg.account.value if leg.account else None,
+                "position_id": leg.position.value if leg.position else None,
+                "category_id": leg.category.value if leg.category else None,
+                "commodity_id": leg.commodity.value,
+                "amount": _dec(leg.amount),
+                "amount_scale": leg.amount.scale,
+                "weight_amount": _dec(amount),
+                "weight_commodity": currency,
+            }
+        )
     schema = pa.schema(
         [
             ("entity_id", pa.string()),
@@ -208,33 +249,22 @@ def _postings_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _lots_table(result: BuildResult) -> pa.Table:
+def _lots_table(result: BuildResult, postings: Postings) -> pa.Table:
     entity = result.config.entity.value
-    posting_to_txn = {
-        event.leg_id(leg).value: (
-            event.identity.value,
-            leg.account.value if leg.account else None,
-            leg.commodity.value,
-        )
-        for event in result.book.resolution.events
-        for leg in event.legs
-    }
     rows = []
     for change in result.book.changes:
-        txn_id, acc_id, comm_id = posting_to_txn.get(
-            change.posting.value, (None, None, None)
-        )
+        event, leg = _inventory_posting(postings, change.posting.value)
         is_pool = isinstance(change.asset, Pool)
         lot_id = change.asset.identity.value
         rows.append(
             {
                 "entity_id": entity,
                 "lot_id": lot_id,
-                "txn_id": txn_id,
+                "txn_id": event.identity.value,
                 "posting_id": change.posting.value,
                 "position_id": change.position.value,
-                "account_id": acc_id,
-                "commodity_id": comm_id,
+                "account_id": leg.account.value if leg.account else None,
+                "commodity_id": leg.commodity.value,
                 "currency": change.asset.currency.value,
                 "acquired_date": None if is_pool else change.asset.acquired,
                 "origin": None if is_pool else change.asset.origin.value,
@@ -269,39 +299,26 @@ def _lots_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _disposals_table(book: Book) -> pa.Table:
-    posting_info = {
-        event.leg_id(leg).value: (
-            event.identity.value,
-            event.when,
-            leg.account.value if leg.account else None,
-            leg.commodity.value,
-        )
-        for event in book.resolution.events
-        for leg in event.legs
-    }
-
+def _disposals_table(disposals: tuple[Disposal, ...], postings: Postings) -> pa.Table:
     rows = []
-    for disposal in book.disposals:
+    for disposal in disposals:
         change = disposal.change
-        txn_id, disposed_date, acc_id, comm_id = posting_info.get(
-            change.posting.value, (None, None, None, None)
-        )
+        event, leg = _inventory_posting(postings, change.posting.value)
         is_pool = isinstance(change.asset, Pool)
         cost_total, book_gain = disposal.cost_and_gain()
         rows.append(
             {
                 "entity_id": disposal.identity.entity.value,
                 "disposal_id": disposal.identity.value,
-                "txn_id": txn_id,
+                "txn_id": event.identity.value,
                 "posting_id": change.posting.value,
                 "lot_id": change.asset.identity.value,
                 "position_id": change.position.value,
-                "account_id": acc_id,
-                "commodity_id": comm_id,
+                "account_id": leg.account.value if leg.account else None,
+                "commodity_id": leg.commodity.value,
                 "currency": change.asset.currency.value,
                 "acquired_date": None if is_pool else change.asset.acquired,
-                "disposed_date": disposed_date,
+                "disposed_date": event.when,
                 "units": _dec(absolute(change.units)),
                 "cost_principal": _dec(disposal.cost_principal),
                 "cost_fees": _dec(disposal.cost_fees),
@@ -398,9 +415,10 @@ def _prices_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _documents_table(result: BuildResult) -> pa.Table:
+def _documents_table(
+    result: BuildResult, links: tuple[ProjectedDocument, ...]
+) -> pa.Table:
     entity = result.config.entity.value
-    plan = plan_document_paths(result.sources, result.documents)
     rows = [
         {
             "entity_id": entity,
@@ -416,7 +434,7 @@ def _documents_table(result: BuildResult) -> pa.Table:
             "projected_path": link.projected_path,
             "original_name": link.doc.original_name,
         }
-        for link in plan.document_links
+        for link in links
     ]
     schema = pa.schema(
         [
@@ -437,17 +455,21 @@ def _documents_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def render_parquet_tables(result: BuildResult) -> dict[str, bytes]:
-    """Serialize the 9 analytical tables directly from BuildResult."""
-    tables = {
-        "tables/accounts.parquet": _accounts_table(result),
-        "tables/instruments.parquet": _instruments_table(result),
-        "tables/transactions.parquet": _transactions_table(result),
-        "tables/postings.parquet": _postings_table(result),
-        "tables/lots.parquet": _lots_table(result),
-        "tables/disposals.parquet": _disposals_table(result.book),
-        "tables/balances.parquet": _balances_table(result),
-        "tables/prices.parquet": _prices_table(result),
-        "tables/documents.parquet": _documents_table(result),
+def render_parquet_tables(
+    result: BuildResult, links: tuple[ProjectedDocument, ...]
+) -> dict[str, bytes]:
+    """Encode one Arrow table at a time, retaining only publication bytes."""
+    postings = _index_postings(result.book.resolution.events)
+    return {
+        "tables/accounts.parquet": _encode_table(_accounts_table(result)),
+        "tables/instruments.parquet": _encode_table(_instruments_table(result)),
+        "tables/transactions.parquet": _encode_table(_transactions_table(result)),
+        "tables/postings.parquet": _encode_table(_postings_table(result, postings)),
+        "tables/lots.parquet": _encode_table(_lots_table(result, postings)),
+        "tables/disposals.parquet": _encode_table(
+            _disposals_table(result.book.disposals, postings)
+        ),
+        "tables/balances.parquet": _encode_table(_balances_table(result)),
+        "tables/prices.parquet": _encode_table(_prices_table(result)),
+        "tables/documents.parquet": _encode_table(_documents_table(result, links)),
     }
-    return {path: _encode_table(table) for path, table in tables.items()}

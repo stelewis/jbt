@@ -910,7 +910,7 @@ def test_beancount_emits_close_directive_after_closed_date(tmp_path: Path) -> No
 
     res = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert res.ok
-    ledger = render_beancount(res, validate=True)
+    ledger = render_beancount(res, ())
     assert "2026-01-26 balance Assets:Bank:Checking  0 USD" in ledger
     assert "2026-01-26 close Assets:Bank:Checking" in ledger
     assert ledger.index("2026-01-26 balance") < ledger.index("2026-01-26 close")

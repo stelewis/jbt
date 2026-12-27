@@ -442,14 +442,6 @@ class ProjectedDocument:
 
 
 @dataclass(frozen=True, slots=True)
-class DocumentPathPlan:
-    """Pure, deterministic relative paths under out/documents/ for all vault entries."""
-
-    paths_by_dest: dict[str, str]
-    document_links: tuple[ProjectedDocument, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class VaultProjection:
     """Resolved symlink map and document links ready for staging."""
 
@@ -490,7 +482,8 @@ def _claim_projection_path(
         if existing is None or existing == sha256:
             claimed[rel_path] = sha256
             return rel_path
-    return candidates[-1]
+    message = f"cannot allocate a unique document path for {candidates[0]!r}"
+    raise VaultError(message)
 
 
 def _source_folder_and_stem(entry: SourceEntry) -> tuple[str, str]:
@@ -519,10 +512,10 @@ def _target_coords(target: DocumentTarget) -> tuple[str, DocumentTargetKind, str
     return _ENTITY_FOLDER, DocumentTargetKind.ENTITY, DocumentTargetKind.ENTITY.value
 
 
-def plan_document_paths(
+def _document_paths(
     sources: Sequence[SourceEntry],
     documents: Sequence[DocumentEntry],
-) -> DocumentPathPlan:
+) -> tuple[dict[str, str], tuple[ProjectedDocument, ...]]:
     """Compute deterministic out/documents/ paths for sources and documents."""
     claimed: dict[str, str] = {}
     for src in sorted(sources, key=lambda s: (s.reference, s.sha256)):
@@ -546,7 +539,7 @@ def plan_document_paths(
                     projected_path=rel_path,
                 )
             )
-    return DocumentPathPlan(paths_by_dest=claimed, document_links=tuple(links))
+    return claimed, tuple(links)
 
 
 def plan_vault_projection(
@@ -564,10 +557,10 @@ def plan_vault_projection(
             message = f"{kind} directory cannot reside inside {out_resolved}"
             raise VaultError(message)
 
-    plan = plan_document_paths(sources, documents)
+    paths, links = _document_paths(sources, documents)
     use_relative = vault_resolved.is_relative_to(root_resolved)
     symlinks: dict[str, Path] = {}
-    for rel_path, digest in sorted(plan.paths_by_dest.items()):
+    for rel_path, digest in paths.items():
         target_blob = vault_path(vault_resolved, digest)
         if use_relative:
             dest_parent = (out_resolved / rel_path).parent
@@ -575,4 +568,4 @@ def plan_vault_projection(
         else:
             link_target = target_blob
         symlinks[rel_path] = link_target
-    return VaultProjection(symlinks=symlinks, document_links=plan.document_links)
+    return VaultProjection(symlinks=symlinks, document_links=links)

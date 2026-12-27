@@ -162,7 +162,7 @@ def resolve_importer(name: str) -> Importer:
 
 
 def active_balance_points(
-    config: ProjectConfig,
+    accounts: Mapping[str, AccountConfig],
     balances: tuple[ObservedBalance, ...],
     as_of: date | None,
 ) -> tuple[ObservedBalance, ...]:
@@ -171,7 +171,6 @@ def active_balance_points(
     Equal amounts at one boundary share the last source reference.
     Conflicting amounts remain separate assertions.
     """
-    accounts = config.account_map()
     grouped: dict[tuple[str, str, date], dict[BoundedRational, ObservedBalance]] = {}
     for point in balances:
         acc = accounts.get(point.account)

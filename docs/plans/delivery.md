@@ -5,7 +5,7 @@ date_created: 2026-08-19
 
 # Delivery Plan
 
-Implement the full system, building on the [implemented architecture](../developer/architecture.md). The [target architecture](../design/target-architecture.md) and [analytical contract](../design/analysis-boundary.md) define the full system; [acceptance cases](../design/acceptance.md) define expected behavior.
+Build on the [implemented architecture](../developer/architecture.md) and [published outputs](../developer/outputs.md). The [target architecture](../design/target-architecture.md) and [acceptance cases](../design/acceptance.md) describe intended behavior beyond the current workflows.
 
 The [deferred-scope register](../developer/deferred-scope.md) records unsupported capabilities and the evidence needed to reconsider them.
 
@@ -19,17 +19,9 @@ Before implementing a processor, select small conformance examples covering its 
 
 A slice exits when its processor produces those expected results, with representative integration proof through the affected boundaries. Test transformations directly; do not publish or replay every fixture merely to assert financial meaning. Reuse conformance fixtures as independently calculated expectations, not self-generated snapshots. Representation proof does not certify an unimplemented processor; unsupported families must fail explicitly.
 
-## 2. Complete ingestion and the correction workflow — Completed
+## Baseline through step 3
 
-Local custody, format ingestion, ordered rules, expected-facts guarded corrections and splits, guarded conserving cash transfers, manual entries, transaction inspection (`show`), source-stated revisions (`replace`/`delete`), keyless and cross-scope overlap blocking, unbound-section checks, automatic balance reconciliation (`ok` / `fail` / `unverified`), blocking statement coverage checks (`coverage` in `jbt.toml` evaluated against `--as-of`), and staged publication to Parquet and optional Beancount are implemented. Multi-feed overlapping-source authority and manual statement replacement remain in the [deferred-scope register](../developer/deferred-scope.md).
-
-**Exit (met):** repeated evidence does not duplicate events; distinct identical purchases remain distinct; revised sources and changed or retracted correction targets produce explicit stale-correction review; coverage checks evaluate against the declared horizon; users can fix any output through its transaction ID without editing generated files.
-
-## 3. Implement inventory and corporate actions — Completed
-
-The [inventory guide](../user/inventory.md) covers the working paths for individual-lot booking (FIFO, LIFO, specific-ID), average-cost pools, transfers, and `[[corporate_actions]]` declarations in `jbt.toml` (`split`, `reverse_split`, `spinoff`, `stock_dividend`, `merger`, and `return_of_capital`) backed by `model/booking/`. Model support does not imply provider evidence: the [IBKR](../user/ibkr-flex.md), [Fidelity](../user/fidelity-history.md), and [Vanguard](../user/vanguard-history.md) profiles define what each feed supplies. Pooled corporate actions, `symbol_change`/`redenomination` authoring, and TOML/JSON lot-selection or same-day ordering overrides remain in the [deferred-scope register](../developer/deferred-scope.md).
-
-**Exit (met):** individual lots, average-cost pools, cost-holding transfers, and declared corporate actions conserve units, principal, and capitalized fees deterministically across `lots.parquet`, `disposals.parquet`, and zero-tolerance Beancount output, while failing closed on unrepresentable shapes (pooled inventory, quantity-only splits, unknown basis, or non-terminating unit costs).
+The [local workflow](../user/quickstart.md) and [inventory guide](../user/inventory.md) cover ingestion, guarded edits, reconciliation, booking and corporate actions. Exercise these against real workflows before extending the model. Distinguish what booking can represent from what each provider actually supplies.
 
 ## 4. Complete contract and on-chain event families
 
@@ -41,7 +33,7 @@ Implement the on-chain families in the acceptance inventory: separately paid net
 
 ## 5. Build reference analysis and consolidation
 
-Promote the independent reader checks into reference staging and deterministic intermediates against published Parquet snapshots. Add declaration resolution and tests at the same time as the first dependent model. Replay recorded allocations and reference changes; do not repeat upstream booking. Use the analytical contract's arithmetic, lineage, and snapshot rules without importing pipeline types.
+Build the first [downstream models](../design/analysis-boundary.md) against published Parquet outputs. Add declarations, lineage and checks alongside the first consumer that needs them. Use recorded changes rather than repeating booking or importing pipeline types.
 
 Implement multi-entity correspondence, shared-account authority intervals, invested-feed continuity, ownership attribution, and internal-flow treatment. Add valuation, FX, and performance models with explicit policies and missing-data outcomes. Resolve [deferred corporate-action disposal units](../developer/deferred-scope.md) with the first dependent analysis.
 

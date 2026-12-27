@@ -4,21 +4,22 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from beancount import loader
 
 from jbt.app.build import run_build
 from jbt.app.config import ConfigError, load_config
 from jbt.app.imports import ArchivedItem, import_paths
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.workflows import init_project, publish_build
-from jbt.domain.ids import SemanticKey
-from jbt.domain.inventory import Money
+from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
+from jbt.domain.inventory import Money, WeightKind
 from jbt.domain.numbers import ExactDecimal, format_decimal
+from jbt.model.booking.records import Weight
 from jbt.model.findings import FindingCode
 from jbt.sinks.beancount import (
     BeancountRenderError,
@@ -29,8 +30,14 @@ from jbt.sinks.parquet import (
     ParquetRenderError,
     _disposals_table,
     _encode_table,
+    _index_postings,
+    _posting_weights,
     render_parquet_tables,
 )
+
+if TYPE_CHECKING:
+    from jbt.model.booking.records import Disposal
+    from jbt.model.events import Event, Leg
 
 ROOT_EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 CHECKING_EXAMPLES = ROOT_EXAMPLES / "checking-card"
@@ -89,8 +96,6 @@ def test_checking_card_beancount_and_duckdb_tables(tmp_path: Path) -> None:
     ledger_path = out_dir / "ledger.beancount"
     assert ledger_path.exists()
     ledger_text = ledger_path.read_text(encoding="utf-8")
-    _, errors, _ = loader.load_string(ledger_text)
-    assert errors == []
     assert "Assets:Bank:Checking" in ledger_text
     assert "Liabilities:Card" in ledger_text
     assert "txn_id:" in ledger_text
@@ -195,14 +200,20 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
 
     out_dir = publish_build(tmp_path, result, beancount=True)
     ledger_text = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
-    _, errors, _ = loader.load_string(ledger_text)
-    assert errors == []
     # Opening lot unit cost = (20 + 2) / 2 = 11 USD; Jan 5 lot = 15 USD.
     assert "{11 USD, 2025-10-06}" in ledger_text
     assert "{15 USD, 2026-01-05}" in ledger_text
 
     # Query remaining lot basis and realized disposals in DuckDB.
     con = duckdb.connect()
+    weights = con.execute(
+        """
+        SELECT amount, weight_amount, weight_commodity FROM read_parquet(?)
+        WHERE commodity_id = 'example' AND kind = 'position' ORDER BY amount
+        """,
+        [str(out_dir / "tables" / "postings.parquet")],
+    ).fetchall()
+    assert weights == [(-3, -37, "USD"), (2, 22, "USD"), (3, 45, "USD")]
     rem_row = con.execute(
         """
         SELECT SUM(units), SUM(principal + capitalized_fees)
@@ -229,6 +240,12 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     assert disp_units == Decimal("3.0000000000")
     assert disp_cost == Decimal("37.0000000000")
     assert disp_proceeds == Decimal("60.0000000000")
+
+    first, second = result.book.disposals
+    sale, leg = _index_postings(result.book.resolution.events)[
+        second.change.posting.value
+    ]
+    _check_disposal_projection(first, second, sale, leg)
 
 
 def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> None:
@@ -266,7 +283,7 @@ def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> 
 
     # Beancount must explicitly reject pooled inventory rather than fabricating lots.
     with pytest.raises(BeancountRenderError, match="pooled inventory"):
-        render_beancount(result)
+        render_beancount(result, ())
 
 
 def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
@@ -321,22 +338,28 @@ def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
     assert recon["fidelity"].status == ReconciliationStatus.UNVERIFIED
 
 
-def test_disposals_preserve_exact_and_independently_known_amounts(
-    tmp_path: Path,
-) -> None:
-    init_project(tmp_path)
-    _write_ibkr_config(tmp_path, inventory="individual")
-    import_paths(
-        tmp_path,
-        (
-            BROKERAGE_EXAMPLES / "flex-opening.xml",
-            BROKERAGE_EXAMPLES / "flex-activity.xml",
-        ),
-        bindings={"1": "ibkr"},
+def test_mixed_weight_currencies_cannot_share_one_posting_amount() -> None:
+    principal = Weight(
+        RecordId(EntityId("owner"), RecordKind.LEG, "a" * 64),
+        SemanticKey("principal"),
+        WeightKind.PRINCIPAL,
+        ExactDecimal.parse("20"),
+        SemanticKey("USD"),
     )
+    fee = replace(
+        principal,
+        component=SemanticKey("fee"),
+        kind=WeightKind.CAPITALIZED_FEE,
+        commodity=SemanticKey("EUR"),
+    )
+    with pytest.raises(ParquetRenderError, match="mixed weight currencies USD and EUR"):
+        _posting_weights((principal, fee))
 
-    book = run_build(tmp_path, as_of=date(2026, 1, 31)).book
-    first, second = book.disposals
+
+def _check_disposal_projection(
+    first: Disposal, second: Disposal, event: Event, leg: Leg
+) -> None:
+    postings = {event.leg_id(leg).value: (event, leg)}
     principal = "1000000000000000000.0000000001"
     zero = ExactDecimal.parse("0")
     sale = replace(
@@ -346,7 +369,7 @@ def test_disposals_preserve_exact_and_independently_known_amounts(
         proceeds=Money(ExactDecimal.parse("1000000000000000001"), SemanticKey("USD")),
         fees=zero,
     )
-    table = _disposals_table(replace(book, disposals=(sale,)))
+    table = _disposals_table((sale,), postings)
     encoded = _encode_table(table)
     amounts = pq.read_table(
         pa.BufferReader(encoded), columns=["cost_principal", "cost_total", "book_gain"]
@@ -365,7 +388,7 @@ def test_disposals_preserve_exact_and_independently_known_amounts(
     foreign = replace(
         second, proceeds=Money(second.proceeds.amount, SemanticKey("EUR"))
     )
-    rows = _disposals_table(replace(book, disposals=(partial, foreign)))
+    rows = _disposals_table((partial, foreign), postings)
     assert rows.select(
         ["units", "cost_principal", "cost_fees", "cost_total", "book_gain"]
     ).to_pydict() == {
@@ -382,7 +405,9 @@ def test_disposals_preserve_exact_and_independently_known_amounts(
         cost_fees=ExactDecimal.parse("1"),
     )
     with pytest.raises(ParquetRenderError, match="precision limit"):
-        _disposals_table(replace(book, disposals=(overflow,)))
+        _disposals_table((overflow,), postings)
+    with pytest.raises(ParquetRenderError, match="missing posting"):
+        _disposals_table((sale,), {})
 
 
 def test_beancount_rejects_directive_injection_in_tags_and_paths(
@@ -400,7 +425,7 @@ def test_beancount_rejects_directive_injection_in_tags_and_paths(
     )
     bad_account = run_build(tmp_path, as_of=date(2026, 1, 31))
     with pytest.raises(BeancountRenderError, match="invalid Beancount account path"):
-        render_beancount(bad_account)
+        render_beancount(bad_account, ())
 
     (tmp_path / "jbt.toml").write_text(
         'entity = "alice"\n'
@@ -432,7 +457,7 @@ def test_beancount_rejects_directive_injection_in_tags_and_paths(
     )
     bad_tag = run_build(tmp_path, as_of=date(2026, 1, 31))
     with pytest.raises(BeancountRenderError, match="invalid Beancount tag"):
-        render_beancount(bad_tag)
+        render_beancount(bad_tag, ())
 
 
 def _write_action_project(
@@ -531,8 +556,6 @@ def test_corporate_actions_split_spinoff_and_roc_end_to_end(tmp_path: Path) -> N
 
     out_dir = publish_build(tmp_path, result, beancount=True)
     ledger_text = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
-    _, errors, _ = loader.load_string(ledger_text)
-    assert errors == []
     assert "2-for-1 split" in ledger_text
 
     # Child received 25% of $20 principal ($5) + $0.50 cap fees; $7 RoC exhausts
@@ -635,10 +658,6 @@ def test_corporate_actions_reverse_split_cash_in_lieu_and_merger_boot(
     assert format_decimal(result.account_totals["broker", "USD"]) == "122"
 
     out_dir = publish_build(tmp_path, result, beancount=True)
-    _, errors, _ = loader.load_string(
-        (out_dir / "ledger.beancount").read_text(encoding="utf-8")
-    )
-    assert errors == []
 
     con = duckdb.connect()
     disposals = con.execute(
@@ -695,10 +714,10 @@ def test_quantity_only_split_succeeds_in_parquet_and_rejects_beancount(
     result = run_build(tmp_path, as_of=date(2026, 1, 31))
     assert result.ok
     assert format_decimal(result.account_totals["broker", "parent"]) == "4"
-    tables = render_parquet_tables(result)
+    tables = render_parquet_tables(result, ())
     assert "tables/postings.parquet" in tables
     with pytest.raises(BeancountRenderError, match="quantity-only corporate action"):
-        render_beancount(result)
+        render_beancount(result, ())
 
 
 @pytest.mark.parametrize(

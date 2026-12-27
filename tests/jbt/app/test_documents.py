@@ -6,7 +6,6 @@ from pathlib import Path
 
 import duckdb
 import pytest
-from beancount import loader
 
 from jbt.app.build import run_build
 from jbt.app.documents import (
@@ -72,9 +71,7 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
         bindings={"1": "checking", "2": "card"},
     )
     pre = run_build(tmp_path, as_of=date(2026, 1, 31))
-    txn = next(
-        e for e in pre.book.resolution.events if e.description == "Invented expense"
-    )
+    (txn,) = (e for e in pre.book.resolution.events if e.when == date(2026, 1, 3))
 
     # Transaction receipt (auto-dated/slugged + --clean), multi-account PDF, collision,
     # and a future-dated entity tax return.
@@ -140,37 +137,7 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
     assert full_res.ok
     out_dir = publish_build(tmp_path, full_res, beancount=True)
 
-    links = (
-        out_dir / "documents" / "checking+card" / "2026-01-01..2026-01-31.ofx",
-        out_dir / "documents" / "checking" / "2026-01-01..2026-01-31_statement.pdf",
-        out_dir
-        / "documents"
-        / "checking"
-        / f"2026-01-01..2026-01-31_statement-{rev.entry.sha256[:6]}.pdf",
-        out_dir / "documents" / "card" / "2026-01-01..2026-01-31_statement.pdf",
-        out_dir / "documents" / "_entity" / "2026-04-15_tax_2025-return.pdf",
-    )
-    for link in links:
-        assert link.is_symlink()
-        assert not link.readlink().is_absolute()
-        assert link.exists()
-
-    ledger_path = out_dir / "ledger.beancount"
-    _, errors, _ = loader.load_file(str(ledger_path))
-    assert errors == []
-    ledger_text = ledger_path.read_text(encoding="utf-8")
-    assert 'document: "documents/' in ledger_text
-    assert (
-        '2026-01-31 document Assets:Bank:Checking "documents/checking/' in ledger_text
-    )
-    assert '2026-04-15 custom "document" "documents/_entity/' in ledger_text
-
-    con = duckdb.connect()
-    count = con.execute(
-        "SELECT COUNT(*) FROM read_parquet(?)",
-        [str(out_dir / "tables" / "documents.parquet")],
-    ).fetchone()
-    assert count == (5,)
+    _check_projected_documents(out_dir, txn.identity.value, rev.entry.sha256)
 
     # Account-guard mismatch flags stale_documents; corrupt blob fails even pre-date.
     docs_path = tmp_path / "documents.json"
@@ -184,6 +151,49 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
     vault_path(tmp_path / "vault", rcpt_res.entry.sha256).write_bytes(b"corrupt")
     with pytest.raises(VaultError, match="corrupt vault object"):
         run_build(tmp_path, as_of=date(2025, 12, 31))
+
+
+def _check_projected_documents(out_dir: Path, txn_id: str, revised_digest: str) -> None:
+    links = (
+        out_dir / "documents" / "checking+card" / "2026-01-01..2026-01-31.ofx",
+        out_dir / "documents/card/2026-01-03_receipt_invented-expense.pdf",
+        out_dir / "documents" / "checking" / "2026-01-01..2026-01-31_statement.pdf",
+        out_dir
+        / "documents"
+        / "checking"
+        / f"2026-01-01..2026-01-31_statement-{revised_digest[:6]}.pdf",
+        out_dir / "documents" / "card" / "2026-01-01..2026-01-31_statement.pdf",
+        out_dir / "documents" / "_entity" / "2026-04-15_tax_2025-return.pdf",
+    )
+    for link in links:
+        assert link.is_symlink()
+        assert not link.readlink().is_absolute()
+        assert link.exists()
+
+    ledger_path = out_dir / "ledger.beancount"
+    ledger_text = ledger_path.read_text(encoding="utf-8")
+    assert (
+        '2026-01-31 document Assets:Bank:Checking "documents/checking/' in ledger_text
+    )
+    assert '2026-04-15 custom "document" "documents/_entity/' in ledger_text
+
+    con = duckdb.connect()
+    rows = con.execute(
+        "SELECT target_type, target_id, projected_path, sha256 FROM read_parquet(?)",
+        [str(out_dir / "tables" / "documents.parquet")],
+    ).fetchall()
+    assert len(rows) == 5
+    assert {out_dir / path for _, _, path, _ in rows} == set(links[1:])
+    assert [(kind, target) for kind, target, _, _ in rows if kind == "transaction"] == [
+        ("transaction", txn_id)
+    ]
+    for kind, _, path, digest in rows:
+        assert (out_dir / path).resolve() == vault_path(
+            out_dir.parent / "vault", digest
+        )
+        assert f'"{path}"' in ledger_text
+        if kind == "transaction":
+            assert f'document: "{path}"' in ledger_text
 
 
 def test_vault_clean_and_projection_boundary_guards(tmp_path: Path) -> None:

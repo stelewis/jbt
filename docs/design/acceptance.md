@@ -259,7 +259,7 @@ Individual and pooled booking, transfers and corporate actions have producing wo
 
 Snapshot integrity and authoritative booking protect today's table readers. The following report examples belong to the future consumer that needs them; missing report policy does not block the upstream build. The [analysis boundary](./analysis-boundary.md) separates those responsibilities:
 
-- Multi-table publication is one immutable snapshot; mixed build IDs, incompatible schemas, broken references, and duplicate keys fail.
+- A consumer combining archived builds must distinguish their inputs and reject mixed results, incompatible schemas, broken references and duplicate keys. The local build replaces its output directory; it does not retain generations.
 - A joint account arrives through different formats and periods: explicit authority counts it once, compares compatible overlaps, and rejects an ambiguous authority gap or overlap.
 - At an invested-feed handoff, explicitly map the outgoing closing inventory to the incoming opening inventory and reconcile quantities, principal, fees, and lot or pool lineage. Reject the handoff if an original lot is missing or a carried fee differs, even when total units and market value agree.
 - Identical local IDs in independent projects: composite entity keys prevent collision without implying equivalence.
@@ -274,6 +274,6 @@ Snapshot integrity and authoritative booking protect today's table readers. The 
 
 ## Contract coverage
 
-The [contract conformance reference](../developer/architecture.md#contract-conformance) describes the representation proof. Source acquisition can retain evidence before its processor is available; attempting to publish results that require that processor reports the missing capability.
+Use [contract-first tests](../developer/standards/tests.md#contract-first-slices) for the distinctions a processor needs. Source acquisition can retain evidence before its processor is available; attempting to publish results that require that processor reports the missing capability.
 
 Hand-calculate financial expectations, check conservation independently, vary input order, and include counterexamples where internally consistent output is still wrong. Update expected artifacts only after explaining the semantic change.

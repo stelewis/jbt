@@ -1,55 +1,21 @@
 # Architecture
 
-`jbt` turns archived source documents and Git-tracked TOML configuration, rules, and guarded corrections into reconciled financial records. A single deterministic pipeline produces both a standard Beancount ledger and 8 analytical Parquet tables.
+`jbt` rebuilds one entity's financial record from archived evidence and human decisions. Review and publication use the same result. Neither a previous ledger nor a previous table is an input to the next build.
 
-## Package boundaries
+## From evidence to booked events
 
-Core financial logic performs no I/O. The application loads durable inputs and supplies typed events and policies to the model. Sinks consume the result without driving a second build.
+1. **Capture.** Batch import identifies account sections, records bindings and archives the original bytes. A digest verifies bytes, not financial identity. [ADR 0012](../adr/0012-local-vault-and-guarded-corrections.md) defines custody, guarded edits and publication.
+2. **Interpret.** Load the project's declarations and complete manifests. Check each referenced vault object and translate source observations using the account's date basis and declared commodity aliases. Missing or ambiguous evidence must not become a recognized movement by default. Authored openings, manual transactions and corporate actions supply events independently of imported observations.
+3. **Resolve.** Merge overlapping evidence and apply source-stated revisions. A keyed transaction can occur in several downloads; identical keyless purchases need not be duplicates. [Unresolved overlap](../adr/0013-source-overlap-authority-and-revision.md) blocks publication. Apply [standing rules](rules.md), guarded corrections and conserving cash-transfer links in that order. A changed target is a review item, not a new match.
+4. **Book.** Determine economic order, lot or pool allocations, fees, monetary weights and released basis once. Do not break consequential ambiguity by input order. Inventory changes and disposals remain distinct from the economic legs that caused them.
+5. **Check and publish.** Evaluate the independent checks below. Review can inspect blocked results; only an eligible result can replace the [published outputs](outputs.md). Sinks translate names, dates and exact amounts without choosing lots or inventing missing values.
 
-| Package | Owns |
-| --- | --- |
-| `domain/` | Exact bounded decimal/rational arithmetic and formatting, civil time, identity primitives, inventory/action/rule types |
-| `observations/` and `importers/` (`extraction.py`) | Typed importer-independent observation model, source adapter protocol, and format adapters (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`); adapters parse into typed `Extraction` records without classifying or booking |
-| `model/` (`model/booking/`) and `checks/` | Identity resolution/merge, standing rules, economic ordering, individual lots (FIFO/LIFO/specific-ID), average-cost pools, transfers, corporate actions, and per-extract source, lifecycle, and coverage checks; pure Python, zero I/O |
-| `sinks/` | Direct Beancount rendering and validation (`sinks/beancount.py`) and 8-table analytical Parquet export (`sinks/parquet.py`) |
-| `app/` | Workspace inputs, batch import and vault custody, authored events, policy construction, guarded edits, build orchestration, reconciliation, publication and CLI presentation |
+The application owns filesystem access, dependency wiring and the translation between durable declarations and financial inputs. Importers describe evidence without household policy. The financial model and checks operate on typed values without I/O. Keep format-specific decisions at the edges.
 
-## Build pipeline
+## Independent checks
 
-```text
-vault/<sha256> + sources.json + jbt.toml + rules.toml + manual.toml + corrections.json + transfers.json
-  -> extract                     (importers -> observations -> Movement / SourceRevision / Claim / ObservedBalance / ObservedPrice)
-  -> model.merge.merge           (deduplicate keyed feeds; apply source revisions; block keyless/cross-scope overlaps)
-  -> model.enrichment.enrich     (evaluate rules.toml in declared order)
-  -> app.corrections.apply       (apply guarded corrections.json & splits; flag stale/retracted targets)
-  -> app.transfers.apply         (apply guarded conserving transfers.json; flag stale/retracted links)
-  -> model.booking.engine.book   (proven economic order, lots/pools, corporate actions)
-  -> app.reconcile + checks.source + checks.coverage (per-extract source checks, full-history model balance checks, and statement coverage-window checks)
-  -> BuildResult                 (single typed in-process result)
-       |-> sinks.beancount       (out/ledger.beancount, validated with Beancount)
-       |-> sinks.parquet         (out/tables/*.parquet)
-```
+**Source equation.** Compare each extract's own movements with compatible opening and closing observations. Without a prior point there may be insufficient evidence to check the equation. A manual entry cannot repair a broken export.
 
-## Core invariants
+**Financial record.** Compare recognized position movements, including authored entries, against every applicable historical balance on the account's basis. Opening and midnight points exclude that day's movements; date-only closing points include them. Equal amounts at one boundary count once, but conflicting assertions remain separate. A later match never clears an earlier mismatch. No applicable assertion means `unverified`; a mismatch or a movement that cannot be placed on the required basis blocks the asserted balance.
 
-- **Observations are immutable.** Raw files live in `vault/<sha256>` and are SHA-256 verified on every read. Rules and corrections never overwrite raw source evidence.
-- **Occurrence vs. economic identity.** Keyed feeds (OFX `FITID`, IBKR `tradeID`) deduplicate across overlapping downloads; keyless CSVs (Fidelity, Vanguard) retain source-occurrence identity so identical purchases never silently collapse.
-- **Exact arithmetic.** All quantities, prices, costs, and proceeds use `ExactDecimal` / `BoundedRational`—never binary floats.
-- **Book once, project outward.** `model/booking/` performs all lot selection, average-cost pooling, fee allocation, and corporate-action transformations. Beancount renders already-booked weights and fails explicitly on unrepresentable shapes (uncategorized legs, pooled inventory, unknown basis, or non-terminating unit costs).
-- **Two independent balance equations.** Check each extract's own movements against compatible opening and closing points. A manual entry cannot repair the extract. Separately, reconcile recognized position movements, including authored entries, against every applicable historical assertion on the account's date basis. A later match cannot clear an earlier mismatch.
-- **Balance boundaries.** Opening and midnight points exclude that day's movements; date-only closing points include them. Equal amounts at one boundary count once, but conflicting amounts are checked separately. No applicable assertion means `unverified`. A mismatch or a movement that cannot be placed on the required basis fails the asserted balance and blocks publication.
-- **Explicit statement coverage.** Accounts with a declared `coverage` schedule block publication when a due period is missing or gapped; partial activity CSVs never satisfy coverage.
-- **Safe local custody.** Writers serialize on `.jbt.lock`. [Staged publication](../adr/0012-local-vault-and-guarded-corrections.md) protects the previous output during validation; interruption during replacement may require a rebuild.
-
-## Analytical Parquet tables
-
-`out/tables/` contains 8 DuckDB-ready tables using `DECIMAL(38, 10)` for exact numeric aggregation:
-
-1. `accounts.parquet` — entity, account key, name, kind, currency, basis, timezone, Beancount path
-2. `instruments.parquet` — entity, instrument key, name, kind, measurement, booking method, inventory mode
-3. `transactions.parquet` — entity, `txn_id`, effective/posted/traded dates, kind, state, payee, narration, sequence, source record ID
-4. `postings.parquet` — entity, `txn_id`, `posting_id`, leg key, kind, role, account, position, category, commodity, exact amount, monetary weight
-5. `lots.parquet` — entity, `lot_id`, `txn_id`, `posting_id`, position, account, commodity, currency, acquired date, origin, broker lot, operation, units, principal, capitalized fees, `inventory_kind` (`individual` or `pooled`)
-6. `disposals.parquet` — entity, `disposal_id`, `txn_id`, `lot_id`, account, commodity, acquired/disposed dates, units, principal/fee/total cost, proceeds, disposal fees, book gain
-7. `balances.parquet` — entity, source ref, account, commodity, date, basis, kind, amount, midnight flag
-8. `prices.parquet` — entity, source ref, date, commodity, quote commodity, rate
+**Coverage and lifecycle.** A correct balance does not prove every statement arrived. Check due periods against qualifying movement intervals and recognized activity against the account lifetime. [Coverage](coverage.md) defines the boundaries and evidence requirements.

@@ -14,7 +14,7 @@ One economic leg can consume several lots. Relationship membership cannot say ho
 
 ## Decision
 
-Keep postings at economic-leg grain. Publish booking separately as allocation headers and signed inventory changes. Each allocation identifies one source inventory slice, if any, and its destinations, if any. Each change names a position and either a lot or a pool, its posting, signed units, and exact principal, capitalized-fee, and expensed-fee-attribution deltas. Transfers and pool entry/exit use the same contract as acquisitions, reductions, and transformations, with different conservation rules.
+Keep postings at economic-leg grain. Record allocation decisions and signed inventory changes in booking. Each change names a position and either a lot or a pool, its posting, signed units, and exact principal, capitalized-fee, and expensed-fee-attribution deltas. A booking record does not by itself require a separate published relation.
 
 Lots retain acquisition lineage independently of custody. Successor branches remain separate per predecessor origin; a merger does not combine origins into a fictitious acquisition. Pools have their own declared identities. Pool entry removes individually held units and records a contribution; pool reduction consumes the pooled balance, not a named constituent. The ordered contribution, transfer, and reduction graph retains the acquisitions that contributed without asserting particular constituent units were sold. Tax models rematch the original stream independently.
 
@@ -26,7 +26,7 @@ Positions have explicit stable identities for the account/instrument/relationshi
 
 ## Consequences
 
-An independent consumer can recover open lots, pools, contract references, exact components, and statement comparisons without choosing policy or reparsing evidence. The extra relations publish financial determinations, not redundant aggregate snapshots. Their fields and invariants belong to the [tabular contract](../design/analysis-boundary.md).
+Consumers can calculate remaining inventory from [published changes](../developer/outputs.md#inventory-and-disposals) without choosing lots again. A posting's monetary weight must include all its booked components. An opening with principal 20 and capitalized fees 2 weighs 22, not whichever component was recorded last. A scalar weight cannot combine currencies without a conversion policy.
 
 ## Alternatives considered
 

@@ -8,20 +8,17 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from beancount import loader
-from beancount.ops.documents import DocumentError as BeancountDocumentError
 
 from jbt.app.config import (
     DEFAULT_OPENING_CATEGORY,
     DEFAULT_RESULT_CATEGORY,
     DEFAULT_TRANSFER_CATEGORY,
-    AccountKind,
 )
 from jbt.app.documents import (
     AccountTarget,
     EntityTarget,
     ProjectedDocument,
     TransactionTarget,
-    plan_document_paths,
 )
 from jbt.app.extract import active_balance_points
 from jbt.domain.errors import ArithmeticDomainError, NumericLimitError
@@ -35,6 +32,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from jbt.app.build import BuildResult
+    from jbt.app.config import ProjectConfig
     from jbt.model.booking.records import BookChange
 
 _OPTIONS = (
@@ -84,37 +82,53 @@ def _validate_tag(tag: str) -> str:
     return tag
 
 
-def _symbol(result: BuildResult, commodity: str) -> str:
-    inst = result.config.instrument_map().get(commodity)
-    raw = inst.beancount if inst is not None and inst.beancount else commodity.upper()
-    return _validate_commodity(raw)
+class _LedgerNames:
+    def __init__(self, config: ProjectConfig) -> None:
+        self.accounts = config.account_map()
+        self.instruments = config.instrument_map()
+        self.categories = config.category_map()
+        self.paths: dict[str, set[str]] = defaultdict(set)
+        self.used_categories: set[str] = set()
+        self.used_commodities: set[str] = set()
+
+    def symbol(self, commodity: str) -> str:
+        inst = self.instruments.get(commodity)
+        raw = inst.beancount if inst and inst.beancount else commodity.upper()
+        symbol = _validate_commodity(raw)
+        self.used_commodities.add(symbol)
+        return symbol
+
+    def account(self, key: str, commodity: str | None) -> str:
+        acc = self.accounts.get(key)
+        if acc is None:
+            message = f"unmapped account {key!r} for Beancount output"
+            raise BeancountRenderError(message)
+        path = acc.beancount
+        if commodity is not None and acc.beancount_holdings:
+            path = acc.beancount_holdings.get(commodity, path)
+        if not path:
+            message = f"accounts.{key}.beancount is required for Beancount output"
+            raise BeancountRenderError(message)
+        self.paths[key].add(_validate_account(path))
+        return path
+
+    def category(self, key: str) -> str:
+        cat = self.categories.get(key)
+        path = cat.beancount if cat else None
+        if not path:
+            path = _DEFAULT_PATHS.get(key)
+        if not path:
+            message = f"categories.{key}.beancount is required for Beancount output"
+            raise BeancountRenderError(message)
+        self.used_categories.add(_validate_account(path))
+        return path
 
 
-def _account_path(result: BuildResult, account_key: str, commodity: str) -> str:
-    acc = result.config.account_map().get(account_key)
-    if acc is None:
-        message = f"unmapped account {account_key!r} for Beancount output"
-        raise BeancountRenderError(message)
-    if acc.beancount_holdings and commodity in acc.beancount_holdings:
-        return _validate_account(acc.beancount_holdings[commodity])
-    if acc.beancount:
-        return _validate_account(acc.beancount)
-    message = f"accounts.{account_key}.beancount is required for Beancount output"
-    raise BeancountRenderError(message)
-
-
-def _category_path(result: BuildResult, category_key: str) -> str:
-    cat = result.config.category_map().get(category_key)
-    if cat is not None and cat.beancount:
-        return _validate_account(cat.beancount)
-    if category_key == DEFAULT_OPENING_CATEGORY:
-        return "Equity:Opening-Balances"
-    if category_key == DEFAULT_RESULT_CATEGORY:
-        return "Income:Capital-Gains"
-    if category_key == DEFAULT_TRANSFER_CATEGORY:
-        return "Assets:Transfers:In-Transit"
-    message = f"categories.{category_key}.beancount is required for Beancount output"
-    raise BeancountRenderError(message)
+_DEFAULT_PATHS = {
+    DEFAULT_OPENING_CATEGORY: "Equity:Opening-Balances",
+    DEFAULT_RESULT_CATEGORY: "Income:Capital-Gains",
+    DEFAULT_TRANSFER_CATEGORY: "Assets:Transfers:In-Transit",
+}
 
 
 def _exact_unit_cost(total_cost: ExactDecimal, units: ExactDecimal) -> ExactDecimal:
@@ -136,23 +150,19 @@ def _exact_unit_cost(total_cost: ExactDecimal, units: ExactDecimal) -> ExactDeci
 def _lot_total_cost(change: BookChange) -> ExactDecimal:
     principal = change.components.principal
     cap_fees = change.components.capitalized_fee
-    if principal is None:
-        message = f"unknown principal basis for {change.position.value}"
+    if principal is None or cap_fees is None:
+        message = f"unknown carrying cost for {change.position.value}"
         raise BeancountRenderError(message)
-    if cap_fees is None:
-        return principal
     return principal.rational().add(cap_fees.rational()).exact_decimal()
 
 
 def _render_cost_posting(
-    result: BuildResult,
+    names: _LedgerNames,
     account_path: str,
     symbol: str,
     changes: list[BookChange],
-) -> tuple[list[str], tuple[ExactDecimal, str] | None]:
+) -> list[str]:
     lines: list[str] = []
-    total_cost_sum: ExactDecimal | None = None
-    cost_ccy: str | None = None
     for change in changes:
         if isinstance(change.asset, Pool):
             message = (
@@ -163,7 +173,7 @@ def _render_cost_posting(
         lot = change.asset
         slice_cost = _lot_total_cost(change)
         unit_cost = _exact_unit_cost(slice_cost, change.units)
-        ccy = _symbol(result, lot.currency.value)
+        ccy = names.symbol(lot.currency.value)
         cost_parts = [f"{format_decimal(unit_cost)} {ccy}"]
         if lot.acquired is not None:
             cost_parts.append(lot.acquired.isoformat())
@@ -171,24 +181,14 @@ def _render_cost_posting(
         lines.append(
             f"  {account_path}  {format_decimal(change.units)} {symbol} {{{spec}}}"
         )
-        cost_ccy = ccy
-        total_cost_sum = (
-            slice_cost
-            if total_cost_sum is None
-            else total_cost_sum.rational().add(slice_cost.rational()).exact_decimal()
-        )
-    if total_cost_sum is not None and cost_ccy is not None:
-        return lines, (total_cost_sum, cost_ccy)
-    return lines, None
+    return lines
 
 
 def _render_event(
-    result: BuildResult,
+    names: _LedgerNames,
     event: Event,
     changes_by_posting: dict[str, list[BookChange]],
     capitalized_postings: set[str],
-    used_accounts: set[str],
-    used_commodities: set[str],
     txn_documents: tuple[str, ...],
 ) -> list[str]:
     payee = f" {_quote(event.payee)}" if event.payee else ""
@@ -227,44 +227,32 @@ def _render_event(
             )
             raise BeancountRenderError(message)
 
-        posting_lines, cost_info = _render_leg(
-            result,
-            leg,
-            leg_changes,
-            used_accounts,
-            used_commodities,
-        )
-        lines.extend(posting_lines)
-        if event.kind == EventKind.OPENING and cost_info is not None:
+        lines.extend(_render_leg(names, leg, leg_changes))
+        if event.kind == EventKind.OPENING and leg_changes:
             opening_cost_commodities.add(leg.commodity.value)
     return lines
 
 
 def _render_leg(
-    result: BuildResult,
+    names: _LedgerNames,
     leg: Leg,
     changes: list[BookChange],
-    used_accounts: set[str],
-    used_commodities: set[str],
-) -> tuple[list[str], tuple[ExactDecimal, str] | None]:
-    sym = _symbol(result, leg.commodity.value)
-    used_commodities.add(sym)
+) -> list[str]:
+    sym = names.symbol(leg.commodity.value)
     if leg.kind == LegKind.POSITION:
         if leg.account is None:
             message = f"position leg {leg.key.value!r} has no account"
             raise BeancountRenderError(message)
-        path = _account_path(result, leg.account.value, leg.commodity.value)
-        used_accounts.add(path)
+        path = names.account(leg.account.value, leg.commodity.value)
         if changes:
-            return _render_cost_posting(result, path, sym, changes)
-        return [f"  {path}  {format_decimal(leg.amount)} {sym}"], None
+            return _render_cost_posting(names, path, sym, changes)
+        return [f"  {path}  {format_decimal(leg.amount)} {sym}"]
 
     if leg.category is None:
         message = f"unclassified posting ({leg.key.value}); assign a category first"
         raise BeancountRenderError(message)
-    cat_path = _category_path(result, leg.category.value)
-    used_accounts.add(cat_path)
-    return [f"  {cat_path}  {format_decimal(leg.amount)} {sym}"], None
+    cat_path = names.category(leg.category.value)
+    return [f"  {cat_path}  {format_decimal(leg.amount)} {sym}"]
 
 
 _BEFORE_EVENTS = -1
@@ -273,17 +261,14 @@ _AFTER_EVENTS = 1_000_000
 
 def _balance_blocks(
     result: BuildResult,
-    used_accounts: set[str],
-    used_commodities: set[str],
+    names: _LedgerNames,
 ) -> list[tuple[date, int, str, list[str]]]:
     blocks: list[tuple[date, int, str, list[str]]] = []
-    for point in active_balance_points(result.config, result.balances, result.as_of):
+    for point in active_balance_points(names.accounts, result.balances, result.as_of):
         bal_date = point.boundary
-        path = _account_path(result, point.account, point.commodity)
-        sym = _symbol(result, point.commodity)
+        path = names.account(point.account, point.commodity)
+        sym = names.symbol(point.commodity)
         amt = format_decimal(point.amount)
-        used_accounts.add(path)
-        used_commodities.add(sym)
         blocks.append(
             (
                 bal_date,
@@ -297,17 +282,15 @@ def _balance_blocks(
 
 def _directive_blocks(
     result: BuildResult,
-    used_accounts: set[str],
-    used_commodities: set[str],
+    names: _LedgerNames,
 ) -> list[tuple[date, int, str, list[str]]]:
-    blocks = _balance_blocks(result, used_accounts, used_commodities)
+    blocks = _balance_blocks(result, names)
 
     for price in result.prices:
         if result.as_of is not None and price.when > result.as_of:
             continue
-        sym = _symbol(result, price.commodity)
-        quote = _symbol(result, price.quote_commodity)
-        used_commodities.update((sym, quote))
+        sym = names.symbol(price.commodity)
+        quote = names.symbol(price.quote_commodity)
         rate = format_decimal(price.rate)
         blocks.append(
             (
@@ -322,16 +305,6 @@ def _directive_blocks(
         if acc.closed is None or result.as_of is None or acc.closed > result.as_of:
             continue
         close_date = acc.closed + timedelta(days=1)
-        candidate_commodities = list(acc.all_currencies)
-        if acc.kind == AccountKind.BROKERAGE:
-            candidate_commodities.extend(inst.key for inst in result.config.instruments)
-        closed_paths = sorted(
-            {
-                path
-                for comm in candidate_commodities
-                if (path := _account_path(result, acc.key, comm)) in used_accounts
-            }
-        )
         blocks.extend(
             (
                 close_date,
@@ -339,46 +312,23 @@ def _directive_blocks(
                 f"close:{path}",
                 [f"{close_date.isoformat()} close {path}"],
             )
-            for path in closed_paths
+            for path in names.paths.get(acc.key, ())
         )
     return blocks
 
 
-def _account_primary_path(result: BuildResult, account_key: str) -> str:
-    acc = result.config.account_map().get(account_key)
-    if acc is None:
-        message = f"unmapped account {account_key!r} for Beancount output"
-        raise BeancountRenderError(message)
-    if acc.beancount:
-        return _validate_account(acc.beancount)
-    message = f"accounts.{account_key}.beancount is required for Beancount output"
-    raise BeancountRenderError(message)
-
-
 def _document_blocks(
-    result: BuildResult,
+    names: _LedgerNames,
     links: tuple[ProjectedDocument, ...],
-    used_accounts: set[str],
-    open_date: date,
 ) -> list[tuple[date, int, str, list[str]]]:
     blocks: list[tuple[date, int, str, list[str]]] = []
-    start = result.config.beancount_start
     for link in links:
-        if start is not None and link.doc.when < start:
-            continue
         if isinstance(link.target, AccountTarget):
-            path = _account_primary_path(result, link.target.account)
-            used_accounts.add(path)
-            if link.doc.when >= open_date:
-                line = (
-                    f"{link.doc.when.isoformat()} document {path} "
-                    f"{_quote(link.projected_path)}"
-                )
-            else:
-                line = (
-                    f'{link.doc.when.isoformat()} custom "document" '
-                    f"{_quote(path)} {_quote(link.projected_path)}"
-                )
+            path = names.account(link.target.account, None)
+            line = (
+                f"{link.doc.when.isoformat()} document {path} "
+                f"{_quote(link.projected_path)}"
+            )
             blocks.append(
                 (
                     link.doc.when,
@@ -412,16 +362,14 @@ def validate_beancount_file(path: Path) -> None:
         raise BeancountRenderError(message)
 
 
-def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
-    """Render a booked BuildResult to Beancount text and optionally validate it."""
+def render_beancount(result: BuildResult, links: tuple[ProjectedDocument, ...]) -> str:
+    """Render ledger text for validation alongside the staged documents."""
     if not result.ok:
         message = "cannot render Beancount for a build with blocking errors"
         raise BeancountRenderError(message)
 
-    step_order = {
-        step.event.value: seq
-        for seq, step in enumerate(result.book.ordering.steps, start=1)
-    }
+    names = _LedgerNames(result.config)
+    step_order = result.book.ordering.event_sequence()
     changes_by_posting: dict[str, list[BookChange]] = defaultdict(list)
     for change in result.book.changes:
         changes_by_posting[change.posting.value].append(change)
@@ -431,66 +379,48 @@ def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
         if fee.treatment == FeeTreatment.CAPITALIZED and fee.posting is not None
     }
 
-    doc_plan = plan_document_paths(result.sources, result.documents)
     start = result.config.beancount_start
+    if start is not None:
+        links = tuple(link for link in links if link.doc.when >= start)
     txn_docs: dict[str, list[str]] = defaultdict(list)
-    for link in doc_plan.document_links:
-        if start is not None and link.doc.when < start:
-            continue
+    for link in links:
         if isinstance(link.target, TransactionTarget):
             txn_docs[link.target.txn_id].append(link.projected_path)
 
-    events = sorted(
-        (
-            e
-            for e in result.book.resolution.events
-            if e.state == EventState.RECOGNIZED and e.kind != EventKind.NOTE
-        ),
-        key=lambda e: (e.when, step_order.get(e.identity.value, 0), e.identity.value),
-    )
-
-    used_accounts: set[str] = set()
-    used_commodities: set[str] = set()
     blocks: list[tuple[date, int, str, list[str]]] = [
         (
             event.when,
             step_order.get(event.identity.value, 0),
             event.identity.value,
             _render_event(
-                result,
+                names,
                 event,
                 changes_by_posting,
                 capitalized_postings,
-                used_accounts,
-                used_commodities,
                 tuple(txn_docs.get(event.identity.value, ())),
             ),
         )
-        for event in events
+        for event in result.book.resolution.events
+        if event.state == EventState.RECOGNIZED and event.kind != EventKind.NOTE
     ]
-    blocks.extend(_directive_blocks(result, used_accounts, used_commodities))
-
-    doc_dates = [
-        link.doc.when
-        for link in doc_plan.document_links
-        if (start is None or link.doc.when >= start)
-        and isinstance(link.target, AccountTarget)
-    ]
-    earliest = min((*(b[0] for b in blocks), *doc_dates), default=result.as_of)
+    documents = _document_blocks(names, links)
+    blocks.extend(_directive_blocks(result, names))
+    earliest = min((b[0] for b in blocks), default=result.as_of)
+    for link in links:
+        if isinstance(link.target, AccountTarget) and (
+            earliest is None or link.doc.when < earliest
+        ):
+            earliest = link.doc.when
+    blocks.extend(documents)
     if earliest is None:
         return "\n".join(_OPTIONS) + "\n"
-    open_date = (
-        min(result.config.beancount_start, earliest)
-        if result.config.beancount_start is not None
-        else earliest
-    )
-    blocks.extend(
-        _document_blocks(result, doc_plan.document_links, used_accounts, open_date)
-    )
+    open_date = min(start, earliest) if start is not None else earliest
+    used_accounts = names.used_categories.union(*names.paths.values())
 
     lines: list[str] = [*_OPTIONS, ""]
     lines.extend(
-        f"{open_date.isoformat()} commodity {sym}" for sym in sorted(used_commodities)
+        f"{open_date.isoformat()} commodity {sym}"
+        for sym in sorted(names.used_commodities)
     )
     lines.extend(
         f"{open_date.isoformat()} open {path}" for path in sorted(used_accounts)
@@ -498,17 +428,4 @@ def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
     for _, _, _, block_lines in sorted(blocks, key=lambda b: (b[0], b[1], b[2])):
         lines.append("")
         lines.extend(block_lines)
-    text = "\n".join(lines) + "\n"
-
-    if validate:
-        _, errors, _ = loader.load_string(text)
-        # In-memory validation has no staged out/documents/ directory; on-disk
-        # document path existence is verified by validate_beancount_file.
-        non_doc_errors = [
-            err for err in errors if not isinstance(err, BeancountDocumentError)
-        ]
-        if non_doc_errors:
-            details = "; ".join(str(err) for err in non_doc_errors[:3])
-            message = f"beancount validation failed: {details}"
-            raise BeancountRenderError(message)
-    return text
+    return "\n".join(lines) + "\n"

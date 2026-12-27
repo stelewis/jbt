@@ -4,7 +4,6 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 import pytest
-from beancount import loader
 from click.testing import CliRunner
 
 from jbt.app.build import run_build
@@ -144,8 +143,6 @@ def test_manual_add_conserving_split_and_show(tmp_path: Path) -> None:
 
     out_dir = publish_build(tmp_path, after, beancount=True)
     ledger = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
-    _, errors, _ = loader.load_string(ledger)
-    assert errors == []
     assert "Expenses:Food:Groceries" in ledger
     assert "Expenses:Household" in ledger
 
@@ -217,8 +214,6 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
 
     out_dir = publish_build(tmp_path, after, beancount=True)
     ledger = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
-    _, errors, _ = loader.load_string(ledger)
-    assert errors == []
     assert "Assets:Transfers:In-Transit" in ledger
 
     # Reassigning a manual entry preserves its ID and amount, not its review.

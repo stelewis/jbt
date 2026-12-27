@@ -86,7 +86,7 @@ A booking policy belongs in `jbt.toml`; repeatable classification belongs in `ru
 | Extracts | Source-scoped typed observations, without household rules or booking |
 | Model | Resolved identities, enriched movements, links, and booked inventory results |
 | Checks | Automatic balance reconciliation (`ok`, `fail`, `unverified`), stale-correction findings, coverage, and model invariants |
-| Outputs | Standard Beancount ledger (`out/ledger.beancount`) and demand-driven DuckDB-ready Parquet tables (`out/tables/*.parquet`) |
+| Outputs | [Analytical tables, evidence links and conditional Beancount ledger](../developer/outputs.md) |
 
 `vault/` is a durable input. Generated artifacts in `out/` can be deleted and rebuilt deterministically at any time.
 
@@ -149,7 +149,7 @@ A digest tiebreaker cannot decide whether a same-day acquisition preceded a disp
 
 Financial quantities, amounts, prices, rates, and totals use exact decimal representations, never binary floats. Preserve source-stated scale separately from canonical numeric value. Preserve stated totals rather than replacing them with a rounded per-unit quotient.
 
-Arithmetic has explicit precision, rounding, overflow, and residual allocation rules. Preserve a total of 10 over 3 units as total 10 even when its displayed per-unit cost is rounded. Acquisition consideration, consumed principal, carrying-cost components, gross proceeds, and monetary weights publish exact totals at their owning grains. Allocate residuals deterministically so allocated and remaining totals equal their input total. [The analytical contract](./analysis-boundary.md) defines exact storage and query arithmetic.
+Arithmetic has explicit precision, rounding, overflow, and residual allocation rules. Preserve a total of 10 over 3 units as total 10 even when a report rounds the per-unit cost. Allocate residuals deterministically so allocated and remaining totals equal their input total. See [exact publication and query arithmetic](../developer/outputs.md#exact-decimals-and-query-arithmetic).
 
 Reconciliation over units and balancing over accounting weights are different checks. A quantity movement has a structural counterpart in the same commodity. An exchange has actual principal and cash legs in different commodities whose raw quantities cannot be summed; stated expenses add boundary legs, not synthetic counterparts for each position leg. A split changes units without a cash transfer.
 
@@ -202,7 +202,7 @@ Links name participants and their roles: a transfer connects outgoing and incomi
 
 Booking runs once over the complete supported inventory history, not over a filtered report. Opening inventories include their evidence and uncertainty. Reductions require enough units, a supported matching policy, and sufficient economic order. Preserve original acquisition identity and date through transfers, partial moves, and corporate actions.
 
-Booking emits ordered steps, explicit inventory allocations with signed unit/component changes, monetary weights, and fee attributions. Postings remain economic legs, not one row per matched lot. A transfer of several origins records each source and destination slice; a pool reduction records aggregate consumption and contribution lineage rather than fictitious constituent matches. The fee-allocation method is versioned and recorded with its result; source allocations take precedence where explicitly stated. Original acquisitions, disposals, proceeds, fees, and broker allocations remain available for jurisdictional rematching. The [tabular inventory contract](./analysis-boundary.md#inventory-allocations-and-exact-components) owns their fields and conservation rules.
+Booking determines ordered steps, inventory allocations, monetary weights and fee attributions. A transfer of several origins records each source and destination slice; a pool reduction records aggregate consumption rather than fictitious constituent matches. The [published inventory contract](../developer/outputs.md#inventory-and-disposals) separates these changes from economic legs. Establish any additional lineage needed for jurisdictional rematching with the first dependent model.
 
 Fee allocation attributes an existing amount to lots; it creates no additional cash or expense movement. The declared book policy determines whether a fee is expensed when paid or included in book cost. A performance calculation may subtract an allocated acquisition fee from a matched trade's return, but it must not create another expense for a fee already posted. Tax capitalization and deductibility remain separate downstream decisions.
 
@@ -257,13 +257,7 @@ Directive ownership is fixed: `jbt.toml` supplies rendered account open/close an
 
 ## Software and extension boundaries
 
-Use one Python package with enforced inward dependency direction across five layers:
-
-1. `domain/` — Pure domain types and exact arithmetic; depends on no filesystem, environment, transport, or plugin loader.
-2. `observations/` and `importers/` — Importer-independent observation model and format adapters; adapters receive explicit source bytes and validated context and return typed observations without classifying or booking.
-3. `model/` and `checks/` — Merge, rules, links, economic ordering, inventory booking, and balance/coverage checks; pure Python, zero I/O, no adapter construction.
-4. `sinks/` — Direct Beancount rendering (`sinks/beancount.py`) and Parquet export (`sinks/parquet.py`); consumes the resolved model directly without a ledger-specific intermediate for tabular output.
-5. `app/` — TOML config, vault custody and staged publication, guarded corrections, extraction orchestration, reconciliation, build coordination, and CLI commands; domain and model code never import `app/`.
+Keep dependencies pointing inward. Adapters translate evidence and outputs; the [financial core](../developer/architecture.md) must not depend on filesystems, plugin loaders or a particular reporting engine.
 
 PDF/OCR and external engine/model assets require explicit execution contracts when their processor slice is implemented.
 
@@ -291,7 +285,7 @@ A change to a supported durable input format uses an explicit conversion that pr
 
 Backfill is not necessarily additive. An old acquisition, split, replacement statement, or corrected opening position can change later booking and every downstream output. The correct guarantee is unchanged source evidence and unaffected identities, with explainable changes to dependent results and explicit stale-correction review where expected-facts guards no longer hold.
 
-Analysis consumes published Parquet artifacts without importing internal Python types or reading another project's vault during a ledger build. [The analysis boundary](./analysis-boundary.md) defines its tables, arithmetic, declarations, and reference models.
+Analysis consumes published Parquet artifacts without importing internal Python types or reading another project's vault during a ledger build. [Downstream analysis](./analysis-boundary.md) owns reporting policy and multi-entity declarations.
 
 One project records one natural or legal person and builds independently. Household and filing-group reports combine those records downstream. Joint accounts, beneficial attribution, and consolidation use explicit correspondence and authority. [Project topology](./project-topology.md) owns deployment and sharing.
 

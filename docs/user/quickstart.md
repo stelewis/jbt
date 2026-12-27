@@ -92,15 +92,15 @@ Pass `--as-of` to check for missing statements through a particular day. Otherwi
 
 `jbt build` checks each extract's own movements against its opening and closing balances, then reconciles the model against historical assertions (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). A due gap in a declared `coverage` schedule blocks publication. The account basis must match the dates the source supplies: a trade date cannot stand in for a posting date. Pending OFX transactions remain visible by initiation date without affecting balances. If a status is unmapped or a symbol is ambiguous, resolve the importer mapping or instrument aliases before publishing.
 
-On a clean build, `jbt` writes:
+Every successful build writes [analytical tables](../developer/outputs.md) in `out/tables/` and links to archived evidence in `out/documents/`. To find a receipt, look up its transaction ID in `documents.parquet` and open the `projected_path` relative to `out/`.
 
-- `out/ledger.beancount` — generated automatically when all accounts have ledger paths and transactions are classified; `--beancount` requires a valid ledger. It includes `txn_id` metadata and `document` directives for supporting documents.
-- `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, `prices`, and `documents`
-- `out/documents/` — unified, human-navigable symlink projection of every archived source and supporting document in `vault/`
+`--beancount` requires a valid `out/ledger.beancount`. Without the flag, `jbt` selects the ledger automatically if you have at least one account, every account has a ledger path and no recognized transaction is unclassified. A selected ledger that cannot represent the record blocks publication; there is no silent fallback. For a Parquet-only project, omit the flag and leave an account's `beancount` path unset.
 
 Read `out/` after a successful build. A blocked build or failed validation leaves the previous results in place, so their presence does not mean the latest build succeeded. If replacement is interrupted, `out/` may be missing. Rerun the same build command; there is no need to import the files again.
 
 ## 5. Review, inspect, fix, link transfers, attach documents, and add manual entries
+
+Use IDs or unambiguous suffixes from review. The split example assumes you have declared `groceries` and `household` categories and selected a transaction with a balancing amount of 25. The manual entry assumes a declared `cash` account.
 
 ```bash
 jbt review --root "$ROOT"
@@ -151,7 +151,7 @@ Beancount renders exact lot cost specs (`{11 USD, 2025-10-06}`) and explicitly r
 ```sql
 SELECT account_id, commodity_id, SUM(amount) AS balance
 FROM read_parquet('my-finances/out/tables/postings.parquet') p
-JOIN read_parquet('my-finances/out/tables/transactions.parquet') t USING (txn_id)
+JOIN read_parquet('my-finances/out/tables/transactions.parquet') t USING (entity_id, txn_id)
 WHERE p.kind = 'position' AND t.state = 'recognized'
 GROUP BY account_id, commodity_id;
 ```

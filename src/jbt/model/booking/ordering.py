@@ -44,6 +44,10 @@ class Order:
     blocked: frozenset[RecordId]
     action_dependent: dict[RecordId, dict[SemanticKey, PropertyBound]]
 
+    def event_sequence(self) -> dict[str, int]:
+        """Number booked events from one in replay order."""
+        return {step.event.value: seq for seq, step in enumerate(self.steps, start=1)}
+
 
 def _time_edges(members: list[Step], *, complete: bool) -> set[Dependency]:
     dated: dict[date, list[Step]] = defaultdict(list)

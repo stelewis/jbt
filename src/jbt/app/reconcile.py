@@ -84,8 +84,8 @@ def reconcile_balances(
     as_of: date | None,
 ) -> tuple[ReconciliationResult, ...]:
     """Check every applicable assertion, then report unasserted holdings."""
-    active = active_balance_points(config, balances, as_of)
     accounts = config.account_map()
+    active = active_balance_points(accounts, balances, as_of)
     expected = dict.fromkeys((acc.key, acc.currency) for acc in config.accounts)
     histories: dict[tuple[str, str], list[tuple[date, ExactDecimal]] | None] = {
         (point.account, point.commodity): [] for point in active

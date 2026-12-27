@@ -6,6 +6,7 @@ Documentation for contributors and maintainers.
 
 - [Project context](./context.md)
 - [Architecture](./architecture.md)
+- [Published outputs and analytical tables](./outputs.md)
 - [Bank and card rules](./rules.md)
 - [Civil time, coverage and account lifecycle](./coverage.md)
 - [OFX bank and card profile](./ofx-profile.md)

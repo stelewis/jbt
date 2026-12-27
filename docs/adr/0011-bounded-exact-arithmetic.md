@@ -14,7 +14,7 @@ An 18-decimal token quantity and a large monetary total can exceed a 38-digit SQ
 
 ## Decision
 
-Use the coefficient/scale representation and checked arithmetic in the [analytical contract](../design/analysis-boundary.md#exact-decimals-and-query-arithmetic). The version-1 limits are 96 coefficient digits and 38 fractional/source-scale digits for stored values, and 384 digits with scale at most 152 for intermediates. These are resource ceilings, not claims about source precision or permission to round evidence.
+Use coefficient/scale values and checked arithmetic. The domain limits are 96 coefficient digits and 38 fractional/source-scale digits for stored values, and 384 digits with scale at most 152 for intermediates. These are resource ceilings, not claims about source precision or permission to round evidence. [Parquet publication](../developer/outputs.md#exact-decimals-and-query-arithmetic) has a narrower exact range.
 
 The storage envelope contains every unsigned 256-bit integer (at most 78 decimal digits), including raw on-chain quantities, without depending on a native SQL integer. Scale 38 includes 18-decimal token quantities and finer supported rates. Ninety-six digits leave integer/fractional headroom while remaining a small bounded string; this is not a claim to support every possible source encoding. A 97-digit coefficient or scale 39 is rejected explicitly, retaining the original evidence for a reviewed future schema extension.
 
@@ -22,7 +22,7 @@ Four stored coefficients can be multiplied within a 384-digit/152-scale envelope
 
 Admission checks precede integer parsing, powers of ten, products, division alignment, and accumulation. Check decimal digit lengths and scale bounds first; for a sum of `n` aligned operands allow the maximum aligned digit count plus `ceil(log10(n))` digits, computed with integer bounds rather than floats. Validate actual results too. Rational denominators are positive and nonzero; cancel common factors before further bounded operations where possible. Rounding uses integer quotient/remainder at a declared scale with `half_even`, `half_up` (ties away from zero), or `toward_zero`. Final residuals belong to an explicitly selected slice, never an unrecorded plug.
 
-Use checked DuckDB decimal expressions where their entire operation fits; use the independent consumer's small integer-UDF adapter for division and wider values. Keep the adapter outside pipeline internals. No SQL expression may silently promote financial arithmetic to floating point. Step 0 must prove UDF result types and actual Parquet/DuckDB round trips before their API is frozen.
+Use checked decimal expressions where the entire operation fits. Consumers needing wider arithmetic or exact division must establish the result type and rounding policy rather than silently promoting financial values to floating point.
 
 ## Consequences
 
@@ -47,4 +47,4 @@ Rejected: approximate storage loses evidence and breaks exact conservation, rega
 ## Related
 
 - [Authoritative inventory allocations](0010-authoritative-inventory-allocations.md)
-- [Contract conformance](../developer/tools/local-workflows.md#contract-conformance)
+- [Contract-first tests](../developer/standards/tests.md#contract-first-slices)

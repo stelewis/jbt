@@ -455,10 +455,10 @@ def publish_build(
     )
     from jbt.sinks.parquet import render_parquet_tables  # noqa: PLC0415
 
-    files = render_parquet_tables(result)
     projection = plan_vault_projection(
         root, result.config, result.sources, result.documents
     )
+    files = render_parquet_tables(result, projection.document_links)
     has_bc_paths = bool(result.config.accounts) and all(
         acc.beancount is not None for acc in result.config.accounts
     )
@@ -472,9 +472,9 @@ def publish_build(
         validate_beancount_file(staging / "ledger.beancount")
 
     if should_render:
-        files["ledger.beancount"] = render_beancount(result, validate=False).encode(
-            "utf-8"
-        )
+        files["ledger.beancount"] = render_beancount(
+            result, projection.document_links
+        ).encode("utf-8")
     return publish_outputs(
         root,
         files,
