@@ -724,7 +724,7 @@ def test_quantity_only_split_succeeds_in_parquet_and_rejects_beancount(
                 'instrument = "parent"\naction = "redenomination"\n'
                 "date = 2026-01-05\n"
             ),
-            "not supported in jbt.toml",
+            "unsupported action 'redenomination'",
         ),
         (
             (

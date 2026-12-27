@@ -23,8 +23,6 @@ class ActionKind(StrEnum):
     SPINOFF = "spinoff"
     STOCK_DIVIDEND = "stock_dividend"
     RETURN_OF_CAPITAL = "return_of_capital"
-    REDENOMINATION = "redenomination"
-    SYMBOL_CHANGE = "symbol_change"
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,15 +62,7 @@ class BasisEffect:
     fraction: ExactDecimal | None
 
 
-@dataclass(frozen=True, slots=True)
-class SymbolEffect:
-    """An existing dated symbol for the same instrument."""
-
-    key: SemanticKey
-    symbol: SemanticKey
-
-
-type Effect = UnitsEffect | CashEffect | BasisEffect | SymbolEffect
+type Effect = UnitsEffect | CashEffect | BasisEffect
 
 
 @dataclass(frozen=True, slots=True)

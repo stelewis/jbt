@@ -59,9 +59,9 @@ Neither retired review view had a command or published field that required it.
 
 **Exit:** use existing examples to distinguish one repeated keyed purchase from two identical distinct purchases, replacement from reversal, and a stale correction from a valid one. Confirm unresolved overlaps still block. Do not recreate the removed algorithms in fixtures.
 
-### 5. Decide booking exceptions separately
+### 5. Decide booking exceptions separately — Completed
 
-Trace each [booking](../../src/jbt/model/booking/engine.py) branch from importer or authored input to a result. Separate the ability to **notice ambiguity** from a facility for **telling the engine how to resolve it**. Keep the former. The following defaults apply unless a concrete history establishes the need before pruning.
+[Booking](../../src/jbt/model/booking/engine.py) blocks on consequential ambiguity. No supported input supplied manual lot or ordering overrides, and no supported declaration required a separate ticker change or currency conversion action. The [deferred-scope register](../developer/deferred-scope.md) records when to revisit those decisions.
 
 | Case | Example and decision |
 | --- | --- |

@@ -172,7 +172,7 @@ class ActionEffect:
     """One stated corporate action term; unused terms stay None."""
 
     key: str
-    kind: Literal["units", "cash", "basis", "symbol"]
+    kind: Literal["units", "cash", "basis"]
     input_commodity: str
     resulting_commodity: str | None = None
     ratio_numerator: ExactDecimal | None = None
@@ -184,7 +184,6 @@ class ActionEffect:
     basis_total: ExactDecimal | None = None
     basis_commodity: str | None = None
     basis_fraction: ExactDecimal | None = None
-    symbol_id: str | None = None
     scope_declaration_id: str | None = None
     output_effect_key: str | None = None
     unit_increment: ExactDecimal | None = None

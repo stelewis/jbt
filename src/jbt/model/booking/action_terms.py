@@ -7,10 +7,9 @@ from jbt.domain.actions import (
     ActionKind,
     BasisEffect,
     CashEffect,
-    SymbolEffect,
     UnitsEffect,
 )
-from jbt.domain.inventory import ZERO, InventoryMethod, MeasurementKind, PositionKind
+from jbt.domain.inventory import ZERO, InventoryMethod, MeasurementKind
 from jbt.domain.numbers import RoundingMode, RoundingPolicy
 from jbt.domain.quantity import equal, total
 from jbt.model.booking.policy import supports_individual
@@ -36,9 +35,7 @@ if TYPE_CHECKING:
     from jbt.model.policy import Position
 
 # Kinds whose outputs restate the same holding, so basis follows implicitly.
-RESTATEMENTS = frozenset(
-    {ActionKind.SPLIT, ActionKind.REVERSE_SPLIT, ActionKind.REDENOMINATION}
-)
+RESTATEMENTS = frozenset({ActionKind.SPLIT, ActionKind.REVERSE_SPLIT})
 
 
 class ActionError(ValueError):
@@ -84,12 +81,6 @@ def _valid_shape(action: CorporateAction, terms: Terms) -> bool:
         if len(units) != 1 or basis:
             return False
         (term,) = units
-        if kind == ActionKind.REDENOMINATION:
-            return (
-                term.commodity != action.commodity
-                and cash is None
-                and term.increment is None
-            )
         return term.commodity == action.commodity and (cash is not None) == (
             term.increment is not None
         )
@@ -236,15 +227,9 @@ def action_scope(
     action: CorporateAction, step_date: date, scopes: Mapping[RecordId, ActionScope]
 ) -> ActionScope | None:
     """Resolve the single perimeter shared by the action's effects."""
-    if action.kind == ActionKind.SYMBOL_CHANGE:
-        return None
     # This operation transforms one perimeter atomically. Distinct perimeters
     # require distinct actions rather than applying overlapping ratios twice.
-    references = {
-        effect.scope
-        for effect in action.effects
-        if not isinstance(effect, SymbolEffect)
-    }
+    references = {effect.scope for effect in action.effects}
     require(len(references) == 1, FindingCode.ACTION_SCOPE)
     (reference,) = references
     scope = scopes.get(reference) if reference is not None else None
@@ -293,7 +278,7 @@ def action_footprint(
 ) -> dict[SemanticKey, ActionPosition]:
     """Resolve affected custody and settlement positions on the action date."""
     action = event.action
-    if action is None or action.kind == ActionKind.SYMBOL_CHANGE:
+    if action is None:
         return {}
     commodities = {action.commodity} | {
         effect.commodity for effect in action.effects if isinstance(effect, UnitsEffect)
@@ -361,14 +346,7 @@ def eligible_slices(
             and (units := prior.quantities.get(key)) is not None
             and units.rational().numerator
         ):
-            require(
-                positive(units)
-                or (
-                    action.kind == ActionKind.REDENOMINATION
-                    and policy.kind == PositionKind.CLAIM
-                ),
-                FindingCode.ACTION_UNITS,
-            )
+            require(positive(units), FindingCode.ACTION_UNITS)
             slices.append(Slice(position, units, None))
     if scope is not None:
         require(

@@ -36,7 +36,6 @@ class ConstraintKind(StrEnum):
     EFFECTIVE_TIME = "effective_time"
     CAUSALITY = "causality"
     SOURCE_SEQUENCE = "source_sequence"
-    DECISION = "decision"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +96,6 @@ class Dependency:
     before: RecordId
     after: RecordId
     kind: ConstraintKind
-    declaration: RecordId | None = None
 
 
 class ProofKind(StrEnum):

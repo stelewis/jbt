@@ -193,7 +193,7 @@ class SourceSequence:
     record: RecordId
     scope: SemanticKey
     domain: SemanticKey
-    ordinal: ExactDecimal
+    ordinal: int
     ascending: bool
 
 

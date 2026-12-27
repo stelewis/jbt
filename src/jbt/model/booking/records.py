@@ -20,8 +20,7 @@ from jbt.domain.inventory import (
 from jbt.domain.numbers import RoundingMode, RoundingPolicy
 from jbt.domain.quantity import absolute, negate, total
 from jbt.model.booking.policy import BookingPolicy, FeePolicy, Pool
-from jbt.model.booking.steps import ConstraintKind, Dependency
-from jbt.model.findings import Finding, FindingCode
+from jbt.model.findings import FindingCode
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -111,7 +110,6 @@ class Change[Asset: Lot | Pool = Lot]:
     units: ExactDecimal
     components: Components
     fees: tuple[FeeChange, ...]
-    selection: RecordId | None = None
     transfer: RecordId | None = None
     action: RecordId | None = None
 
@@ -230,119 +228,6 @@ class InventoryBlockedError(Exception):
         """Retain the typed issues for the booking owner."""
         self.issues = (issue, *other_issues)
         super().__init__(issue.code.value, issue.posting.value)
-
-
-@dataclass(frozen=True, slots=True)
-class LotSlice:
-    """One selected lot slice within an explicit lot selection."""
-
-    position: SemanticKey
-    lot: RecordId
-    units: ExactDecimal
-
-
-@dataclass(frozen=True, slots=True)
-class LotSelection:
-    """An explicit lot selection targeting one reduction or transfer posting."""
-
-    target: RecordId
-    slices: tuple[LotSlice, ...]
-    declaration: RecordId
-
-
-@dataclass(frozen=True, slots=True)
-class OrderConstraint:
-    """An explicit precedence edge between two booking steps."""
-
-    before: RecordId
-    after: RecordId
-    declaration: RecordId
-
-
-@dataclass(frozen=True, slots=True)
-class Selection:
-    """An applicable lot selection and its provenance."""
-
-    body: LotSelection
-    revision: RecordId
-
-
-class BookingOverrides:
-    """Direct typed ordering and lot-selection overrides for one booking run."""
-
-    def __init__(
-        self,
-        lot_selections: tuple[LotSelection, ...] = (),
-        order_constraints: tuple[OrderConstraint, ...] = (),
-    ) -> None:
-        """Index lot selections by target posting and keep order constraints."""
-        self.lot_selections = lot_selections
-        self.order_constraints = order_constraints
-        self.by_posting: dict[RecordId, list[LotSelection]] = defaultdict(list)
-        for item in lot_selections:
-            self.by_posting[item.target].append(item)
-        self.consumed: set[RecordId] = set()
-        self.findings: list[Finding] = []
-
-    def precedence(
-        self, steps: tuple[Step, ...]
-    ) -> tuple[tuple[Dependency, ...], frozenset[RecordId]]:
-        """Validate explicit order edges against the described steps."""
-        valid_steps = {step.identity for step in steps}
-        blocked: set[RecordId] = set()
-        edges: dict[tuple[RecordId, RecordId], Dependency] = {}
-        for item in self.order_constraints:
-            endpoints = (item.before, item.after)
-            if item.before not in valid_steps or item.after not in valid_steps:
-                self.findings.append(
-                    Finding(
-                        FindingCode.SELECTION_UNUSED, item.declaration, blocking=True
-                    )
-                )
-                blocked.update(ep for ep in endpoints if ep in valid_steps)
-            elif endpoints in edges:
-                self.findings.append(
-                    Finding(FindingCode.CONFLICT, item.declaration, blocking=True)
-                )
-                blocked.update(endpoints)
-            else:
-                edges[endpoints] = Dependency(
-                    item.before, item.after, ConstraintKind.DECISION, item.declaration
-                )
-        return tuple(edges.values()), frozenset(blocked)
-
-    def select(
-        self,
-        entry: Entry,
-        available: tuple[Holding, ...],
-        *,
-        automatic: bool,
-    ) -> Selection | None:
-        """Resolve any explicit lot selection targeting this posting."""
-        items = self.by_posting.get(entry.cost.posting, ())
-        if not items:
-            return None
-        for item in items:
-            self.consumed.add(item.declaration)
-        if len(items) != 1:
-            code = FindingCode.CONFLICT
-        elif (
-            automatic or entry.cost.leg.matches or entry.cost.leg.broker_lot is not None
-        ):
-            code = FindingCode.SELECTION_UNUSED
-        else:
-            (chosen,) = items
-            return Selection(chosen, chosen.declaration)
-        raise entry.blocked(code, available)
-
-    def finish(self) -> tuple[Finding, ...]:
-        """Report any explicit lot selections that were never reached."""
-        unused = [
-            Finding(FindingCode.SELECTION_UNUSED, item.declaration, blocking=True)
-            for item in self.lot_selections
-            if item.declaration not in self.consumed
-        ]
-        return (*self.findings, *unused)
 
 
 @dataclass(frozen=True, slots=True)

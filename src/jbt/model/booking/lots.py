@@ -48,8 +48,6 @@ if TYPE_CHECKING:
         BookChange,
         CostLeg,
         Entry,
-        LotSelection,
-        Selection,
     )
     from jbt.model.booking.trade import Terms
     from jbt.model.events import Event
@@ -266,38 +264,18 @@ def _matched_units(
     )
 
 
-def _reviewed_units(
-    entry: Entry, candidates: tuple[Holding, ...], selection: LotSelection
-) -> tuple[tuple[Holding, ExactDecimal], ...]:
-    """Follow a reviewed selection of exact slices."""
-    available = {holding.asset.identity: holding for holding in candidates}
-    if any(
-        item.position != entry.cost.position
-        or item.lot not in available
-        or exceeds(item.units, available[item.lot].units)
-        for item in selection.slices
-    ) or not equal(
-        total(item.units for item in selection.slices), entry.cost.requested
-    ):
-        raise entry.blocked(FindingCode.SELECTION_INVALID, candidates)
-    return tuple((available[item.lot], item.units) for item in selection.slices)
-
-
 def _selected_units(
     entry: Entry,
     candidates: tuple[Holding, ...],
-    selection: Selection | None,
     mode: ConsumeMode,
 ) -> tuple[tuple[Holding, ExactDecimal], ...]:
-    """Source matches, then broker labels, then review, then policy."""
+    """Use broker evidence before applying the inventory policy."""
     leg = entry.cost.leg
     if leg.matches:
         return _matched_units(entry, candidates)
     if leg.broker_lot is not None:
         holding = _broker_holding(entry, candidates, leg.broker_lot)
         return ((holding, entry.cost.requested),)
-    if selection is not None:
-        return _reviewed_units(entry, candidates, selection.body)
     if mode == ConsumeMode.EXPLICIT:
         raise entry.blocked(FindingCode.SELECTION_REQUIRED, candidates)
     if mode == ConsumeMode.TRANSIT:
@@ -311,7 +289,6 @@ def select_units(
     entry: Entry,
     available: tuple[Holding, ...],
     *,
-    selection: Selection | None,
     mode: ConsumeMode,
 ) -> tuple[tuple[Holding, ExactDecimal], ...]:
     """Choose exact units without changing any candidate carrying balance."""
@@ -319,7 +296,7 @@ def select_units(
     if exceeds(remaining, total(h.units for h in available)):
         raise entry.blocked(FindingCode.INVENTORY_SHORTAGE, available)
     chosen = []
-    for holding, wanted in _selected_units(entry, available, selection, mode):
+    for holding, wanted in _selected_units(entry, available, mode):
         if not remaining.rational().numerator:
             break
         if exceeds(wanted, holding.units):
@@ -415,23 +392,14 @@ def reduce_lots(
     entry: Entry,
     event: Event,
     available: tuple[Holding, ...],
-    selection: Selection | None,
 ) -> CostResult:
     """Consume only established lots."""
     terms = executed_terms(entry, event)
-    chosen = select_units(
-        entry, available, selection=selection, mode=ConsumeMode.POLICY
-    )
+    chosen = select_units(entry, available, mode=ConsumeMode.POLICY)
     rounding = entry.cost.policy.rounding
     slices, updates = zip(
         *(slice_holding(held, units, rounding) for held, units in chosen), strict=True
     )
-    changes = tuple(
-        replace(
-            entry.change(consumed, reduction=True),
-            selection=selection.revision if selection else None,
-        )
-        for consumed in slices
-    )
+    changes = tuple(entry.change(consumed, reduction=True) for consumed in slices)
     require_book_currency(entry, terms, changes, available)
     return replace(realize(entry, event, terms, changes), updates=updates)

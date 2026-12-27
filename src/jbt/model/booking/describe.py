@@ -13,7 +13,7 @@ from jbt.domain.inventory import (
     OperationKind,
     PostingRole,
 )
-from jbt.domain.quantity import EventState, equal, is_negative, total
+from jbt.domain.quantity import EventState, is_negative, total
 from jbt.model.booking.action_terms import ActionError, action_footprint, action_scope
 from jbt.model.booking.policy import supports_individual
 from jbt.model.booking.records import CostLeg
@@ -194,11 +194,7 @@ def _action_step(
     if companion in index.inputs.invalid_sequences or (
         sequence is not None
         and alternate is not None
-        and (
-            (sequence.scope, sequence.domain, sequence.ascending)
-            != (alternate.scope, alternate.domain, alternate.ascending)
-            or not equal(sequence.ordinal, alternate.ordinal)
-        )
+        and replace(sequence, record=alternate.record) != alternate
     ):
         description.block(FindingCode.SEQUENCE_EVIDENCE, event)
     footprint = {}

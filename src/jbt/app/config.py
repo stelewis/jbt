@@ -33,17 +33,6 @@ DEFAULT_OPENING_CATEGORY = "opening-equity"
 DEFAULT_RESULT_CATEGORY = "book-result"
 DEFAULT_TRANSFER_CATEGORY = "transfer-clearing"
 
-_SUPPORTED_ACTION_KINDS = frozenset(
-    {
-        ActionKind.SPLIT,
-        ActionKind.REVERSE_SPLIT,
-        ActionKind.SPINOFF,
-        ActionKind.STOCK_DIVIDEND,
-        ActionKind.MERGER,
-        ActionKind.RETURN_OF_CAPITAL,
-    }
-)
-
 
 class ConfigError(ValueError):
     """Invalid user configuration in jbt.toml or rules.toml."""
@@ -850,9 +839,6 @@ def _parse_corporate_action(
     except ValueError:
         message = f"{loc}.action: unsupported action {kind_raw!r}"
         raise ConfigError(message) from None
-    if action_kind not in _SUPPORTED_ACTION_KINDS:
-        message = f"{loc}.action: {action_kind.value!r} is not supported in jbt.toml"
-        raise ConfigError(message)
     outputs = _parse_action_outputs(
         table.get("outputs"),
         f"{loc}.outputs",

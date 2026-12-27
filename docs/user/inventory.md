@@ -29,7 +29,13 @@ The event affects the named account's holding only, and its effective date appli
 - For a `spinoff`, `stock_dividend`, or `merger`, name each output `instrument` (declared in `[instruments.<key>]`). Include the retained parent as an output when it survives. Each output specifies basis allocation (`basis_fraction`, `basis_per_unit`, or `basis_total`) and optional `basis_currency` (defaulting to the account's operating currency; otherwise one of its declared `cash_currencies`) in addition to its ratio. A unit ratio is not a basis allocation. Bind a provider alias on a new successor instrument only if the provider actually uses it.
 - For a `return_of_capital`, omit `outputs` (or leave it empty) and set `cash`, for example `cash = { currency = "USD", total = "20.00" }`. Cash terms can instead specify `per_unit`; for cash in lieu this is per fractional unit. `currency` defaults to the account's operating currency and must be declared on the account. The cash is booked to that currency's cash position. Use this form when the payment is recognized by the action itself, **not** to duplicate a separate imported settlement.
 
-Corporate actions on cost holdings require individual booking (`inventory = "individual"`). A split can also change units on a quantity-only holding (`measurement = "quantity"`), which publishes to Parquet but does not establish basis and is rejected by Beancount because an unbalanced unit restatement has no cost counterpart. `jbt.toml` does not author `symbol_change`, `redenomination`, or actions against a pooled holding. Do not switch a longstanding pool to FIFO just to process an action.
+Corporate actions on cost holdings require individual booking (`inventory = "individual"`). A split can also change units on a quantity-only holding (`measurement = "quantity"`), which publishes to Parquet but does not establish basis and is rejected by Beancount because an unbalanced unit restatement has no cost counterpart. Do not switch a longstanding pool to FIFO just to process an action.
+
+For an ordinary ticker rename, add both tokens to the same instrument's `aliases`. Do not use aliases to represent a change in units or a ticker reused for a different instrument. Neither `symbol_change` nor `redenomination` is a supported action.
+
+## Resolve individual lots
+
+When a feed identifies a lot, its label must identify one available lot. If the feed supplies quantities for several lots, they must cover the reduction exactly. Invalid matches block booking even under FIFO or LIFO. Without broker evidence, `STRICT` blocks a choice between multiple lots. There is no manual lot or same-day ordering override.
 
 ## Pool acquisitions instead of choosing lots
 

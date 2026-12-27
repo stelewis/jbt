@@ -26,11 +26,9 @@ if TYPE_CHECKING:
     from jbt.domain.ids import RecordId
     from jbt.domain.numbers import ExactDecimal
     from jbt.model.booking.records import (
-        BookingOverrides,
         CostLeg,
         Holding,
         Inventory,
-        Selection,
     )
     from jbt.model.booking.steps import BalanceKey, Step
 
@@ -128,7 +126,6 @@ def transfer(
     pairs: tuple[Movement, ...],
     inventory: Inventory,
     transit: TransitLedger,
-    overrides: BookingOverrides,
 ) -> tuple[tuple[CostLeg, CostResult], ...]:
     """Stage every pair before the booking owner can commit the step."""
     staged = inventory.staged(
@@ -139,7 +136,7 @@ def transfer(
     )
     individual = tuple(pair for pair in pairs if pair.source.pool is None)
     departures = tuple(pair for pair in individual if not pair.arrival)
-    phase = _Phase(step, staged, overrides)
+    phase = _Phase(step, staged)
     outgoing = phase.apply(departures, explicit=frozenset())
     departed: dict[SemanticKey, set[RecordId]] = defaultdict(set)
     for cost, effect in outgoing:
@@ -170,18 +167,15 @@ def _pool_transfers(
     return tuple(results)
 
 
-type _Plan = tuple[Movement, Selection | None, tuple[tuple[Holding, ExactDecimal], ...]]
+type _Plan = tuple[Movement, tuple[tuple[Holding, ExactDecimal], ...]]
 
 
 class _Phase:
     """Select every pair against the pre-phase balances, then apply."""
 
-    def __init__(
-        self, step: Step, staged: Inventory, overrides: BookingOverrides
-    ) -> None:
+    def __init__(self, step: Step, staged: Inventory) -> None:
         self.step = step
         self.staged = staged
-        self.overrides = overrides
 
     def apply(
         self, pairs: tuple[Movement, ...], *, explicit: frozenset[SemanticKey]
@@ -193,7 +187,7 @@ class _Phase:
         plans = self._select(pairs, available, explicit)
         effects = []
         withdrawn: dict[tuple[BalanceKey, RecordId], ExactDecimal] = {}
-        for pair, selected, chosen in plans:
+        for pair, chosen in plans:
             source, target = pair.source, pair.target
             source_key = source.location
             slices, retained = [], []
@@ -211,7 +205,7 @@ class _Phase:
                 slices.append(taken)
                 retained.append(remaining)
                 withdrawn[key] = through
-            outgoing, incoming = self._move(pair, tuple(slices), selected)
+            outgoing, incoming = self._move(pair, tuple(slices))
             outgoing = replace(outgoing, updates=tuple(retained))
             self.staged.commit(source_key, outgoing)
             self.staged.commit(target.location, incoming)
@@ -238,33 +232,27 @@ class _Phase:
                     else ConsumeMode.TRANSIT
                 )
             try:
-                selected = self.overrides.select(
-                    entry,
-                    held,
-                    automatic=mode == ConsumeMode.TRANSIT,
-                )
-                chosen = select_units(entry, held, selection=selected, mode=mode)
+                chosen = select_units(entry, held, mode=mode)
             except InventoryBlockedError as error:
                 issues.extend(error.issues)
             else:
-                plans.append((pair, selected, chosen))
+                plans.append((pair, chosen))
         if issues:
             raise InventoryBlockedError(issues[0], *issues[1:])
         return tuple(plans)
 
     def _move(
-        self, pair: Movement, slices: tuple[Holding, ...], selection: Selection | None
+        self, pair: Movement, slices: tuple[Holding, ...]
     ) -> tuple[CostResult, CostResult]:
         """Move signed slices and their fee lineage without realization."""
         source, target = Entry(self.step, pair.source), Entry(self.step, pair.target)
-        revision = selection.revision if selection else None
         transfer = pair.source.leg.transfer
         destination = self.staged.lots.get(pair.target.location, {})
         outgoing, incoming, received = [], [], []
         for consumed in slices:
             prior = source.change(consumed, reduction=True)
             augmented = opposite_holding(consumed)
-            outgoing.append(replace(prior, selection=revision, transfer=transfer))
+            outgoing.append(replace(prior, transfer=transfer))
             incoming.append(
                 replace(
                     prior,
@@ -276,7 +264,6 @@ class _Phase:
                     units=augmented.units,
                     components=augmented.components,
                     fees=augmented.fees,
-                    selection=revision,
                     transfer=transfer,
                 )
             )

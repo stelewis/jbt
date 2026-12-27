@@ -141,7 +141,7 @@ Statement membership uses the source's stated date/balance convention in its civ
 Distinguish two orders:
 
 - **Serialization order:** an arbitrary but stable total key is sufficient.
-- **Economic order:** booking, intraday assertions, and dependent events require source sequence, causality, or an explicit decision.
+- **Economic order:** where the result depends on order, require effective times, source sequence or causality.
 
 A digest tiebreaker cannot decide whether a same-day acquisition preceded a disposal. Missing order may be harmless for commutative sums and fatal for booking; checks must distinguish those cases. [ADR 0009](../adr/0009-event-participation-and-replay.md) defines recognized participation, atomic book steps, evidenced precedence, and published replay order. The model emits those determinations; readers do not infer them from dates or review flags.
 
@@ -167,7 +167,7 @@ The model is a deterministic computation over the complete supported input set:
 extracts + account bindings -> merge
 merge + rules + value decisions -> enrich
 enrich + relationship decisions -> link
-link + opening inventory + booking policy + lot decisions -> book
+link + opening inventory + booking policy -> book
 ```
 
 Extraction creates one artifact per source and bound importer. Merge, enrich, link, and book each consume the full relevant record set. Rendering creates one result per configured sink. Checks attach to the layer and scope they test; evidence views depend on the vault and extracts. The application owns this graph, and adding a bank or account adds instances without a user-defined graph language.

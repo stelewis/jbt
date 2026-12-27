@@ -8,6 +8,7 @@ from jbt.domain.inventory import OperationKind, PositionKind
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.time import Precision, TimeObservation
 from jbt.model.booking.ordering import order
+from jbt.model.booking.policy import SourceSequence
 from jbt.model.booking.steps import (
     ConstraintKind,
     Dependency,
@@ -59,7 +60,7 @@ def test_earlier_overlapping_steps_have_evidenced_paths(kind: PositionKind) -> N
     assert not result.findings
 
 
-def test_reviewed_order_cannot_reverse_a_cost_transit_date() -> None:
+def test_source_sequence_cannot_reverse_a_cost_transit_date() -> None:
     first, peer, later = (
         replace(
             seed,
@@ -69,20 +70,27 @@ def test_reviewed_order_cannot_reverse_a_cost_transit_date() -> None:
         for key, day in (("1", 0), ("2", 0), ("3", 1))
         for seed in (step(key, "1", PositionKind.CLAIM, day),)
     )
-    reviewed = (
-        Dependency(peer.identity, first.identity, ConstraintKind.DECISION, DECLARATION),
-        Dependency(
-            later.identity, first.identity, ConstraintKind.DECISION, DECLARATION
-        ),
+    sequenced = tuple(
+        replace(
+            item,
+            source_sequence=SourceSequence(
+                RecordId(ENTITY, RecordKind.SOURCE_RECORD, item.identity.value),
+                SemanticKey("feed"),
+                SemanticKey("transfers"),
+                ordinal,
+                ascending=True,
+            ),
+        )
+        for ordinal, item in enumerate((peer, later, first))
     )
-    result = order((first, peer, later), reviewed)
-    assert result.steps == (peer,)
+    result = order(tuple(reversed(sequenced)), ())
+    assert result.steps == (sequenced[0],)
     assert {
         item.scope for item in result.findings if item.code == FindingCode.ORDER_CYCLE
     } == {first.identity, later.identity}
 
 
-def test_reviewed_order_cannot_skip_a_date_only_frontier_after_utc_reversal() -> None:
+def test_causality_cannot_skip_a_date_only_frontier_after_utc_reversal() -> None:
     sale = step("1", "-2", PositionKind.PROPERTY, 0)
     timed_buy = step("2", "1", PositionKind.PROPERTY, 1)
     future_buy = step("3", "1", PositionKind.PROPERTY, 2)
@@ -98,11 +106,7 @@ def test_reviewed_order_cannot_skip_a_date_only_frontier_after_utc_reversal() ->
     )
     result = order(
         (sale, timed_buy, future_buy),
-        (
-            Dependency(
-                future_buy.identity, sale.identity, ConstraintKind.DECISION, DECLARATION
-            ),
-        ),
+        (Dependency(future_buy.identity, sale.identity, ConstraintKind.CAUSALITY),),
     )
     assert result.steps == (timed_buy,)
     assert {

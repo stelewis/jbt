@@ -26,7 +26,7 @@ from jbt.domain.inventory import (
 from jbt.domain.numbers import ExactDecimal, RoundingMode, RoundingPolicy
 from jbt.domain.quantity import EventState, LegKind, ReviewState, equal, negate
 from jbt.domain.time import TimeRole
-from jbt.model.booking.engine import book
+from jbt.model.booking.engine import Book, book
 from jbt.model.booking.policy import (
     BookingPolicy,
     BookInputs,
@@ -35,7 +35,7 @@ from jbt.model.booking.policy import (
     OpeningLot,
     PositionPolicy,
 )
-from jbt.model.booking.records import Lot, LotSelection, LotSlice, OrderConstraint
+from jbt.model.booking.records import Lot
 from jbt.model.booking.steps import ConstraintKind, Dependency, ProofKind
 from jbt.model.events import (
     Determination,
@@ -262,6 +262,7 @@ def test_quantity_exchange_uses_stated_consideration_without_creating_cost(
         (BookingMethod.FIFO, TimeRole.POSTED, "-1", "10"),
         (BookingMethod.LIFO, TimeRole.POSTED, "-1", "20"),
         (BookingMethod.FIFO, TimeRole.TRADED, "-1", FindingCode.ACQUISITION_DATE),
+        (BookingMethod.STRICT, TimeRole.POSTED, "-1", FindingCode.AMBIGUOUS_LOT),
         (BookingMethod.STRICT, TimeRole.POSTED, "-3", FindingCode.INVENTORY_SHORTAGE),
     ],
 )
@@ -427,11 +428,27 @@ def test_cash_in_lieu_requires_known_released_principal_and_capitalized_fees(
     ]
 
 
-def _override_id(label: str) -> RecordId:
-    return RecordId(ENTITY, RecordKind.DECLARATION, label.ljust(64, "0")[:64])
+def test_broker_match_takes_precedence_over_fifo_without_fallback() -> None:
+    context = individual_inputs(BookingMethod.FIFO, TimeRole.POSTED)
+    older = trade("older", "1", "-10", 0)
+    newer = trade("newer", "1", "-20", 1)
+    newer = replace(newer, legs=(newer.legs[0], replace(newer.legs[1], broker_lot="B")))
+    sale = trade("sale", "-1", "25", 2)
+    cash, shares = sale.legs
+
+    def sell(label: str) -> Book:
+        match = BrokerMatch(label, ExactDecimal.parse("1"))
+        matched = replace(sale, legs=(cash, replace(shares, matches=(match,))))
+        return book(context, resolution((older, newer, matched)))
+
+    (disposal,) = sell("B").disposals
+    assert disposal.cost_principal == ExactDecimal("20", 0, None)
+    missing = sell("absent")
+    assert [issue.code for issue in missing.issues] == [FindingCode.BROKER_LOT]
+    assert not missing.disposals
 
 
-def test_same_day_disposal_requires_precedence_and_rejects_a_cycle() -> None:
+def test_same_day_disposal_requires_evidenced_precedence() -> None:
     purchase = trade("purchase", "1", "-10", 0)
     sale = trade("sale", "-1", "25", 0)
     context = individual_inputs(BookingMethod.FIFO, TimeRole.POSTED)
@@ -443,72 +460,6 @@ def test_same_day_disposal_requires_precedence_and_rejects_a_cycle() -> None:
     assert result.ordering.steps == ()
     assert result.changes == ()
     assert result.disposals == ()
-    buy_step, sell_step = (step.identity for step in result.ordering.descriptors)
-    forward = OrderConstraint(buy_step, sell_step, _override_id("a"))
-    ordered = book(context, history, order_constraints=(forward,))
-    assert [step.identity for step in ordered.ordering.steps] == [buy_step, sell_step]
-    assert len(ordered.disposals) == 1
-    back = OrderConstraint(sell_step, buy_step, _override_id("b"))
-    cycle = book(context, history, order_constraints=(forward, back))
-    assert {finding.code for finding in cycle.resolution.findings} == {
-        FindingCode.ORDER_CYCLE
-    }
-    assert cycle.changes == cycle.disposals == ()
-
-
-def test_explicit_lot_selection_uses_pre_step_holdings_and_fails_closed() -> None:
-    context = individual_inputs(BookingMethod.STRICT, TimeRole.POSTED)
-    first = trade("first", "2", "-20", 0)
-    second = trade("second", "2", "-40", 1)
-    sale = trade("sale", "-1", "25", 2)
-    history = resolution((first, second, sale))
-    before = book(context, history)
-    (issue,) = before.issues
-    assert issue.code == FindingCode.AMBIGUOUS_LOT
-    picked = next(
-        holding.asset
-        for holding in issue.candidates
-        if holding.asset.acquired == second.when
-    )
-    slice_ = LotSlice(SHARES, picked.identity, ExactDecimal.parse("1"))
-    selection = LotSelection(issue.posting, (slice_,), _override_id("a"))
-    result = book(context, history, lot_selections=(selection,))
-    (disposal,) = result.disposals
-    assert disposal.change.asset == picked
-    assert disposal.change.components.principal == ExactDecimal("-20", 0, None)
-
-    invalid = replace(
-        selection, slices=(replace(slice_, position=SemanticKey("cash")),)
-    )
-    rejected = book(context, history, lot_selections=(invalid,))
-    assert [item.code for item in rejected.issues] == [FindingCode.SELECTION_INVALID]
-    assert rejected.disposals == ()
-
-    first = replace(
-        first, legs=(first.legs[0], replace(first.legs[1], broker_lot="FIRST"))
-    )
-    sale = replace(
-        sale,
-        legs=(
-            sale.legs[0],
-            replace(
-                sale.legs[1], matches=(BrokerMatch("FIRST", ExactDecimal.parse("1")),)
-            ),
-        ),
-    )
-    stated = resolution((first, second, sale))
-    unused = book(context, stated, lot_selections=(selection,))
-    assert [item.code for item in unused.issues] == [FindingCode.SELECTION_UNUSED]
-    assert unused.disposals == ()
-
-    inactive = book(
-        context,
-        resolution((first, second, replace(sale, state=EventState.CANCELLED))),
-        lot_selections=(selection,),
-    )
-    assert FindingCode.SELECTION_UNUSED in {
-        finding.code for finding in inactive.resolution.findings
-    }
 
 
 def _fill_with_capitalized_fee(
@@ -628,33 +579,27 @@ def test_fanout_requires_each_receipt_before_moving_any_cost_or_fees() -> None:
     left, right = blocked.issues
     assert left.candidates == right.candidates
     assert not any(change.position in destinations for change in blocked.changes)
-    held = {item.asset.broker_lot: item.asset.identity for item in left.candidates}
-    selections = tuple(
-        LotSelection(
-            issue.posting,
-            tuple(
-                LotSlice(TRANSIT, held[label], ExactDecimal.parse(units))
-                for label, units in requested
-            ),
-            _override_id(label_key),
-        )
-        for label_key, issue, requested in zip(
-            ("a", "b"),
-            (left, right),
-            ((("FIRST", "2"), ("SECOND", "1")), (("SECOND", "3"),)),
-            strict=True,
-        )
-    )
     assert all(
         issue.code == FindingCode.SELECTION_REQUIRED and issue.position == TRANSIT
         for issue in blocked.issues
     )
-    partially_reviewed = book(context, history, lot_selections=(selections[0],))
-    assert partially_reviewed.issues == (right,)
-    assert not any(
-        change.position in destinations for change in partially_reviewed.changes
+    first_receipt, second_receipt = arrival.legs[::2]
+    matched = replace(
+        first_receipt,
+        matches=(
+            BrokerMatch("FIRST", ExactDecimal.parse("2")),
+            BrokerMatch("SECOND", ExactDecimal.parse("1")),
+        ),
     )
-    booked = book(context, history, lot_selections=selections)
+    partial = _custody_event("arrival", 3, (matched, second_receipt))
+    incomplete = book(context, resolution((first, second, departure, partial)))
+    assert len(incomplete.issues) == 1
+    assert not any(c.position in destinations for c in incomplete.changes)
+
+    complete = _custody_event(
+        "arrival", 3, (matched, replace(second_receipt, broker_lot="SECOND"))
+    )
+    booked = book(context, resolution((first, second, departure, complete)))
     assert not booked.resolution.findings
     assert not booked.disposals
     assert len(booked.fees) == 2

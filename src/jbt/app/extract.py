@@ -23,6 +23,7 @@ from jbt.domain.identity import (
 )
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 from jbt.domain.inventory import (
+    BrokerMatch,
     ComponentBasis,
     ComponentKind,
     Money,
@@ -288,6 +289,9 @@ def _source_leg(leg: ObsLeg, location: str) -> SourceLeg:
         original_amount=leg.original_amount,
         price=price,
         broker_lot=leg.broker_lot_id,
+        matches=tuple(
+            BrokerMatch(m.broker_lot_id, m.units) for m in leg.broker_matches
+        ),
         components=components,
         dates=tuple(leg_dates_list),
     )

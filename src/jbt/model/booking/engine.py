@@ -7,7 +7,6 @@ from jbt.domain.ids import RecordId
 from jbt.model.booking.describe import causality, describe
 from jbt.model.booking.ordering import order
 from jbt.model.booking.policy import PolicyIndex
-from jbt.model.booking.records import BookingOverrides, LotSelection, OrderConstraint
 from jbt.model.booking.replay import Replay
 from jbt.model.booking.settlement import normalize_payments, settlement_targets
 from jbt.model.booking.steps import ConstraintKind, Dependency
@@ -99,13 +98,7 @@ def _booked_resolution(
     )
 
 
-def book(
-    inputs: BookInputs,
-    resolution: Resolution,
-    *,
-    lot_selections: tuple[LotSelection, ...] = (),
-    order_constraints: tuple[OrderConstraint, ...] = (),
-) -> Book:
+def book(inputs: BookInputs, resolution: Resolution) -> Book:
     """Book the resolved events in proven economic order."""
     index = PolicyIndex(inputs)
     events = {event.identity: event for event in resolution.events}
@@ -116,14 +109,11 @@ def book(
     invalid_events = {
         f.scope for f in (*description.findings, *payment_findings) if f.blocking
     }
-    overrides = BookingOverrides(lot_selections, order_constraints)
-    edges, rejected = overrides.precedence(steps)
     by_event = {step.event: step for step in steps}
     ordering = order(
         steps,
         (
             *causality(steps, resolution),
-            *edges,
             *(
                 Dependency(
                     by_event[action].identity,
@@ -134,11 +124,10 @@ def book(
                 if action in by_event and target.event in by_event
             ),
         ),
-        invalid=rejected | {s.identity for s in steps if s.event in invalid_events},
+        invalid=frozenset(s.identity for s in steps if s.event in invalid_events),
     )
-    replay = Replay(index, description, events, settlements, overrides)
+    replay = Replay(index, description, events, settlements)
     replay.run(ordering)
-    override_findings = overrides.finish()
     booked = _booked_resolution(
         resolution,
         replay,
@@ -147,7 +136,6 @@ def book(
             *description.findings,
             *ordering.findings,
             *replay.findings,
-            *override_findings,
             *(
                 Finding(issue.code, issue.posting, blocking=False)
                 for issue in replay.issues

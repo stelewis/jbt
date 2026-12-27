@@ -30,8 +30,8 @@ Simple splits preserve the position's origin and acquisition date while transfor
 | Spinoff or stock distribution | Preserve parent/child lineage and distinct instrument identities; require an evidenced or declared allocation where economic cost must be divided |
 | Merger or exchange | Map each predecessor to successor consideration, with stock, cash, extinguished rights, and realized components separately identified |
 | Return of capital or basis adjustment | Record the stated amount and applicable economic treatment without inventing units or assuming every payment reduces basis |
-| Currency redenomination | Record the stated conversion between distinct currency identities; do not collapse it into a display alias or invent a gain |
-| Symbol change | Update dated symbols for the same instrument; do not transform lots |
+
+An alias for the same instrument does not transform inventory. A currency redenomination changes the units themselves and is [deferred](../developer/deferred-scope.md), not a split or an alias.
 
 A four-for-one split of 10 shares with total cost 1,000 produces 40 shares with the same origin and total cost, or 25 per share. It does not rewrite the original acquisition as 40 shares. For a spinoff with a reviewed 80:20 allocation, that 1,000 becomes 800 on the parent branch and 200 on the child; the distribution ratio alone does not supply 80:20. A cash-and-stock exchange need not conserve basis by subtracting all cash: its consideration and allocation rule determine the outcome.
 

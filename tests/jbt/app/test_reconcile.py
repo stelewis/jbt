@@ -35,6 +35,7 @@ from jbt.domain.time import DATE_ROLES, TimeRole
 from jbt.extraction import ExtractionError
 from jbt.model.events import Event, EventKind, Leg
 from jbt.observations.model import (
+    BrokerMatch,
     CorporateAction,
     Price,
     Record,
@@ -265,6 +266,30 @@ def test_unmapped_status_and_missing_posting_date_are_located() -> None:
         source = replace(item, extraction=replace(item.extraction, records=(row,)))
         with pytest.raises(ExtractionError, match=f"{code}: jan:row-1"):
             collect_observations(config, (source,), _extract_symbols(config))
+
+
+def test_broker_matches_reach_the_source_movement() -> None:
+    config = _config()
+    item = _statement()
+    units = ExactDecimal.parse("2")
+    sale = ObservedLeg(
+        "shares",
+        PostingRole.PRINCIPAL,
+        "checking",
+        "ABC",
+        ExactDecimal.parse("-2"),
+        broker_matches=(BrokerMatch("lot-b", units),),
+    )
+    row = Record(
+        section=item.extraction.sections[0].ref,
+        locator="test:sale",
+        event="transaction",
+        payload=Transaction({"posted": "2026-01-05"}, {}, None, None, None, (sale,)),
+    )
+    source = replace(item, extraction=replace(item.extraction, records=(row,)))
+    collected = collect_observations(config, (source,), _extract_symbols(config))
+    (match,) = collected.movements[0].legs[0].matches
+    assert (match.label, match.units) == ("lot-b", units)
 
 
 def test_unsupported_action_blocks_instead_of_disappearing() -> None:

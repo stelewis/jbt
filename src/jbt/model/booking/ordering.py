@@ -114,7 +114,7 @@ def _source_edges(steps: tuple[Step, ...]) -> set[Dependency]:
     )
     for step in steps:
         if (sequence := step.source_sequence) is not None:
-            ordinal = int(sequence.ordinal.coefficient)
+            ordinal = sequence.ordinal
             groups[sequence.scope, sequence.domain][
                 ordinal if sequence.ascending else -ordinal
             ].append(step)
@@ -238,12 +238,7 @@ def order(
         tuple(
             sorted(
                 edges,
-                key=lambda e: (
-                    e.before.value,
-                    e.after.value,
-                    e.kind.value,
-                    e.declaration.value if e.declaration else "",
-                ),
+                key=lambda e: (e.before.value, e.after.value, e.kind.value),
             )
         ),
         serialization.checks.checks(),

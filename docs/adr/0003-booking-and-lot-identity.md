@@ -16,7 +16,7 @@ If each ledger sink selects its own lot, the same disposal can have different pr
 
 ### One ordered determination
 
-The model books once from recognized events, linked source records, declarations, opening positions, corporate actions, and active record-targeted corrections. It produces atomic ordered steps, explicit inventory allocations and component totals, reference transitions, and supported economic results. [ADR 0009](0009-event-participation-and-replay.md) owns participation and replay order; [ADR 0010](0010-authoritative-inventory-allocations.md) owns publication of those determinations. An ordering ambiguity that can change inventory or gain requires evidence or an explicit decision, not an arbitrary extract sort.
+The model books once from recognized events, linked source records, declarations, opening positions, corporate actions, and active record-targeted corrections. It produces atomic ordered steps, explicit inventory allocations and component totals, reference transitions, and supported economic results. [ADR 0009](0009-event-participation-and-replay.md) owns participation and replay order; [ADR 0010](0010-authoritative-inventory-allocations.md) owns publication of those determinations. An ordering ambiguity that can change inventory or gain requires evidence, not an arbitrary extract sort.
 
 Booking folds inventory state but remains a pure function of those inputs. Reports aggregate booked records over arbitrary subsets without rebooking or rejecting a disposal merely because its acquisition lies outside the report interval. A report flag cannot change the economic match. When evidence does not establish a gain required for an output, that determination fails; unresolved basis is never a fabricated zero.
 
@@ -32,13 +32,13 @@ A pool has a stable declared identity scoped by position, measurement, and polic
 
 ### Selection and basis methods
 
-Selection follows, in order: an unambiguous source-stated match, an active lot-selection override, then an applicable declared booking policy. Source broker lot IDs are mapped to model origins; they are not substitutes for model identity. A correction to an erroneous source statement is explicit. A conflicting, inapplicable, or unused override is an error, not something precedence allows the build to ignore.
+Use explicit broker matches or a single broker lot label when supplied. Each label must identify one available origin, and matched units must account for the entire reduction. Invalid evidence blocks booking rather than falling back to policy. Without broker evidence, apply the instrument's booking method.
 
-Accounts declare applicable methods by position or inventory class and inherit explicit project policy. Initialization proposes `STRICT` for individual inventory and records the accepted policy in declarations; runtime models never fill a missing policy silently. A policy change is a versioned input change, not a report option.
+A policy change is a versioned input change, not a report option.
 
 | Method | Meaning and applicability |
 | --- | --- |
-| `STRICT` | Individually tracked inventory must have one determinate allocation; ambiguity requires a selection |
+| `STRICT` | Individually tracked inventory must have one determinate allocation; ambiguity blocks booking |
 | `FIFO` / `LIFO` | Consume eligible individually tracked origins in acquisition order or reverse order; the declared method breaks equal-date selection ties by stable origin key, never by inventing event chronology |
 | `AVERAGE` | Explicitly declared eligible contributions form a weighted-average pool; each reduction consumes proportional total cost while preserving contribution lineage |
 | Quantity-only (`NONE`) | Explicitly no cost determination for the declared position; quantities are checked, but no known basis or gain is implied |

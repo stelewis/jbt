@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from jbt.domain.actions import ActionKind, SymbolEffect
+from jbt.domain.actions import ActionKind
 from jbt.domain.identity import action_id, child_id
 from jbt.domain.ids import RecordKind, SemanticKey
 from jbt.domain.inventory import (
@@ -309,20 +309,12 @@ class _Replay:
         require(
             cash is None
             and action.kind in RESTATEMENTS
-            and (
-                action.kind == ActionKind.REDENOMINATION
-                or item.position.policy.kind == PositionKind.PROPERTY
-            ),
+            and item.position.policy.kind == PositionKind.PROPERTY,
             FindingCode.ACTION_TERMS,
         )
         (output,) = outputs
-        source = self.posting(item.position, negate(item.units), PostingRole.PRINCIPAL)
+        self.posting(item.position, negate(item.units), PostingRole.PRINCIPAL)
         target = self.posting(output.position, output.units, PostingRole.PRINCIPAL)
-        if action.kind == ActionKind.REDENOMINATION:
-            for posting, amount in ((source, negate(item.units)), (target, item.units)):
-                self.weights[posting, WeightKind.PRINCIPAL, action.commodity].append(
-                    amount
-                )
         if output.effect is not None:
             self.apply(
                 output.effect, target, TargetKind.POSTING, ApplicationRole.INVENTORY
@@ -435,15 +427,6 @@ def apply_action(
     if action is None:
         raise ActionError(FindingCode.ACTION_TERMS)
     replay = _Replay(step, event)
-    if action.kind == ActionKind.SYMBOL_CHANGE:
-        require(
-            action.effects
-            and all(isinstance(effect, SymbolEffect) for effect in action.effects)
-            and not event.legs
-            and action.settlement is None,
-            FindingCode.ACTION_TERMS,
-        )
-        return replay.finish()
     terms = action_terms(action)
     eligible = eligible_slices(action, positions, scope, prior)
     plans = plan_slices(terms, eligible)
