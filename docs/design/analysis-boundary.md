@@ -6,7 +6,7 @@
 
 The interface between `jbt` and downstream analytics is the published Parquet directory (`out/tables/`), not Python imports of internal `jbt` modules and not parsed Beancount text. A ledger projection can pick one display date, net fees, or reject pooled inventory; analytical consumers read authoritative booked facts directly from Parquet without rebooking or reopening `vault/`.
 
-**Parquet is the sole tabular publication format.** Each atomic build publishes 8 unpartitioned, compressed Parquet tables (including typed empty tables when a section has no rows). DuckDB and similar engines query `out/tables/*.parquet` directly with no running database service or `jbt` installation required. Partitioning or additional database sinks require measured need rather than assumed scale.
+**Parquet is the sole tabular publication format.** Query `out/tables/*.parquet` after a successful build, not during replacement. Tables are compressed and unpartitioned, with typed empty tables when a section has no rows. DuckDB and similar engines need no running database service or `jbt` installation.
 
 ## Shared type, identity, and numeric rules
 
@@ -24,7 +24,7 @@ Values exceeding `DECIMAL(38, 10)` precision or scale fail publication explicitl
 
 ## Published tables (`out/tables/`)
 
-`jbt build` atomically publishes 8 tables from a single typed `BuildResult`:
+The financial tables come from one resolved build:
 
 | Table | Grain | Key columns |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ Downstream SQL or dbt models built on `out/tables/` should respect five core fin
 | Layer | Owns | Failure consequence |
 | --- | --- | --- |
 | `jbt` domain & checks | Extraction, identity merge, rules, guarded corrections/transfers, economic ordering, lot/pool booking, and automatic balance reconciliation (`ok` / `fail` / `unverified`) | Block build and surface actionable review items; never silently waive corrupt inputs or stale guards |
-| `jbt` publication | Exact `DECIMAL(38, 10)` encoding, `as_of` filtering, Beancount zero-tolerance validation, and atomic `out/` swap | Reject unrepresentable values explicitly and leave the previous `out/` intact |
+| `jbt` publication | Exact `DECIMAL(38, 10)` encoding, `as_of` filtering, Beancount zero-tolerance validation and staged replacement | Reject unrepresentable values before replacing `out/`; [rebuild after interruption](../adr/0012-local-vault-and-guarded-corrections.md) |
 | Downstream analysis | Multi-entity consolidation, feed authority, ownership attribution, valuation/FX, performance, and jurisdictional tax models | Fail or qualify the report under its own declared completeness policy without modifying upstream records |
 
 See [architecture](../developer/architecture.md) for the implemented pipeline and [target architecture](./target-architecture.md) for overall system boundaries.

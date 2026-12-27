@@ -1,4 +1,4 @@
-"""Content-addressed raw evidence vault, source manifest, lock, and atomic output."""
+"""Content-addressed evidence, atomic manifest writes and staged outputs."""
 
 from __future__ import annotations
 
@@ -113,11 +113,8 @@ def store_bytes(vault_dir: Path, data: bytes) -> str:
     digest = sha256_bytes(data)
     target = vault_path(vault_dir, digest)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        existing = target.read_bytes()
-        if sha256_bytes(existing) != digest:
-            message = f"vault object {digest} is corrupt on disk"
-            raise VaultError(message)
+    if target.exists() or target.is_symlink():
+        read_verified_bytes(vault_dir, digest)
         return digest
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
     tmp_path = Path(tmp_name)
@@ -136,6 +133,9 @@ def store_bytes(vault_dir: Path, data: bytes) -> str:
 def read_verified_bytes(vault_dir: Path, digest: str) -> bytes:
     """Read an archived object and verify its SHA-256 before returning it."""
     target = vault_path(vault_dir, digest)
+    if target.is_symlink():
+        message = f"vault object {digest} must not be a symlink"
+        raise VaultError(message)
     if not target.exists():
         message = f"missing vault object: {digest}"
         raise VaultError(message)
@@ -337,12 +337,25 @@ def clean_archived_source(
     if is_inside_vault(source_path, vault_dir):
         message = f"refusing to clean vault object {source_path}"
         raise VaultError(message)
-    if dry_run:
-        if already_in_vault:
-            read_verified_bytes(vault_dir, digest)
-        return True
-    read_verified_bytes(vault_dir, digest)
-    source_path.unlink()
+    if not dry_run or already_in_vault:
+        read_verified_bytes(vault_dir, digest)
+    try:
+        with source_path.open("rb") as original:
+            before = os.fstat(original.fileno())
+            current = hashlib.file_digest(original, "sha256").hexdigest()
+            after = source_path.stat()
+            if (
+                current != digest
+                or not os.path.samestat(before, after)
+                or before.st_mtime_ns != after.st_mtime_ns
+            ):
+                message = f"refusing to clean changed original {source_path.name}"
+                raise VaultError(message)
+            if not dry_run:
+                source_path.unlink()
+    except OSError as exc:
+        message = f"cannot clean {source_path.name}: {exc.strerror}"
+        raise VaultError(message) from exc
     return True
 
 
@@ -392,33 +405,48 @@ def _stage_outputs(
             raise VaultError(message)
 
 
-def publish_outputs_atomic(
+def _replace_outputs(staging: Path, out_dir: Path) -> None:
+    """Restore the prior output if installing the staged directory fails."""
+    if out_dir.is_symlink():
+        message = f"refusing to replace symlinked output directory {out_dir}"
+        raise VaultError(message)
+    if not out_dir.exists():
+        staging.rename(out_dir)
+        return
+    if not out_dir.is_dir():
+        message = f"expected an output directory at {out_dir}"
+        raise VaultError(message)
+    backup = staging.with_name(f"{staging.name}-previous")
+    out_dir.rename(backup)
+    try:
+        staging.rename(out_dir)
+    except OSError:
+        backup.rename(out_dir)
+        raise
+    try:
+        shutil.rmtree(backup)
+    except OSError as exc:
+        message = f"published {out_dir} but could not remove {backup}: {exc.strerror}"
+        raise VaultError(message) from exc
+
+
+def publish_outputs(
     root: Path,
     files: Mapping[str, bytes],
     *,
     symlinks: Mapping[str, Path],
     validate_staging: Callable[[Path], None] | None,
 ) -> Path:
-    """Atomically replace out/ with a complete, coherent set of build outputs."""
+    """Stage and validate all outputs before replacing the previous build."""
     out_dir = root / OUT_DIR
-    staging = Path(tempfile.mkdtemp(dir=root, prefix=".out-staging-"))
-    backup = root / ".out-previous"
     try:
-        staging_resolved = staging.resolve()
-        _stage_outputs(staging_resolved, files, symlinks)
-        if validate_staging is not None:
-            validate_staging(staging_resolved)
-        if backup.exists():
-            shutil.rmtree(backup)
-        if out_dir.exists():
-            out_dir.rename(backup)
-        staging.rename(out_dir)
-        if backup.exists():
-            shutil.rmtree(backup)
-    except Exception:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        if not out_dir.exists() and backup.exists():
-            backup.rename(out_dir)
-        raise
+        with tempfile.TemporaryDirectory(dir=root, prefix=".out-staging-") as name:
+            staging = Path(name).resolve()
+            _stage_outputs(staging, files, symlinks)
+            if validate_staging is not None:
+                validate_staging(staging)
+            _replace_outputs(staging, out_dir)
+    except OSError as exc:
+        message = f"cannot publish {out_dir}: {exc.strerror or exc}; rerun the build"
+        raise VaultError(message) from exc
     return out_dir

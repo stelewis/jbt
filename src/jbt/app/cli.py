@@ -29,6 +29,7 @@ def _cli_errors() -> tuple[type[Exception], ...]:
     from jbt.app.vault import VaultError  # noqa: PLC0415
 
     return (
+        OSError,
         ConfigError,
         CorrectionError,
         DocumentError,
@@ -370,18 +371,17 @@ def cmd_build(
     from jbt.app.build import run_build  # noqa: PLC0415
     from jbt.app.formatters import build_json, format_build_summary  # noqa: PLC0415
     from jbt.app.vault import project_lock  # noqa: PLC0415
-    from jbt.app.workflows import publish_build  # noqa: PLC0415
-    from jbt.sinks.beancount import BeancountRenderError  # noqa: PLC0415
+    from jbt.app.workflows import BuildBlockedError, publish_build  # noqa: PLC0415
 
     try:
         with project_lock(root):
             result = run_build(root, as_of=as_of)
-            if result.ok:
-                publish_build(root, result, beancount=True if beancount else None)
+            publish_build(root, result, beancount=True if beancount else None)
+    except BuildBlockedError as exc:
+        if beancount:
+            _fail(exc)
     except _build_errors() as exc:
         _fail(exc)
-    if not result.ok and beancount:
-        _fail(BeancountRenderError("cannot render Beancount for a build with errors"))
     if as_json:
         click.echo(json.dumps(build_json(result), indent=2))
     else:

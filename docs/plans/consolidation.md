@@ -36,7 +36,7 @@ The [Parquet writer](../../src/jbt/sinks/parquet.py) repeats part of booking aft
 
 **Exit:** a trade date alone cannot certify a posted balance. An unmapped status cannot create a recognized movement. A conflicting scoped alias cannot yield different holdings and prices. Exercise these cases directly at the boundary, checking the built-in profiles before removing any fallback.
 
-### 3. Protect durable inputs and right-size publication
+### 3. Protect durable inputs and right-size publication — Completed
 
 Treat [custody and publication](../adr/0012-local-vault-and-guarded-corrections.md) differently. Losing the only copy of a statement or silently changing an edit is serious. Having to rerun a local build after interruption is normally acceptable.
 

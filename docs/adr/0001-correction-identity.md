@@ -64,4 +64,4 @@ Rejected: a successful build that silently reverts a reviewed financial decision
 
 - [Booking and lot identity](0003-booking-and-lot-identity.md)
 - [Lot-selection rebinding](0004-lot-selection-rebinding.md)
-- [Local vault custody, atomic publication, and guarded corrections](0012-local-vault-and-guarded-corrections.md)
+- [Local vault custody, staged publication, and guarded corrections](0012-local-vault-and-guarded-corrections.md)

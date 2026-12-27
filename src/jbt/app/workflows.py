@@ -68,7 +68,7 @@ from jbt.app.vault import (
     mask_account_id,
     now_utc_iso,
     project_lock,
-    publish_outputs_atomic,
+    publish_outputs,
     remembered_bindings,
     resolve_inbox_dir,
     resolve_vault_dir,
@@ -160,7 +160,7 @@ class ImportBatchResult:
 
 
 _GITIGNORE_FILENAME = ".gitignore"
-_STARTER_GITIGNORE = "vault/\nout/\n.jbt.lock\n.out-staging-*\n.out-previous\n"
+_STARTER_GITIGNORE = "vault/\nout/\n.jbt.lock\n.out-staging-*\n"
 _MAX_JOINED_ACCOUNTS = 3
 
 
@@ -1010,6 +1010,10 @@ def attach_document(
         return _run()
 
 
+class BuildBlockedError(ValueError):
+    """A build with blocking findings cannot replace published outputs."""
+
+
 def publish_build(
     root: Path,
     result: BuildResult,
@@ -1017,6 +1021,10 @@ def publish_build(
     beancount: bool | None = None,
 ) -> Path:
     """Write Parquet tables, vault projection, and optional Beancount ledger."""
+    if not result.ok:
+        message = "cannot publish a build with blocking findings"
+        raise BuildBlockedError(message)
+
     # Defer sink imports so non-publishing commands avoid pyarrow startup cost.
     from jbt.sinks.beancount import (  # noqa: PLC0415
         render_beancount,
@@ -1034,7 +1042,7 @@ def publish_build(
     should_render = (
         beancount
         if beancount is not None
-        else (has_bc_paths and result.ok and not result.uncategorized)
+        else (has_bc_paths and not result.uncategorized)
     )
 
     def _validate_ledger(staging: Path) -> None:
@@ -1044,7 +1052,7 @@ def publish_build(
         files["ledger.beancount"] = render_beancount(result, validate=False).encode(
             "utf-8"
         )
-    return publish_outputs_atomic(
+    return publish_outputs(
         root,
         files,
         symlinks=projection.symlinks,

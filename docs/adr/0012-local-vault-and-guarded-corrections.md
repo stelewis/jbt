@@ -1,6 +1,6 @@
 ---
 id: 0012
-title: "Local Vault Custody, Atomic Publication, and Guarded Corrections"
+title: "Local Vault Custody, Staged Publication, and Guarded Corrections"
 status: accepted
 date: 2026-12-24
 tags: [custody, publication, corrections, durability]
@@ -10,7 +10,7 @@ superseded_by: null
 
 ## Context
 
-A local financial build system must preserve raw institutional evidence without corruption, keep human policy and record-specific overrides durable across rebuilds, and publish complete outputs without exposing partial state to concurrent readers or writers.
+Original statements and human decisions may be irreplaceable. Generated reports are not: a single user can rerun the build after an interruption. Protect the inputs and publish complete outputs without requiring continuous availability to concurrent readers.
 
 Editing generated ledger or table files loses human decisions on the next rebuild. Storing record-specific overrides inside standing configuration mixes two different lifecycles and forces CLI commands to rewrite hand-maintained policy. At the same time, applying an old override by identifier alone is unsafe: if a re-imported or revised source changes the underlying transaction facts, silently reattaching the prior edit corrupts the record.
 
@@ -28,15 +28,15 @@ Git tracks configuration, rules, manual entries, source bindings, corrections, a
 
 ### Preserve raw evidence in a SHA-256 verified vault
 
-Imported source files are copied byte-for-byte into an immutable content-addressed archive at `vault/<sha256>`, leaving original inbox files untouched by default (an explicit `--clean` flag removes originals only after verifying the stored vault digest and committed manifest). Each archived object is written via temporary file, `fsync`, and atomic rename.
+Imported sources and attachments are copied byte-for-byte into `vault/<sha256>` using a temporary file, `fsync` and atomic rename. Originals stay in place by default. With `--clean`, first persist the manifest entry, verify the archived bytes, then check that the original still matches before removing it. The project lock does not coordinate with other programs writing to the inbox.
 
 `sources.json` records each archived source's canonical reference, SHA-256 digest, original filename, selected importer, import timestamp, confirmed section-to-account bindings, and masked section hints (never raw account numbers). Every build reads raw bytes from `vault/<sha256>` and verifies the SHA-256 digest before extraction. A missing or corrupt vault object fails the build explicitly rather than silently skipping the source or falling back to surviving files.
 
-### Serialize writes and publish outputs atomically
+### Serialize writes and stage complete outputs
 
 All mutating operations (`import`, `attach`, `add`, `fix`, `link`, `build`) acquire an exclusive advisory lock on `.jbt.lock` so concurrent processes cannot interleave vault updates, file appends, or output publication.
 
-`build` renders all configured outputs (`out/ledger.beancount`, `out/tables/*.parquet`, and the unified `out/documents/` symlink projection) into a staging directory on the same filesystem, validates staged symlinks and Beancount `document` paths on disk, and swaps `out/` atomically. Readers see either the previous complete generation or the new complete generation, never a partial ledger or a mismatched ledger/Parquet pair.
+Only a build without blocking findings may publish. Render the tables, document links and optional ledger in a sibling directory. Validate links and the staged ledger before touching `out/`. Move the previous output aside, rename the staged directory into place and discard the previous output. If installation fails, attempt to restore the previous directory and report the failure.
 
 ### Record human overrides and document attachments in append-only guarded manifests
 
@@ -60,7 +60,7 @@ Before applying a correction or transfer link during a build, `jbt` checks both 
 - Raw evidence is immutable and tamper-evident on every read, while `out/` can always be deleted and rebuilt deterministically from `vault/` and the Git-tracked inputs.
 - Standing policy (`jbt.toml`, `rules.toml`) stays clean and human-edited, while `fix` only appends to `corrections.json`.
 - A re-import that alters a transaction's date, amount, commodity, or description never silently inherits an old override; the operator sees the exact stale correction and decides how to resolve it.
-- Concurrent CLI invocations serialize safely on `.jbt.lock`, and interrupted builds leave the previously published `out/` intact.
+- A blocked build or staging failure leaves previous output intact. The two renames are not atomic together: `out/` may briefly disappear, and an interrupted replacement can leave it absent. Read after a successful build; rerun after interruption. Continuous readers would need a different contract.
 - Historical comparison and auditability rely on Git history of the text inputs together with the retained `vault/` archive rather than a dedicated descriptor-pinned replay subsystem.
 
 ## Alternatives considered

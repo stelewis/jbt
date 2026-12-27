@@ -8,7 +8,7 @@ Build and review share one financial model for banking, brokerage, cost inventor
 
 Original evidence (`vault/<sha256>`), source bindings (`sources.json`), configuration (`jbt.toml`), standing rules (`rules.toml`), and guarded corrections (`corrections.json`) are durable inputs, not byproducts of a build. Derived outputs (`out/ledger.beancount` and `out/tables/*.parquet`) can always be deleted and rebuilt deterministically from those inputs. Users can read the standard ledgers and documented tables without a running `jbt` service.
 
-[ADR 0012](../adr/0012-local-vault-and-guarded-corrections.md) defines the local custody, atomic publication, and guarded-correction contract.
+[ADR 0012](../adr/0012-local-vault-and-guarded-corrections.md) defines the local custody, staged publication, and guarded-correction contract.
 
 The pipeline is local, single-user, and offline during builds. It owns extraction, identity resolution, reconciliation, enrichment, linking, and economic inventory booking. Downstream analysis owns valuation, performance, tax calculations, and consolidated reporting. Bank connectivity, statutory period closing, and a general workflow service are outside the product.
 
@@ -233,7 +233,7 @@ Parquet writer upgrades may change bytes without changing table contents. Logica
 
 Canonical serialization specifies map ordering, number encoding, text normalization, encoding, and line endings. Normalize comparison keys deliberately; preserve original source text and never assume all visually similar Unicode strings are equal. Source timestamps are legitimate data. Volatile build timestamps, installation paths, locale, ambient timezone, hash seed, and random values are not financial inputs. Use explicit UTC semantics where required, locale-independent financial parsing and formatting, and canonical ordering.
 
-Import, correction append, and publication share an exclusive project writer lock (`.jbt.lock`). Builds stage all outputs (`out/ledger.beancount` and `out/tables/*.parquet`) on the same filesystem and swap `out/` atomically so readers never observe a partial or mixed generation.
+Project writes share an exclusive advisory lock. Stage and validate all configured outputs before replacing `out/`. Readers use the completed build, not a live view across replacements. After interruption, rebuild from durable inputs.
 
 Build and booking always use the complete declared input snapshot. Account or date filters select what reports or diagnostic views show; they cannot select a partial model for publication.
 
@@ -269,7 +269,7 @@ Use one Python package with enforced inward dependency direction across five lay
 2. `observations/` and `importers/` — Importer-independent observation model and format adapters; adapters receive explicit source bytes and validated context and return typed observations without classifying or booking.
 3. `model/` and `checks/` — Merge, rules, links, economic ordering, inventory booking, and balance/coverage checks; pure Python, zero I/O, no adapter construction.
 4. `sinks/` — Direct Beancount rendering (`sinks/beancount.py`) and Parquet export (`sinks/parquet.py`); consumes the resolved model directly without a ledger-specific intermediate for tabular output.
-5. `app/` — TOML config, vault custody and atomic publication, guarded corrections, extraction orchestration, reconciliation, build coordination, and CLI commands; domain and model code never import `app/`.
+5. `app/` — TOML config, vault custody and staged publication, guarded corrections, extraction orchestration, reconciliation, build coordination, and CLI commands; domain and model code never import `app/`.
 
 PDF/OCR and external engine/model assets require explicit execution contracts when their processor slice is implemented.
 
@@ -283,7 +283,7 @@ Plugins are reviewed executable code. Source files and configuration cannot name
 | --- | --- |
 | Start or adopt | `jbt init` creates `jbt.toml`, `rules.toml`, `sources.json`, `corrections.json`, and `vault/`; opening inventories are declared explicitly in `jbt.toml` rather than inferred from a quantity point. |
 | Preserve evidence | `jbt import` copies raw bytes into `vault/<sha256>` and records confirmed account bindings in `sources.json` without deleting the original file. |
-| Rebuild | `jbt build` validates inputs, runs the full deterministic pipeline, reconciles balances, and atomically publishes `out/ledger.beancount` and `out/tables/*.parquet`. |
+| Rebuild | `jbt build` validates inputs, runs the full deterministic pipeline, reconciles balances, and publishes the configured outputs together. |
 | Review | `jbt review` surfaces uncategorized movements, stale corrections, reconciliation status (`ok` / `fail` / `unverified`), and unsupported source items. |
 | Correct | `jbt fix` appends a guarded entry to `corrections.json` targeting a transaction ID with its expected source facts (`date`, `amount`, `commodity`, `description`). |
 

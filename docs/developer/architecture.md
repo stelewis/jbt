@@ -27,7 +27,7 @@ vault/<sha256> + sources.json + jbt.toml + rules.toml + manual.toml + correction
   -> app.reconcile + checks.source + checks.coverage (per-extract source checks, full-history model balance checks, and statement coverage-window checks)
   -> BuildResult                 (single typed in-process result)
        |-> sinks.beancount       (out/ledger.beancount, validated with Beancount)
-       |-> sinks.parquet         (out/tables/*.parquet, atomic swap)
+       |-> sinks.parquet         (out/tables/*.parquet)
 ```
 
 ## Core invariants
@@ -38,7 +38,7 @@ vault/<sha256> + sources.json + jbt.toml + rules.toml + manual.toml + correction
 - **Book once, project outward.** `model/booking/` performs all lot selection, average-cost pooling, fee allocation, and corporate-action transformations. Beancount renders already-booked weights and fails explicitly on unrepresentable shapes (uncategorized legs, pooled inventory, unknown basis, or non-terminating unit costs).
 - **Two-layer balance reconciliation.** Each retained extract's own movements are checked against compatible opening and closing balance points independently of merge, openings, and `manual.toml`; model reconciliation then verifies every historical balance assertion per account and commodity (`ok`, `fail`, or `unverified`). Any source or model mismatch blocks publication, while missing prior points or balance-free feeds stay non-blocking.
 - **Explicit statement coverage.** Accounts with a declared `coverage` schedule block publication when a due period is missing or gapped; partial activity CSVs never satisfy coverage.
-- **Safe local custody.** Concurrent writes serialize on `.jbt.lock`, and `out/` is replaced atomically so a crash never exposes a mixed ledger/Parquet generation.
+- **Safe local custody.** Writers serialize on `.jbt.lock`. [Staged publication](../adr/0012-local-vault-and-guarded-corrections.md) protects the previous output during validation; interruption during replacement may require a rebuild.
 
 ## Analytical Parquet tables
 

@@ -78,6 +78,8 @@ jbt import --root "$ROOT" --dry-run          # preview new vs already-archived f
 jbt import --root "$ROOT" --clean            # import and delete verified-archived files from inbox
 ```
 
+Use `--clean` only on finished downloads. Import and attachment cleanup check the archive and the current original after recording the entry. If the original changed, it stays in place; inspect it before retrying. Keep the inbox and vault outside `out/`.
+
 Every archived file must resolve all of its sections and bind at least one declared account. In interactive mode, choose `skip` to leave another entity's or undeclared account's file untouched in `~/Downloads`, or `ignore` to exclude an unwanted section inside a multi-account file you are importing. Directory scans with `--no-prompt` automatically skip unbound files and unrecognized clutter, and `--clean` never deletes skipped or errored files. For non-interactive scripts, pass `--bind 1=checking --bind 2=card --no-prompt`.
 
 ## 4. Build and reconcile
@@ -95,6 +97,8 @@ On a clean build, `jbt` writes:
 - `out/ledger.beancount` — generated automatically when all accounts have ledger paths and transactions are classified; `--beancount` requires a valid ledger. It includes `txn_id` metadata and `document` directives for supporting documents.
 - `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, `prices`, and `documents`
 - `out/documents/` — unified, human-navigable symlink projection of every archived source and supporting document in `vault/`
+
+Read `out/` after a successful build. A blocked build or failed validation leaves the previous results in place, so their presence does not mean the latest build succeeded. If replacement is interrupted, `out/` may be missing. Rerun the same build command; there is no need to import the files again.
 
 ## 5. Review, inspect, fix, link transfers, attach documents, and add manual entries
 

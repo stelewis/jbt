@@ -208,8 +208,26 @@ def test_vault_clean_and_projection_boundary_guards(tmp_path: Path) -> None:
         )
     assert blob.exists()
 
+    changed = tmp_path / "download.pdf"
+    changed.write_bytes(b"%PDF-1.4 next")
+    with pytest.raises(VaultError, match="changed original"):
+        clean_archived_source(
+            changed,
+            vault_dir=ext_vault,
+            digest=digest,
+            dry_run=False,
+            already_in_vault=True,
+        )
+    assert changed.read_bytes() == b"%PDF-1.4 next"
+
     pdf = tmp_path / "cert.pdf"
     pdf.write_bytes(b"%PDF-1.4 cert")
+    blob.unlink()
+    blob.symlink_to(pdf)
+    with pytest.raises(VaultError, match="must not be a symlink"):
+        store_bytes(ext_vault, pdf.read_bytes())
+    blob.unlink()
+
     attach_document(
         workspace,
         pdf,
@@ -227,9 +245,10 @@ def test_vault_clean_and_projection_boundary_guards(tmp_path: Path) -> None:
 
     bad_ws = tmp_path / "bad"
     init_project(bad_ws, entity="alice")
-    (bad_ws / "jbt.toml").write_text(
-        'entity = "alice"\nvault = "out/vault"\n', encoding="utf-8"
-    )
-    bad_res = run_build(bad_ws, as_of=date(2026, 3, 31))
-    with pytest.raises(VaultError, match="cannot reside inside"):
-        plan_vault_projection(bad_ws, bad_res.config, (), ())
+    for directory in ("vault", "inbox"):
+        (bad_ws / "jbt.toml").write_text(
+            f'entity = "alice"\n{directory} = "out/{directory}"\n', encoding="utf-8"
+        )
+        bad_res = run_build(bad_ws, as_of=date(2026, 3, 31))
+        with pytest.raises(VaultError, match="cannot reside inside"):
+            plan_vault_projection(bad_ws, bad_res.config, (), ())

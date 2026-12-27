@@ -73,5 +73,5 @@ One occurrence/component has one canonical membership. Duplicating it under a re
 ## Related
 
 - [Canonical economic identity](0008-canonical-economic-identity.md)
-- [Local vault custody, atomic publication, and guarded corrections](0012-local-vault-and-guarded-corrections.md)
+- [Local vault custody, staged publication, and guarded corrections](0012-local-vault-and-guarded-corrections.md)
 - [Target architecture](../design/target-architecture.md)

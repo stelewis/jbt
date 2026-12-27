@@ -553,7 +553,7 @@ class DocumentPathPlan:
 
 @dataclass(frozen=True, slots=True)
 class VaultProjection:
-    """Resolved symlink map and document links ready for atomic publication."""
+    """Resolved symlink map and document links ready for staging."""
 
     symlinks: dict[str, Path]
     document_links: tuple[ProjectedDocument, ...]
@@ -661,11 +661,10 @@ def plan_vault_projection(
     root_resolved = root.resolve()
     out_resolved = (root_resolved / OUT_DIR).resolve()
     vault_resolved = config.vault_dir.resolve()
-    if vault_resolved == out_resolved or vault_resolved.is_relative_to(out_resolved):
-        message = (
-            f"vault directory {config.vault_dir} cannot reside inside {out_resolved}"
-        )
-        raise VaultError(message)
+    for kind, directory in (("vault", config.vault_dir), ("inbox", config.inbox_dir)):
+        if directory is not None and directory.resolve().is_relative_to(out_resolved):
+            message = f"{kind} directory cannot reside inside {out_resolved}"
+            raise VaultError(message)
 
     plan = plan_document_paths(sources, documents)
     use_relative = vault_resolved.is_relative_to(root_resolved)

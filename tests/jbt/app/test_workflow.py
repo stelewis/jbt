@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 from datetime import date
 from pathlib import Path
@@ -19,14 +20,22 @@ from jbt.app.formatters import (
 )
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.transfers import TransferError
-from jbt.app.vault import VaultError, load_sources, vault_path
+from jbt.app.vault import (
+    VaultError,
+    load_sources,
+    project_lock,
+    publish_outputs,
+    vault_path,
+)
 from jbt.app.workflows import (
     ArchivedItem,
     ArchiveStatus,
+    BuildBlockedError,
     fix_transaction,
     import_paths,
     init_project,
     link_transfer,
+    publish_build,
 )
 from jbt.checks.coverage import CoverageReason, Period
 from jbt.checks.results import CheckStatus
@@ -34,7 +43,7 @@ from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import EventState
 from jbt.domain.time import TimeRole
 from jbt.model.findings import FindingCode
-from jbt.sinks.beancount import render_beancount
+from jbt.sinks.beancount import BeancountRenderError, render_beancount
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "checking-card"
 
@@ -184,6 +193,53 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
     assert not stale_run.ok
     assert len(stale_run.stale_corrections) == 1
     assert stale_run.stale_corrections[0].correction_id == "corr-0001"
+    with pytest.raises(BuildBlockedError, match="blocking findings"):
+        publish_build(tmp_path, stale_run, beancount=False)
+    assert not (tmp_path / "out").exists()
+
+
+def test_project_lock_excludes_another_writer(tmp_path: Path) -> None:
+    with (
+        project_lock(tmp_path),
+        (tmp_path / ".jbt.lock").open("rb") as other,
+        pytest.raises(BlockingIOError),
+    ):
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_failed_staging_or_install_preserves_previous_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "old").write_bytes(b"previous")
+    files = {"new": b"replacement"}
+
+    def reject(staging: Path) -> None:
+        assert (staging / "new").read_bytes() == b"replacement"
+        message = "invalid staged ledger"
+        raise BeancountRenderError(message)
+
+    with pytest.raises(BeancountRenderError, match="invalid staged ledger"):
+        publish_outputs(tmp_path, files, symlinks={}, validate_staging=reject)
+    assert (out / "old").read_bytes() == b"previous"
+
+    rename = Path.rename
+
+    def fail_install(path: Path, target: Path) -> Path:
+        if target == out and (path / "new").exists():
+            message = "install failed"
+            raise OSError(message)
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_install)
+        with pytest.raises(VaultError, match="install failed"):
+            publish_outputs(tmp_path, files, symlinks={}, validate_staging=None)
+    assert (out / "old").read_bytes() == b"previous"
+    publish_outputs(tmp_path, files, symlinks={}, validate_staging=None)
+    assert not (out / "old").exists()
+    assert (out / "new").read_bytes() == b"replacement"
 
 
 def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
@@ -936,6 +992,31 @@ def test_multi_institution_ofx_disambiguation_and_masked_hints(tmp_path: Path) -
     raw_manifest = (tmp_path / "sources.json").read_text(encoding="utf-8")
     assert "9988774821" not in raw_manifest
     assert "...4821" in raw_manifest
+
+
+def test_failed_manifest_write_keeps_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    init_project(tmp_path)
+    _write_checking_card_config(tmp_path)
+    original = tmp_path / "download.ofx"
+    data = (EXAMPLES / "prior.ofx").read_bytes()
+    original.write_bytes(data)
+    replace = Path.replace
+
+    def fail_manifest(path: Path, target: Path) -> Path:
+        if target == tmp_path / "sources.json":
+            message = "manifest write failed"
+            raise OSError(message)
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_manifest)
+    with pytest.raises(OSError, match="manifest write failed"):
+        import_paths(
+            tmp_path, (original,), bindings={"1": "checking", "2": "card"}, clean=True
+        )
+    assert original.read_bytes() == data
+    assert load_sources(tmp_path) == ()
 
 
 def test_inbox_import_dry_run_skip_and_clean(tmp_path: Path) -> None:
