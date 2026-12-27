@@ -4,12 +4,14 @@
 
 ## 1. Initialize a workspace
 
+Choose a private directory outside the software checkout. Use one workspace per natural or legal person and give each a distinct, stable `--entity` value. For [household reporting](../design/analysis-boundary.md), keep the individual records separate even when two people share an account.
+
 ```bash
 ROOT="$PWD/my-finances"
 jbt init --root "$ROOT" --entity alice
 ```
 
-One workspace records one natural or legal person (household views consolidate multiple entity records downstream). This creates:
+`jbt init` creates:
 
 - `jbt.toml` — accounts, opening balances/lots, instruments, and categories (Git-tracked)
 - `rules.toml` — ordered classification and enrichment rules (Git-tracked)
@@ -66,6 +68,8 @@ set = { category = "expenses" }
 ## 3. Import raw downloads
 
 `jbt import` auto-detects the format (`ofx`, `ibkr-flex`, `fidelity-history`, `vanguard-history`), archives the original bytes in `vault/<sha256>`, derives a canonical reference (`<account>/<YYYY-MM-DD>..<YYYY-MM-DD>`), and prompts once to bind any new account sections. Subsequent imports from the same account bind automatically.
+
+For the synthetic example, run this command from the software checkout with `ROOT` still pointing to your private workspace:
 
 ```bash
 jbt import --root "$ROOT" examples/checking-card/main.ofx examples/checking-card/prior.ofx
@@ -151,6 +155,8 @@ aliases = [{ scope = "ibkr-flex", token = "conid:70001" }]
 Beancount renders exact lot cost specs (`{11 USD, 2025-10-06}`) and explicitly rejects pooled inventory or non-terminating unit costs rather than fabricating lots or rounding away basis.
 
 ## 7. Query with DuckDB
+
+Run this query from the directory containing `my-finances`:
 
 ```sql
 SELECT account_id, commodity_id, SUM(amount) AS balance

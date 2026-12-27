@@ -1,38 +1,24 @@
 # Projects and Sharing
 
-`jbt` builds independent financial records. Shared declarations keep their conventions aligned; downstream analysis combines their published outputs. This page defines those deployment boundaries. [Target architecture](./target-architecture.md) defines the pipeline inside each record.
+`jbt` software, private financial records and household analysis are separate. You can build a record without an analysis project, shared configuration or access to anyone else's files.
 
 ## Start with one independent record
 
-Start with the `jbt` software repository and one private financial project per natural or legal person whose record is managed. Each project declares a stable `entity_id`, owns its inputs, and builds without reading another project's vault or calling its code.
+Create a [private workspace](../user/quickstart.md#1-initialize-a-workspace) outside the software checkout for each natural or legal person whose record you manage. Keep its declarations, rules, manual entries and reviewed decisions together. Protect and back up its vault separately from Git.
 
-Declare entity IDs independently of directory names, account paths, household roles, and tax filing status. Household and filing groups are downstream reporting scopes over these independently portable records. Account title, beneficial ownership, control, and tax attribution are explicit relationships that can differ.
+Choose a distinct, stable `entity` in each workspace's `jbt.toml`. It appears as `entity_id` in the [published tables](../developer/outputs.md#analytical-tables). Keep it independent of directory names, household roles and filing status. Two workspaces can both call an account `checking`; the name alone neither connects the accounts nor distinguishes their owners.
 
-A household analysis project consumes independently published records. Each record builds and remains usable on its own.
+## Add a private analysis project when needed
 
-## Joint accounts and consolidation
+Identify the participating workspaces and the published tables each contributes. Read completed builds from those locations only. If a required member is missing, report the gap rather than silently shrinking the household.
 
-Each owner may retain and reconcile a joint account independently. Neither receiving identical files nor using the same importer is required.
-
-Consolidation needs an explicit registry:
-
-- Identify the participating entity builds and their immutable published manifests.
-- Map local accounts to a shared account identity where correspondence is known.
-- Select one authoritative feed for each shared account, covered interval, and compatible reporting basis.
-- Require non-overlapping authority intervals and sufficient opening/closing continuity when the feed changes.
-- Compare overlapping copies where they are comparable; unresolved differences in quantities, identity, or basis block certified consolidation. Declared presentation differences are not automatically financial conflicts.
-
-The selected feed contributes the shared account once. Other copies are evidence for comparison, not additional holdings. Source byte equality is useful provenance but is not economic identity: the same account can arrive as a PDF for one owner and OFX for another.
-
-Beneficial attribution, tax ownership, membership in a reporting group, and elimination of internal flows are separately declared downstream. A report states which basis it uses. Consolidating jointly held balances into a household total counts the account once; attributing an individual's share applies the relevant ownership relationship.
-
-An invested-account authority switch maps position relationships, lot branches or pools, and their acquisition/contribution lineage. The handoff must match quantities, exact principal and fee components, and current contract references at the boundary. Pool mapping does not invent constituent-lot selections. The consolidation check validates this opening/closing state before applying the new feed. Equal cash totals or net balances alone cannot establish continuity.
+Keep cross-project mappings and reporting decisions here, not in either person's workspace. The [household reporting guide](./analysis-boundary.md) explains how to count a joint account once without assigning ownership to the person supplying the data.
 
 ## Share declarations, not live state
 
-Shared declarations can prevent repeated merchant rules or divergent instrument identities. Begin with local files. Introduce a shared pack only when a second project actually needs the same declarations.
+Start with local files. If a second project needs the same merchant rules or instrument definitions, consider a shared declaration pack. This is a design for future reuse, not a prerequisite for household reporting.
 
-A pack contains declaration files, vendored or pinned and present before a build. Project configuration lists declaration sources in explicit order. Each pack declares its schema version; loading validates it before composition. Builds never fetch packs, run pack code, or read a mutable external directory.
+A pack should contain only declaration files, pinned or copied into each project before the build. Validate the contents and schema before combining sources in declared order. A build must not fetch packs, run pack code or depend on another project's mutable files.
 
 Use explicit namespaces and conflict rules:
 
@@ -40,11 +26,7 @@ Use explicit namespaces and conflict rules:
 | --- | --- |
 | Shared instrument identities and aliases | Conflicting meanings fail; do not silently override identity |
 | Rules and presentation conventions | Explicit ordered precedence, with local policy able to override shared policy |
-| Account lifecycle, openings, ownership, and coverage | Project-specific inputs; not generic pack defaults |
-
-All effective contents enter the build fingerprint. Matching pack names or version labels alone do not establish equality.
-
-Independent projects need not rewrite their histories to adopt one registry. Cross-project correspondence belongs in the analysis registry when local identities differ, with explicit one-to-one or scoped mappings and ambiguity checks. A shared pack is a convenience for avoiding divergence, not a prerequisite for representing an inherited or independently managed record.
+| Account lifecycle, openings and coverage | Local to each financial record; never pack defaults |
 
 ## Add artifacts when there is a consumer
 
@@ -72,9 +54,3 @@ Develop and validate jurisdiction/year-specific marts privately before extractin
 - Versioned policy and declaration schemas, synthetic public conformance cases, documented supported years and exclusions, and an identified review/maintenance owner.
 
 These are release gates, not prerequisites for implementing private models or full-system schemas. The filing cycle tests end-to-end fitness; the second use justifies abstraction. Neither replaces authoritative rule validation. Until all pass, models remain private marts rather than a generally reusable jurisdiction package.
-
-## Independence contracts
-
-Entity/account identity, provenance, and the tabular contract are shared foundations. Adding a person, a pack, or an analysis project changes inputs and consumers rather than the pipeline's ownership boundaries.
-
-A single record can publish Parquet without deploying an analysis project. Multiple records can remain independent without consolidation. The deployment and packaging triggers above are separate from the software sequence in [delivery](../plans/delivery.md).
