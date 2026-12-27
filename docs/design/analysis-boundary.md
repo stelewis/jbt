@@ -41,7 +41,7 @@ Key invariants across these tables:
 
 - Only `transactions.state = 'recognized'` events participate in balances, lots, and disposals; `pending`, `cancelled`, and `retracted` events remain inspectable in `transactions` and `postings`.
 - `postings` stays at economic-leg grain (not one row per matched lot). `lots` and `disposals` carry the booked lot/pool slices and component breakdowns (`principal`, `capitalized_fees`, `disposal_fees`, `proceeds`).
-- In `disposals`, `cost_principal`, `cost_fees`, `cost_total`, and `book_gain` are `NULL` whenever any required cost component is unknown or when `proceeds_currency != currency`.
+- In `disposals`, `cost_principal` and `cost_fees` report the principal and capitalized fees released, excluding amounts retained by successor holdings. Each stays `NULL` only if unknown. Their sum, `cost_total`, is in the holding's currency and requires both components. `book_gain` is proceeds less total cost and disposal fees; it is `NULL` if any input is unknown or `proceeds_currency != currency`. A rebate reduces fees.
 - `balances` and `prices` are filtered to the build's `as_of` horizon so historical `--as-of` builds never leak future observations.
 - New tables or columns are added only when a concrete producing workflow and downstream consumer require them.
 

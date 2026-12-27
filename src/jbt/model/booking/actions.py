@@ -21,7 +21,7 @@ from jbt.model.booking.action_outputs import (
     assign_outputs,
     output_holdings,
     plan_slices,
-    released_principal,
+    released_amount,
 )
 from jbt.model.booking.action_terms import (
     RESTATEMENTS,
@@ -272,24 +272,12 @@ class _Replay:
         holding, booking = plan.item.holding, plan.item.position.booking
         if holding is None or booking is None:
             raise ActionError(FindingCode.ACTION_BASIS)
-        require(
-            all(
-                item is None or item.components.principal is not None
-                for item in retained
-            ),
-            FindingCode.ACTION_BASIS,
+        successors = tuple(item.components for item in retained if item is not None)
+        released = released_amount(
+            holding.components.principal, (c.principal for c in successors)
         )
-        released = released_principal(holding, retained)
         if action.kind == ActionKind.RETURN_OF_CAPITAL and equal(plan.cash, released):
             return
-        require(
-            holding.components.capitalized_fee is not None
-            and all(
-                item is None or item.components.capitalized_fee is not None
-                for item in retained
-            ),
-            FindingCode.ACTION_BASIS,
-        )
         disposal = Disposal(
             child_id(
                 source.allocation, RecordKind.DISPOSAL, SemanticKey("consideration")
@@ -298,6 +286,11 @@ class _Replay:
             Money(plan.cash, cash.commodity),
             ZERO,
             booking.fees,
+            cost_principal=released,
+            cost_fees=released_amount(
+                holding.components.capitalized_fee,
+                (c.capitalized_fee for c in successors),
+            ),
         )
         self.disposals.append(disposal)
         self.apply(

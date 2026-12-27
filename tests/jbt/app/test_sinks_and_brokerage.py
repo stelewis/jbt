@@ -6,6 +6,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from beancount import loader
 
@@ -16,14 +18,18 @@ from jbt.app.workflows import ArchivedItem, import_paths, init_project, publish_
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
-from jbt.model.booking.records import Components
 from jbt.model.findings import FindingCode
 from jbt.sinks.beancount import (
     BeancountRenderError,
     _exact_unit_cost,
     render_beancount,
 )
-from jbt.sinks.parquet import render_parquet_tables
+from jbt.sinks.parquet import (
+    ParquetRenderError,
+    _disposals_table,
+    _encode_table,
+    render_parquet_tables,
+)
 
 ROOT_EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 CHECKING_EXAMPLES = ROOT_EXAMPLES / "checking-card"
@@ -252,6 +258,10 @@ def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> 
         ).fetchall()
     }
     assert "pooled" in kinds
+    assert con.execute(
+        "SELECT cost_total, book_gain FROM read_parquet(?)",
+        [str(out_dir / "tables" / "disposals.parquet")],
+    ).fetchall() == [(Decimal("40.20"), Decimal("18.80"))]
 
     # Beancount must explicitly reject pooled inventory rather than fabricating lots.
     with pytest.raises(BeancountRenderError, match="pooled inventory"):
@@ -310,7 +320,9 @@ def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
     assert recon["fidelity"].status == ReconciliationStatus.UNVERIFIED
 
 
-def test_disposals_parquet_preserves_null_for_unknown_basis(tmp_path: Path) -> None:
+def test_disposals_preserve_exact_and_independently_known_amounts(
+    tmp_path: Path,
+) -> None:
     init_project(tmp_path)
     _write_ibkr_config(tmp_path, inventory="individual")
     import_paths(
@@ -322,38 +334,54 @@ def test_disposals_parquet_preserves_null_for_unknown_basis(tmp_path: Path) -> N
         bindings={"1": "ibkr"},
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
-    d0, d1 = result.book.disposals[:2]
-    unknown_basis = replace(
-        d0,
-        change=replace(
-            d0.change,
-            components=Components(
-                principal=None, capitalized_fee=None, expensed_fee=None
-            ),
-        ),
+    book = run_build(tmp_path, as_of=date(2026, 1, 31)).book
+    first, second = book.disposals
+    principal = "1000000000000000000.0000000001"
+    zero = ExactDecimal.parse("0")
+    sale = replace(
+        second,
+        cost_principal=ExactDecimal.parse(principal),
+        cost_fees=zero,
+        proceeds=Money(ExactDecimal.parse("1000000000000000001"), SemanticKey("USD")),
+        fees=zero,
     )
-    cross_ccy = replace(
-        d1,
-        proceeds=Money(d1.proceeds.amount, SemanticKey("EUR")),
+    table = _disposals_table(replace(book, disposals=(sale,)))
+    encoded = _encode_table(table)
+    amounts = pq.read_table(
+        pa.BufferReader(encoded), columns=["cost_principal", "cost_total", "book_gain"]
     )
-    patched = replace(
-        result, book=replace(result.book, disposals=(unknown_basis, cross_ccy))
-    )
+    assert amounts.to_pydict() == {
+        "cost_principal": [Decimal(principal)],
+        "cost_total": [Decimal(principal)],
+        "book_gain": [Decimal("0.9999999999")],
+    }
 
-    out_dir = publish_build(tmp_path, patched, beancount=False)
-    con = duckdb.connect()
-    rows = con.execute(
-        """
-        SELECT cost_principal, cost_total, proceeds_currency, book_gain
-        FROM read_parquet(?)
-        ORDER BY proceeds_currency DESC
-        """,
-        [str(out_dir / "tables" / "disposals.parquet")],
-    ).fetchall()
-    assert rows[0] == (None, None, "USD", None)
-    assert rows[1][2] == "EUR"
-    assert rows[1][3] is None
+    partial = replace(
+        first,
+        change=replace(first.change, units=ExactDecimal.parse(f"-{principal}")),
+        cost_fees=None,
+    )
+    foreign = replace(
+        second, proceeds=Money(second.proceeds.amount, SemanticKey("EUR"))
+    )
+    rows = _disposals_table(replace(book, disposals=(partial, foreign)))
+    assert rows.select(
+        ["units", "cost_principal", "cost_fees", "cost_total", "book_gain"]
+    ).to_pydict() == {
+        "units": [Decimal(principal), Decimal(1)],
+        "cost_principal": [Decimal(20), Decimal(15)],
+        "cost_fees": [None, Decimal(0)],
+        "cost_total": [None, Decimal(15)],
+        "book_gain": [None, None],
+    }
+
+    overflow = replace(
+        sale,
+        cost_principal=ExactDecimal.parse("9" * 28),
+        cost_fees=ExactDecimal.parse("1"),
+    )
+    with pytest.raises(ParquetRenderError, match="precision limit"):
+        _disposals_table(replace(book, disposals=(overflow,)))
 
 
 def test_beancount_rejects_directive_injection_in_tags_and_paths(

@@ -26,6 +26,7 @@ from jbt.model.booking.records import (
     Holding,
     Lot,
     fee_totals,
+    opposite_amount,
     slice_holding,
 )
 from jbt.model.booking.trade import (
@@ -391,6 +392,8 @@ def realize(
             if cost.fees.method != FeeMethod.NONE
             else None,
             cost.fees.declaration,
+            cost_principal=opposite_amount(change.components.principal),
+            cost_fees=opposite_amount(change.components.capitalized_fee),
         )
         for target, change, amount in zip(targets, changes, proceeds, strict=True)
     )

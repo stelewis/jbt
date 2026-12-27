@@ -121,13 +121,26 @@ type BookChange = Change[Lot] | Change[Pool]
 
 @dataclass(frozen=True, slots=True)
 class Disposal:
-    """Realized consideration associated with one consumed lot slice."""
+    """Released basis excludes cost carried into successor holdings."""
 
     identity: RecordId
     change: BookChange
     proceeds: Money[SemanticKey]
     fees: ExactDecimal | None
     method: RecordId
+    cost_principal: ExactDecimal | None
+    cost_fees: ExactDecimal | None
+
+    def cost_and_gain(self) -> tuple[ExactDecimal | None, ExactDecimal | None]:
+        """Return book cost and net gain without inferring an FX rate."""
+        cost = _sum_optional(self.cost_principal, self.cost_fees)
+        if (
+            cost is None
+            or self.fees is None
+            or self.proceeds.commodity != self.change.asset.currency
+        ):
+            return cost, None
+        return cost, total((self.proceeds.amount, negate(cost), negate(self.fees)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,7 +675,8 @@ def receive_holding[Asset: Lot | Pool](
     )
 
 
-def _opposite(value: ExactDecimal | None) -> ExactDecimal | None:
+def opposite_amount(value: ExactDecimal | None) -> ExactDecimal | None:
+    """Reverse a signed component without treating unknown as zero."""
     return negate(value) if value is not None else None
 
 
@@ -673,12 +687,14 @@ def opposite_holding[Asset: Lot | Pool](holding: Holding[Asset]) -> Holding[Asse
         holding.asset,
         negate(holding.units),
         Components(
-            _opposite(components.principal),
-            _opposite(components.capitalized_fee),
-            _opposite(components.expensed_fee),
+            opposite_amount(components.principal),
+            opposite_amount(components.capitalized_fee),
+            opposite_amount(components.expensed_fee),
         ),
         tuple(
-            FeeChange(fee.allocation, negate(fee.amount), _opposite(fee.book_amount))
+            FeeChange(
+                fee.allocation, negate(fee.amount), opposite_amount(fee.book_amount)
+            )
             for fee in holding.fees
         ),
     )

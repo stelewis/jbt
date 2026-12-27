@@ -9,15 +9,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from jbt.app.documents import plan_document_paths
-from jbt.domain.inventory import OperationKind
 from jbt.domain.numbers import ExactDecimal, format_decimal
+from jbt.domain.quantity import absolute
 from jbt.domain.time import DATE_ROLES, TimeRole
 from jbt.model.booking.policy import Pool
 from jbt.model.events import event_dates
 
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
-    from jbt.model.booking.records import BookChange
+    from jbt.model.booking.engine import Book
 
 _DEC_PRECISION = 38
 _DEC_SCALE = 10
@@ -269,26 +269,7 @@ def _lots_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _retained_action_components(
-    changes: tuple[BookChange, ...],
-) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
-    principal_by_alloc: dict[str, Decimal] = {}
-    fees_by_alloc: dict[str, Decimal] = {}
-    for ch in changes:
-        if ch.kind != OperationKind.ACTION or ch.units.rational().numerator <= 0:
-            continue
-        alloc = ch.allocation.value
-        if (principal := _dec(ch.components.principal)) is not None:
-            principal_by_alloc[alloc] = (
-                principal_by_alloc.get(alloc, Decimal(0)) + principal
-            )
-        if (fee := _dec(ch.components.capitalized_fee)) is not None:
-            fees_by_alloc[alloc] = fees_by_alloc.get(alloc, Decimal(0)) + fee
-    return principal_by_alloc, fees_by_alloc
-
-
-def _disposals_table(result: BuildResult) -> pa.Table:
-    entity = result.config.entity.value
+def _disposals_table(book: Book) -> pa.Table:
     posting_info = {
         event.leg_id(leg).value: (
             event.identity.value,
@@ -296,51 +277,21 @@ def _disposals_table(result: BuildResult) -> pa.Table:
             leg.account.value if leg.account else None,
             leg.commodity.value,
         )
-        for event in result.book.resolution.events
+        for event in book.resolution.events
         for leg in event.legs
     }
-    retained_principal_by_alloc, retained_fees_by_alloc = _retained_action_components(
-        result.book.changes
-    )
 
     rows = []
-    for disposal in result.book.disposals:
+    for disposal in book.disposals:
         change = disposal.change
         txn_id, disposed_date, acc_id, comm_id = posting_info.get(
             change.posting.value, (None, None, None, None)
         )
         is_pool = isinstance(change.asset, Pool)
-        raw_principal = _dec(change.components.principal)
-        raw_fees = _dec(change.components.capitalized_fee)
-        # Corporate-action disposals reference the full predecessor change;
-        # subtract retained successor components in the same allocation.
-        alloc = change.allocation.value
-        ret_principal = retained_principal_by_alloc.get(alloc, Decimal(0))
-        ret_fees = retained_fees_by_alloc.get(alloc, Decimal(0))
-        cost_principal = (
-            abs(raw_principal) - ret_principal if raw_principal is not None else None
-        )
-        cost_fees = abs(raw_fees) - ret_fees if raw_fees is not None else None
-        cost_total = (
-            cost_principal + cost_fees
-            if cost_principal is not None and cost_fees is not None
-            else None
-        )
-        proceeds = _dec(disposal.proceeds.amount)
-        disp_fees = _dec(disposal.fees)
-        same_currency = disposal.proceeds.commodity == change.asset.currency
-        book_gain = (
-            proceeds - cost_total - disp_fees
-            if same_currency
-            and proceeds is not None
-            and cost_total is not None
-            and disp_fees is not None
-            else None
-        )
-        units_dec = _dec(change.units)
+        cost_total, book_gain = disposal.cost_and_gain()
         rows.append(
             {
-                "entity_id": entity,
+                "entity_id": disposal.identity.entity.value,
                 "disposal_id": disposal.identity.value,
                 "txn_id": txn_id,
                 "posting_id": change.posting.value,
@@ -351,14 +302,14 @@ def _disposals_table(result: BuildResult) -> pa.Table:
                 "currency": change.asset.currency.value,
                 "acquired_date": None if is_pool else change.asset.acquired,
                 "disposed_date": disposed_date,
-                "units": abs(units_dec) if units_dec is not None else None,
-                "cost_principal": cost_principal,
-                "cost_fees": cost_fees,
-                "cost_total": cost_total,
-                "proceeds": proceeds,
+                "units": _dec(absolute(change.units)),
+                "cost_principal": _dec(disposal.cost_principal),
+                "cost_fees": _dec(disposal.cost_fees),
+                "cost_total": _dec(cost_total),
+                "proceeds": _dec(disposal.proceeds.amount),
                 "proceeds_currency": disposal.proceeds.commodity.value,
-                "disposal_fees": disp_fees,
-                "book_gain": book_gain,
+                "disposal_fees": _dec(disposal.fees),
+                "book_gain": _dec(book_gain),
             }
         )
     schema = pa.schema(
@@ -494,7 +445,7 @@ def render_parquet_tables(result: BuildResult) -> dict[str, bytes]:
         "tables/transactions.parquet": _transactions_table(result),
         "tables/postings.parquet": _postings_table(result),
         "tables/lots.parquet": _lots_table(result),
-        "tables/disposals.parquet": _disposals_table(result),
+        "tables/disposals.parquet": _disposals_table(result.book),
         "tables/balances.parquet": _balances_table(result),
         "tables/prices.parquet": _prices_table(result),
         "tables/documents.parquet": _documents_table(result),

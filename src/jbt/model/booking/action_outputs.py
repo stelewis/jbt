@@ -19,7 +19,7 @@ from jbt.model.booking.records import opposite_holding, slice_holding
 from jbt.model.findings import FindingCode
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from jbt.domain.actions import BasisEffect, UnitsEffect
     from jbt.domain.ids import SemanticKey
@@ -247,16 +247,15 @@ def output_holdings(
     )
 
 
-def released_principal(
-    holding: Holding, retained: tuple[Holding | None, ...]
+def released_amount(
+    original: ExactDecimal | None, retained: Iterable[ExactDecimal | None]
 ) -> ExactDecimal:
-    """Principal the outputs no longer carry."""
-    principal = holding.components.principal
-    if principal is None:
+    """Release only the known portion not carried into successor lots."""
+    if original is None:
         raise ActionError(FindingCode.ACTION_BASIS)
-    kept = total(
-        item.components.principal
-        for item in retained
-        if item is not None and item.components.principal is not None
-    )
-    return total((principal, negate(kept)))
+    released = original.rational()
+    for amount in retained:
+        if amount is None:
+            raise ActionError(FindingCode.ACTION_BASIS)
+        released = released.subtract(amount.rational())
+    return released.exact_decimal()

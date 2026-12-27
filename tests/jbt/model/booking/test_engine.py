@@ -837,6 +837,9 @@ def test_disposal_apportions_small_proceeds_and_fee_rebates() -> None:
         cent,
     ]
     assert [row.fees for row in result.disposals] == [negate(cent)] * 5
+    cost, gain = result.disposals[0].cost_and_gain()
+    assert cost == ExactDecimal("1", 0, None)
+    assert gain == ExactDecimal("-98", 2, None)
 
 
 @pytest.mark.parametrize(
