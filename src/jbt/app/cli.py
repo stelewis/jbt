@@ -55,7 +55,7 @@ def _parse_bind_args(raw: Sequence[str]) -> dict[str, str | None]:
         if not sec or not target or sec in bindings:
             message = f"empty or repeated section binding {item!r}"
             raise ValueError(message)
-        bindings[sec] = None if target.lower() in {"ignore", "none", "-"} else target
+        bindings[sec] = None if target == "ignore" else target
     return bindings
 
 
