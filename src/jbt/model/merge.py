@@ -4,30 +4,18 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from jbt.domain.identity import event_id
+from jbt.domain.identity import Occurrence, event_id
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import ZERO
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, ReviewState
 from jbt.domain.time import DATE_ROLES, TimeRole
-from jbt.model.authority import (
-    authority_findings,
-    movement_dispositions,
-    statement_replacements,
-)
-from jbt.model.binding import bind, source_section_key
-from jbt.model.correspondence import (
-    canonical_occurrences,
-    overlapping_identities,
-    retired_identities,
-    revision_families,
-    source_membership,
-)
+from jbt.model.binding import bind
+from jbt.model.correspondence import overlapping_identities, revision_families
 from jbt.model.events import (
     Determination,
     Event,
     EventKind,
-    Leg,
     ResolutionStatus,
     Support,
     SupportKind,
@@ -36,48 +24,28 @@ from jbt.model.findings import Finding, FindingCode
 from jbt.model.resolution import Resolution
 
 if TYPE_CHECKING:
-    from jbt.domain.identity import Occurrence
     from jbt.domain.ids import RecordId
     from jbt.domain.rules import MatchValue
-    from jbt.model.authority import Dispositions
-    from jbt.model.evidence import Movement, Statement, StatementReplacement
+    from jbt.model.evidence import Movement
     from jbt.model.resolution import Inputs
 
 
 @dataclass(frozen=True, slots=True)
-class OccurrenceEvidence:
-    """Native facts and current membership remain reviewable while blocked."""
-
-    movement: Movement
-    canonical: Occurrence
-    identity: RecordId
-    legs: tuple[Leg, ...]
-    disposition: SupportKind | None
-    findings: tuple[Finding, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class _Selection:
-    """Correspondence and participation shared by every identity."""
-
-    occurrences: dict[RecordId, tuple[Occurrence, bool]]
-    dispositions: Dispositions
-    authoritative: set[RecordId]
+    deleted: set[RecordId]
+    conflicts: set[RecordId | SemanticKey]
     overlapping: set[RecordId]
-    blocking_scopes: frozenset[RecordId | SemanticKey]
 
 
-def _facts(inputs: Inputs, movement: Movement) -> tuple:
+def _facts(movement: Movement, match_fields: set[SemanticKey]) -> tuple:
     """Every source fact two occurrences must share to confirm each other."""
-    match_fields = {
-        predicate.field for rule in inputs.rules for predicate in rule.predicates
-    }
-    legs, _ = bind(inputs, movement)
 
     def rational(value: MatchValue) -> object:
         return value.rational() if isinstance(value, ExactDecimal) else value
 
     return (
+        movement.anchor.namespace,
+        movement.anchor.section,
         movement.action,
         movement.when,
         movement.effective_role,
@@ -104,22 +72,17 @@ def _facts(inputs: Inputs, movement: Movement) -> tuple:
             for field, value in movement.observations
             if field in match_fields
         ),
-        tuple(
-            (
-                leg.key,
-                leg.kind,
-                leg.account,
-                leg.position,
-                leg.commodity,
-                leg.amount.rational(),
-                leg.original_commodity,
-                rational(leg.fx_rate),
-                leg.fx_base_commodity,
-                leg.fx_quote_commodity,
-            )
-            for leg in legs
-        ),
     )
+
+
+def _disagree(inputs: Inputs, movements: list[Movement]) -> bool:
+    if len(movements) <= 1:
+        return False
+    match_fields = {
+        predicate.field for rule in inputs.rules for predicate in rule.predicates
+    }
+    first = _facts(movements[0], match_fields)
+    return any(_facts(m, match_fields) != first for m in movements[1:])
 
 
 def _source_event(
@@ -157,7 +120,7 @@ def _source_event(
 
 
 def _action_companion(
-    action: Movement, companions: list[Movement], facts: dict[RecordId, tuple]
+    inputs: Inputs, action: Movement, companions: list[Movement]
 ) -> Movement | None:
     """Join an action's terms with the single movement that states its units."""
     if not companions:
@@ -165,64 +128,55 @@ def _action_companion(
     if (
         action.source_key is None
         or any(m.when != action.when or m.state != action.state for m in companions)
-        or len({facts[m.source_record] for m in companions}) != 1
+        or _disagree(inputs, companions)
         or (action.legs and action.legs != companions[0].legs)
     ):
         return None
     return replace(action, legs=companions[0].legs)
 
 
+def _support(movement: Movement, selected: Movement, deleted: set[RecordId]) -> Support:
+    if movement.source_record in deleted:
+        kind = SupportKind.REPLACED
+    elif movement is selected:
+        kind = SupportKind.SELECTED
+    elif movement.state == selected.state:
+        kind = SupportKind.CONFIRMING
+    else:
+        kind = SupportKind.ECLIPSED
+    return Support(movement.source_record, kind)
+
+
 def _determine(
-    inputs: Inputs, identity: RecordId, movements: list[Movement], selection: _Selection
+    inputs: Inputs,
+    identity: RecordId,
+    occurrence: Occurrence,
+    movements: list[Movement],
+    selection: _Selection,
 ) -> tuple[Determination, list[Finding]]:
     movements = sorted(movements, key=lambda m: m.source_record.value)
-    dispositions = selection.dispositions
-    live = [m for m in movements if m.source_record not in dispositions]
-    preferred = [m for m in live if m.source_record in selection.authoritative] or live
-    recognized = [m for m in preferred if m.state == EventState.RECOGNIZED]
-    preferred = recognized or preferred
-    facts = {m.source_record: _facts(inputs, m) for m in movements}
+    live = [m for m in movements if m.source_record not in selection.deleted]
+    recognized = [m for m in live if m.state == EventState.RECOGNIZED]
+    preferred = recognized or live
     actions = [m for m in preferred if m.action is not None]
     primary = actions or preferred
     findings = []
-    if len({facts[m.source_record] for m in primary}) > 1:
-        authority = preferred and all(
-            m.source_record in selection.authoritative for m in preferred
-        )
-        findings.append(
-            Finding(
-                FindingCode.AUTHORITY if authority else FindingCode.KEY_CONFLICT,
-                identity,
-                blocking=True,
-            )
-        )
+    if _disagree(inputs, primary):
+        findings.append(Finding(FindingCode.KEY_CONFLICT, identity, blocking=True))
     if identity in selection.overlapping:
         findings.append(Finding(FindingCode.OVERLAP, identity, blocking=True))
-    selected = min(primary or movements, key=lambda m: m.source_record.value)
+    selected = (primary or movements)[0]
     companions = [m for m in preferred if m.action is None] if actions else []
-    combined = _action_companion(selected, companions, facts)
+    combined = _action_companion(inputs, selected, companions)
     if combined is None:
         findings.append(Finding(FindingCode.ACTION_UNITS, identity, blocking=True))
-    support = tuple(
-        Support(
-            m.source_record,
-            dispositions.get(
-                m.source_record,
-                SupportKind.SELECTED
-                if m == selected
-                else SupportKind.CONFIRMING
-                if m in companions
-                or facts[m.source_record] == facts[selected.source_record]
-                else SupportKind.ECLIPSED,
-            ),
-        )
-        for m in movements
-    )
+
+    support = tuple(_support(m, selected, selection.deleted) for m in movements)
     event, binding_findings = _source_event(
         inputs,
         combined or selected,
         identity,
-        selection.occurrences[selected.source_record][0],
+        occurrence,
         support,
     )
     if not live:
@@ -230,17 +184,8 @@ def _determine(
     if companions and not selected.legs and combined is not None:
         event = replace(event, action_movement_source=companions[0].source_record)
     findings.extend(binding_findings)
-    scopes = {
-        identity,
-        *(m.source_record for m in movements),
-        *(m.statement for m in movements if m.statement is not None),
-        *(source_section_key(m.anchor.namespace, m.anchor.section) for m in movements),
-    }
-    blocked = (
-        identity in inputs.blocked
-        or any(f.blocking for f in binding_findings)
-        or any(f.blocking for f in findings if f.scope in scopes)
-        or bool(scopes & selection.blocking_scopes)
+    blocked = any(f.blocking for f in findings) or any(
+        m.source_record in selection.conflicts for m in movements
     )
     if live and not recognized and selected.state == EventState.PENDING:
         findings.append(Finding(FindingCode.PENDING, identity, blocking=False))
@@ -255,7 +200,7 @@ def _determine(
                 inputs,
                 m,
                 identity,
-                selection.occurrences[m.source_record][0],
+                occurrence,
                 (Support(m.source_record, SupportKind.SELECTED),),
             )[0]
             for m in movements
@@ -269,56 +214,35 @@ def _determine(
     ), findings
 
 
-def _source_determinations(inputs: Inputs) -> tuple[list[Determination], list[Finding]]:
-    """Resolve causal source graphs before choosing source-derived facts."""
+def merge(inputs: Inputs) -> Resolution:
+    """Group by the original source key before selecting participating facts."""
     revisions = revision_families(inputs)
-    occurrences = canonical_occurrences(inputs, revisions)
-    findings = list(revisions.findings)
-    ignored = {(item.scope, item.section) for item in inputs.ignored}
-    groups = defaultdict(list)
+    groups: dict[RecordId, list[Movement]] = defaultdict(list)
+    occurrences = {}
     for movement in inputs.movements:
-        canonical, contradicted = occurrences[movement.source_record]
-        if (movement.anchor.namespace, movement.anchor.section) not in ignored:
-            groups[event_id(inputs.entity, canonical)].append(movement)
-        if contradicted:
-            findings.append(
-                Finding(FindingCode.IDENTITY, movement.source_record, blocking=True)
-            )
-    dispositions, authoritative, replacement_findings = movement_dispositions(
-        inputs, groups, revisions.deleted
-    )
-    findings.extend(replacement_findings)
-    findings.extend(authority_findings(inputs))
+        key = movement.source_key
+        anchor = movement.anchor if key is None else revisions.roots.get(key, key)
+        occurrence = Occurrence(anchor, movement.event_key)
+        identity = event_id(inputs.entity, occurrence)
+        occurrences[identity] = occurrence
+        groups[identity].append(movement)
     selection = _Selection(
-        occurrences,
-        dispositions,
-        authoritative,
-        overlapping_identities(inputs, groups, dispositions),
-        frozenset(f.scope for f in (*inputs.findings, *findings) if f.blocking),
+        revisions.deleted,
+        {f.scope for f in revisions.findings},
+        overlapping_identities(inputs, groups, revisions.deleted),
     )
+    findings = list(revisions.findings)
     determinations = []
-    for identity, movements in sorted(groups.items(), key=lambda item: item[0].value):
-        determination, group_findings = _determine(
-            inputs, identity, movements, selection
+    for identity, movements in groups.items():
+        determination, issues = _determine(
+            inputs, identity, occurrences[identity], movements, selection
         )
         determinations.append(determination)
-        findings.extend(group_findings)
-    return determinations, findings
-
-
-def merge(inputs: Inputs) -> Resolution:
-    """Bind and select source facts before enrichment or reviewed assignments."""
-    determinations, findings = _source_determinations(inputs)
-    findings.extend(inputs.findings)
+        findings.extend(issues)
     determinations.extend(
         Determination(event.identity, ResolutionStatus.RESOLVED, event)
         for event in inputs.authored
         if inputs.horizon is None or event.when <= inputs.horizon
-    )
-    determinations.extend(
-        Determination(identity, ResolutionStatus.BLOCKED, None)
-        for identity in set(inputs.blocked)
-        - {determination.identity for determination in determinations}
     )
     return Resolution(
         tuple(sorted(determinations, key=lambda d: d.identity.value)),
@@ -327,59 +251,4 @@ def merge(inputs: Inputs) -> Resolution:
                 set(findings), key=lambda f: (f.code.value, f.scope.value, f.blocking)
             )
         ),
-        retired=retired_identities(inputs),
-    )
-
-
-def occurrence_evidence(inputs: Inputs) -> tuple[OccurrenceEvidence, ...]:
-    """Retain native review targets independently of economic resolution."""
-    members = source_membership(inputs)
-    groups = defaultdict(list)
-    for movement in inputs.movements:
-        groups[event_id(inputs.entity, members[movement.source_record])].append(
-            movement
-        )
-    revisions = revision_families(inputs)
-    dispositions, _, replacement_findings = movement_dispositions(
-        inputs, groups, revisions.deleted
-    )
-    findings = (*revisions.findings, *replacement_findings)
-    evidence = []
-    for movement in sorted(inputs.movements, key=lambda m: m.source_record.value):
-        legs, binding_findings = bind(inputs, movement)
-        evidence.append(
-            OccurrenceEvidence(
-                movement,
-                members[movement.source_record],
-                event_id(inputs.entity, members[movement.source_record]),
-                legs,
-                dispositions.get(movement.source_record),
-                (
-                    *binding_findings,
-                    *(
-                        finding
-                        for finding in findings
-                        if finding.scope in {movement.source_record, movement.statement}
-                    ),
-                ),
-            )
-        )
-    return tuple(evidence)
-
-
-def statement_evidence(
-    inputs: Inputs,
-) -> tuple[tuple[Statement, tuple[StatementReplacement, ...]], ...]:
-    """Pair retained native statements with scoped upstream supersession."""
-    replacements, _ = statement_replacements(inputs)
-    return tuple(
-        (
-            statement,
-            tuple(
-                revision
-                for revision in replacements
-                if statement.identity in (*revision.replaced, *revision.replacement)
-            ),
-        )
-        for statement in sorted(inputs.statements, key=lambda s: s.identity.value)
     )

@@ -106,7 +106,7 @@ from jbt.model.events import (
     ResolutionStatus,
 )
 from jbt.model.merge import merge
-from jbt.model.policy import Binding, IgnoredSection, Position, Symbol, Validity
+from jbt.model.policy import Binding, Position, Symbol, Validity
 from jbt.model.resolution import Inputs
 
 if TYPE_CHECKING:
@@ -428,35 +428,29 @@ def _corporate_action_events_and_scopes(
 
 def _extract_bindings(
     entity: EntityId, extracted: tuple[ExtractedSource, ...]
-) -> tuple[tuple[Binding, ...], tuple[IgnoredSection, ...]]:
+) -> tuple[Binding, ...]:
     unbounded = Validity(None, None)
     bindings: list[Binding] = []
-    ignored: list[IgnoredSection] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for item in extracted:
         scope = SemanticKey(item.entry.importer)
         for sec_id, acc_key in item.entry.bindings.items():
-            pair = (scope.value, sec_id)
-            if pair in seen:
-                continue
-            seen.add(pair)
             if acc_key is None:
-                ignored.append(
-                    IgnoredSection(scope, SemanticKey(sec_id), "excluded by user")
+                continue
+            binding = (scope.value, sec_id, acc_key)
+            if binding in seen:
+                continue
+            seen.add(binding)
+            bindings.append(
+                Binding(
+                    scope=scope,
+                    section=SemanticKey(sec_id),
+                    account=SemanticKey(acc_key),
+                    validity=unbounded,
+                    declaration=decl_record_id(entity, f"bind-{scope.value}-{sec_id}"),
                 )
-            else:
-                bindings.append(
-                    Binding(
-                        scope=scope,
-                        section=SemanticKey(sec_id),
-                        account=SemanticKey(acc_key),
-                        validity=unbounded,
-                        declaration=decl_record_id(
-                            entity, f"bind-{scope.value}-{sec_id}"
-                        ),
-                    )
-                )
-    return tuple(bindings), tuple(ignored)
+            )
+    return tuple(bindings)
 
 
 def _extract_symbols(config: ProjectConfig) -> tuple[Symbol, ...]:
@@ -505,13 +499,12 @@ def _build_policies(
     action_scopes: tuple[ActionScope, ...],
 ) -> tuple[
     tuple[Binding, ...],
-    tuple[IgnoredSection, ...],
     tuple[Position, ...],
     BookInputs,
 ]:
     entity = config.entity
     unbounded = Validity(None, None)
-    bindings, ignored = _extract_bindings(entity, extracted)
+    bindings = _extract_bindings(entity, extracted)
 
     positions: list[Position] = []
     pos_policies: list[PositionPolicy] = []
@@ -639,7 +632,7 @@ def _build_policies(
         action_scopes=action_scopes,
         pools=tuple(pool_policies),
     )
-    return bindings, ignored, tuple(positions), book_inputs
+    return bindings, tuple(positions), book_inputs
 
 
 def _account_policy(acc: AccountConfig) -> Policy:
@@ -783,29 +776,19 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
             message = "no dated evidence; pass --as-of to evaluate coverage or closure"
             raise ConfigError(message)
 
-    bindings, ignored, positions, book_inputs = _build_policies(
+    bindings, positions, book_inputs = _build_policies(
         config, extracted, opening_lots, action_scopes
-    )
-    categories = (
-        SemanticKey(DEFAULT_OPENING_CATEGORY),
-        SemanticKey(DEFAULT_RESULT_CATEGORY),
-        SemanticKey(DEFAULT_TRANSFER_CATEGORY),
-        *(SemanticKey(c.key) for c in config.categories),
     )
 
     inputs = Inputs(
         entity=config.entity,
         horizon=horizon,
         bindings=bindings,
-        ignored=ignored,
         symbols=symbols,
         positions=positions,
         rules=rules,
         movements=collected.movements,
         authored=authored_all,
-        findings=(),
-        blocked=(),
-        categories=categories,
         source_revisions=collected.source_revisions,
     )
 

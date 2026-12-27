@@ -8,15 +8,6 @@ if TYPE_CHECKING:
     from datetime import date
 
     from jbt.domain.ids import RecordId, SemanticKey
-    from jbt.domain.quantity import FactKind
-    from jbt.domain.time import TimeRole
-
-
-class AuthorityMode(StrEnum):
-    """Select competing facts, optionally with complete scoped eclipse."""
-
-    CONFIRMING = "confirming"
-    COMPLETE_REPLACEMENT = "complete_replacement"
 
 
 class PositionPurpose(StrEnum):
@@ -45,12 +36,6 @@ class Validity:
             self.end is None or when < self.end
         )
 
-    def overlaps(self, other: Validity) -> bool:
-        """Two half-open intervals share at least one day."""
-        return (other.end is None or self.start is None or self.start < other.end) and (
-            self.end is None or other.start is None or other.start < self.end
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class Binding:
@@ -61,15 +46,6 @@ class Binding:
     account: SemanticKey
     validity: Validity
     declaration: RecordId
-
-
-@dataclass(frozen=True, slots=True)
-class IgnoredSection:
-    """Explicit exclusion retains evidence and its authored reason."""
-
-    scope: SemanticKey
-    section: SemanticKey
-    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,16 +73,3 @@ class Position:
     validity: Validity
     declaration: RecordId
     purpose: PositionPurpose = PositionPurpose.GENERAL
-
-
-@dataclass(frozen=True, slots=True)
-class SourceAuthority:
-    """Account, basis, civil role, and period governed by source scopes."""
-
-    account: SemanticKey
-    fact_kind: FactKind
-    basis: SemanticKey
-    date_role: TimeRole
-    validity: Validity
-    source_scope: SemanticKey
-    mode: AuthorityMode

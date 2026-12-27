@@ -1,14 +1,10 @@
-"""Which source occurrences restate one another.
-
-Source revision families, reviewed correspondence, and the restated
-evidence that no stated identity can reconcile (ADR 0014).
-"""
+"""Source-stated revision families and unresolved download overlaps."""
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from jbt.domain.identity import Occurrence, SourceKeyAnchor, event_id
+from jbt.domain.identity import SourceKeyAnchor
 from jbt.domain.quantity import EventState
 from jbt.model.binding import resolve_binding
 from jbt.model.evidence import RevisionAction
@@ -18,8 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from jbt.domain.ids import RecordId, SemanticKey
-    from jbt.model.authority import Dispositions, Groups
-    from jbt.model.evidence import Movement, Statement
+    from jbt.model.evidence import Movement
     from jbt.model.resolution import Inputs
 
 type Predecessors = dict[SourceKeyAnchor, set[SourceKeyAnchor]]
@@ -52,6 +47,8 @@ def _lineage(
 
 def revision_families(inputs: Inputs) -> Revisions:
     """Resolve source-stated replacement and deletion into causal families."""
+    if not inputs.source_revisions:
+        return Revisions({}, set(), ())
     records = {m.source_record: m for m in inputs.movements}
     predecessors: Predecessors = defaultdict(set)
     successors: dict[SourceKeyAnchor, set[SourceKeyAnchor | None]] = defaultdict(set)
@@ -76,10 +73,7 @@ def revision_families(inputs: Inputs) -> Revisions:
         if revision.action == RevisionAction.DELETE:
             deleted.add(revision.source_record)
     roots: dict[SourceKeyAnchor, SourceKeyAnchor] = {}
-    for family in {
-        *(m.source_key for m in inputs.movements if m.source_key is not None),
-        *(revision.target for revision in inputs.source_revisions),
-    }:
+    for family in predecessors.keys() | successors.keys():
         root, visited, linear = _lineage(family, predecessors)
         if linear and all(len(successors.get(key, ())) <= 1 for key in visited):
             roots[family] = root
@@ -104,84 +98,8 @@ def revision_families(inputs: Inputs) -> Revisions:
     return Revisions(roots, deleted, tuple(findings))
 
 
-def _reviewed_occurrence(
-    inputs: Inputs, movement: Movement, canonical: Occurrence
-) -> tuple[Occurrence, bool]:
-    """Apply reviewed selections, reporting contradictory redirects."""
-    exact = {
-        selection.canonical
-        for selection in inputs.identity_selections
-        if movement.source_record in selection.source_records
-    }
-    if exact:
-        return (next(iter(exact)), False) if len(exact) == 1 else (canonical, True)
-    visited = set()
-    while isinstance(canonical.anchor, SourceKeyAnchor):
-        if canonical in visited:
-            return canonical, True
-        visited.add(canonical)
-        destinations = {
-            selection.canonical
-            for selection in inputs.identity_selections
-            if canonical.anchor in selection.families
-            and canonical.event_key == selection.canonical.event_key
-            and selection.canonical != canonical
-        }
-        if not destinations:
-            return canonical, False
-        if len(destinations) != 1:
-            return canonical, True
-        (canonical,) = destinations
-    return canonical, False
-
-
-def canonical_occurrences(
-    inputs: Inputs, revisions: Revisions
-) -> dict[RecordId, tuple[Occurrence, bool]]:
-    """Map each record to its identity and whether review contradicts itself."""
-    occurrences = {}
-    for movement in inputs.movements:
-        key = movement.source_key
-        anchor = movement.anchor if key is None else revisions.roots.get(key, key)
-        occurrences[movement.source_record] = _reviewed_occurrence(
-            inputs, movement, Occurrence(anchor, movement.event_key)
-        )
-    return occurrences
-
-
-def source_membership(inputs: Inputs) -> dict[RecordId, Occurrence]:
-    """Expose current canonical membership even when facts cannot resolve."""
-    return {
-        record: occurrence
-        for record, (occurrence, _) in canonical_occurrences(
-            inputs, revision_families(inputs)
-        ).items()
-    }
-
-
-def retired_identities(inputs: Inputs) -> tuple[RecordId, ...]:
-    """Retire only identities wholly reassigned by reviewed correspondence."""
-    before = source_membership(replace(inputs, identity_selections=()))
-    after = source_membership(inputs)
-    destinations: dict[RecordId, set[RecordId]] = defaultdict(set)
-    for record, occurrence in before.items():
-        destinations[event_id(inputs.entity, occurrence)].add(
-            event_id(inputs.entity, after[record])
-        )
-    return tuple(
-        sorted(
-            (
-                identity
-                for identity, targets in destinations.items()
-                if identity not in targets
-            ),
-            key=lambda identity: identity.value,
-        )
-    )
-
-
 def overlapping_identities(
-    inputs: Inputs, groups: Groups, dispositions: Dispositions
+    inputs: Inputs, groups: dict[RecordId, list[Movement]], deleted: set[RecordId]
 ) -> set[RecordId]:
     """Block repeated evidence that no stated identity can reconcile.
 
@@ -194,7 +112,7 @@ def overlapping_identities(
         for identity, movements in groups.items()
         for movement in movements
         if movement.state == EventState.RECOGNIZED
-        and movement.source_record not in dispositions
+        and movement.source_record not in deleted
     )
     downloads: Downloads = defaultdict(list)
     for candidate in candidates:
@@ -210,7 +128,6 @@ def overlapping_identities(
         )
         for _, movement in candidates
     }
-    statements = {statement.identity: statement for statement in inputs.statements}
     matched: dict[RecordId, set[tuple[SemanticKey, str]]] = defaultdict(set)
     for download, rows in downloads.items():
         for identity, _ in rows:
@@ -225,7 +142,7 @@ def overlapping_identities(
             and not isinstance(binding, FindingCode)
             and not isinstance(other, FindingCode)
             and binding.account == other.account
-            and _restates(statements, first, second)
+            and _restates(first, second)
         ):
             blocked.add(identity)
             # A keyed row stands as the stronger evidence against a keyless one.
@@ -257,39 +174,16 @@ def _unmatched_pairs(downloads: Downloads) -> Iterator[tuple[Candidate, Candidat
                     yield first, second
 
 
-def _restates(
-    statements: dict[SemanticKey, Statement], first: Movement, second: Movement
-) -> bool:
+def _restates(first: Movement, second: Movement) -> bool:
     if first.anchor.blob_digest != second.anchor.blob_digest:
-        return _intervals_overlap(statements, first, second)
-    # Within identical bytes only the same row repeats, whatever its dates.
-    return (first.anchor.section, first.anchor.locator) == (
-        second.anchor.section,
-        second.anchor.locator,
-    )
-
-
-def _intervals_overlap(
-    statements: dict[SemanticKey, Statement], first: Movement, second: Movement
-) -> bool:
-    first_statement, second_statement = (
-        statements.get(movement.statement) for movement in (first, second)
-    )
-    if first_statement is None or second_statement is None:
         return (
             first.movement_interval is not None
             and second.movement_interval is not None
             and first.movement_interval.applies(second.when)
             and second.movement_interval.applies(first.when)
         )
-    return any(
-        left.basis == right.basis
-        and left.fact_kind == right.fact_kind
-        and left.date_role == right.date_role
-        and (first_date := first.date_for(left.date_role)) is not None
-        and (second_date := second.date_for(right.date_role)) is not None
-        and left.validity.applies(second_date)
-        and right.validity.applies(first_date)
-        for left in first_statement.movement_parts(first)
-        for right in second_statement.movement_parts(second)
+    # Within identical bytes only the same row repeats, whatever its dates.
+    return (first.anchor.section, first.anchor.locator) == (
+        second.anchor.section,
+        second.anchor.locator,
     )

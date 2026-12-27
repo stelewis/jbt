@@ -164,7 +164,7 @@ Tolerance limits a check; it does not authorize modifying evidence. Report signe
 The model is a deterministic computation over the complete supported input set:
 
 ```text
-extracts + identity decisions -> merge
+extracts + account bindings -> merge
 merge + rules + value decisions -> enrich
 enrich + relationship decisions -> link
 link + opening inventory + booking policy + lot decisions -> book
@@ -184,19 +184,13 @@ Do not make them interchangeable. Equal content does not prove two real-world pu
 
 Merge combines duplicate observations and retains their provenance. Link relates distinct events or legs, such as the two ends of a transfer. Similar amount/date is a candidate, not sufficient evidence for either operation.
 
-Economic identity is resolved from source observations and identity decisions before enrichment. Each event has one retained canonical anchor under [ADR 0008](../adr/0008-canonical-economic-identity.md). An importer-declared key defaults to `(source scope, section, key domain, key)` plus event key; compatible rolling observations join that family without one membership decision per download. Occurrences remain separately blob-anchored. Keyless events retain occurrence anchors and require decisions for overlap. Distinct keys remain distinct even with identical facts; conflicting facts under one key require authority, revision evidence, or a reviewed occurrence override, never arrival-order selection.
+Before enrichment, merge groups observations by [retained anchor and event key](../adr/0008-canonical-economic-identity.md). Compatible observations of one scoped key count once; distinct keys can describe two identical purchases. Keyless rows retain their own occurrence anchors. Neither source order nor a change to a payee or category can establish identity.
 
-Key-family decisions merge whole scoped keys, including future observations of the retired key. Occurrence decisions instead separate specific observations of a reused key under an acquired anchor. Source-stated replacement can establish key-family correspondence; keyed/keyless overlap, unstated pending-to-posted key changes, and correspondence across a section change require decisions. Published `event_support` retains each acquired occurrence/component's selected, confirming, eclipsed, or replaced relation independently of field provenance. The [tabular contract](./analysis-boundary.md#evidence-declarations-and-relationships) owns its grain and participation constraints.
+An [explicit row revision](../adr/0013-source-overlap-authority-and-revision.md) can replace facts or retract an event without changing its identity. A later reversal is a new event. Unresolved overlaps and conflicting facts block publication. Neither omission from a statement nor a newer download establishes a correction.
 
-Source authority selects facts, not identity. Payee, category, and sink-naming changes cannot re-identify a transaction. Merges, splits, and anchor reinterpretations require reviewed survivor/rebinding decisions, never automatic correction redirects or first-seen state. Adding or removing importer key support is an identity change to review, not a transparent parser upgrade.
+Only recognized financial events participate in booking. Recognition does not mean all legs have settled. A review label cannot change participation, and a missing pending item does not establish cancellation.
 
-Source authority is declared over a particular account, period, fact kind, and balance basis. A statement may replace a rolling window only where its completeness and revision semantics justify that replacement. Preserve compatible details from supporting observations. Conflicting authoritative sources, ambiguous identity, and unresolved corrections block the affected model; never choose by filename, arrival order, or a blanket "monthly wins."
-
-A reissued statement may legitimately retract an earlier item. A later reversal is a new event, not deletion of the original. Canonical event state is `pending`, `recognized`, `cancelled`, or `retracted`; only recognized financial events produce book steps or financial determinations. Recognized does not mean all legs have settled. Review labels cannot change participation. Source statuses and inactive observed legs remain inspectable. A paid fee on a failed transfer is a separate recognized effect linked to the attempt.
-
-Corrections target transactions, legs, lots, actions, instruments, statements, links, or evidence bindings. Each carries guards describing the observation or decision context to which it applies. Re-extraction validates those guards even when the key still exists. Orphaned, ambiguous, or materially changed targets require review.
-
-Journal entries are immutable. A later entry can supersede or retract one, with explicit target, reason, and unambiguous order. An accepted limitation remains visible as unresolved or excepted; it cannot turn an unmatched lot or corrupt artifact into a passing result. [ADR 0001](../adr/0001-correction-identity.md) owns correction identity; the lot-specific extension is [ADR 0004](../adr/0004-lot-selection-rebinding.md).
+[Guarded corrections](../adr/0001-correction-identity.md) must still match the resolved facts, even when the key survives. Changing how an importer identifies an event can invalidate an existing correction. Never redirect it automatically.
 
 ### Rules, links, and booking
 

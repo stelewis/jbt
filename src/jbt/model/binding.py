@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from jbt.domain.canonical import json_text
 from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import ComponentKind, Money, PostingRole, StatedComponent
 from jbt.domain.quantity import LegKind, negate
@@ -28,11 +27,6 @@ class SourceLocation:
     commodity: SemanticKey
     positions: tuple[SemanticKey, ...]
     declaration: RecordId
-
-
-def source_section_key(scope: SemanticKey, section: SemanticKey) -> SemanticKey:
-    """Name section findings without conflating independent source namespaces."""
-    return SemanticKey(json_text([scope.value, section.value]))
 
 
 def resolve_binding(
@@ -228,12 +222,6 @@ def bind(
     )
     if isinstance(binding, FindingCode):
         return (), (Finding(binding, movement.source_record, blocking=True),)
-    if policy_findings := tuple(
-        finding
-        for finding in inputs.findings
-        if finding.blocking and finding.scope == binding.declaration
-    ):
-        return (), policy_findings
     findings: list[Finding] = []
     legs: list[Leg] = []
     for source in movement.legs:

@@ -10,47 +10,25 @@ superseded_by: null
 
 ## Context
 
-Rolling downloads, complete statements, pending snapshots and balance points describe different evidence grains. Acquisition order cannot establish which financial facts are correct. A repeated scoped source key can confirm an event, while a genuine replacement changes its facts without necessarily changing its identity. Reusing a key for another purchase requires a different correspondence, not a latest-row policy.
-
-An entire statement envelope is too broad a revision unit: replacing posted movements must not discard an independent balance basis or a later reversal. Reviewed decisions also need the exact financial facts and current membership of every operand, including observations that cannot yet resolve to one economic event.
+Two downloads can describe the same purchase, two different purchases or a correction to a purchase. Neither arrival order nor equal amounts distinguish these cases.
 
 ## Decision
 
-### Separate identity from financial selection
+### Resolve explicit revisions before comparing facts
 
-Default event identity uses the source namespace, section, key domain and key, plus event component. Keyless events use acquired occurrence anchors. Compatible observations confirm one event; distinct keys do not merge through similarity.
+Use the [scoped source key and event component](0008-canonical-economic-identity.md) to group observations. Follow source-stated row replacements back to the original key, even if the original download is absent. Repeated copies of the same correction confirm it; branches and cycles block. A deletion retracts the event. A refund with its own key is a separate event and leaves the purchase intact.
 
-Keys compare only within one namespace. A recognized row of another download for the same account and overlapping period may restate an event when either row is keyless or the namespaces differ; identical bytes restate only the same row. Such a pair blocks until authority or a reviewed identity decision resolves it. Restatement is one-to-one per download: an event already stated by a download cannot also be another of that download's rows.
+Recognized observations take precedence over pending observations in the same family. Conflicting facts among the remaining candidates block rather than selecting by file order. Disappearance from a later window establishes neither cancellation nor deletion.
 
-A reviewed key-family decision persists across future downloads. An occurrence decision moves only named acquired occurrences, allowing a reused key to split without undoing other family membership. Source-stated replacement supplies correspondence directly and preserves the original event identity. Removed identities remain retired, with no active source membership or booked effects. Corrections never follow redirects.
+### Block unresolved overlap
 
-### Apply authority and revisions at financial scope
+Across downloads bound to one account, keys compare only within their source namespace. If either recognized row is keyless or the namespaces differ, check whether each row falls inside the other's movement interval. For identical source bytes, compare section and locator instead. An event already represented in a download cannot also account for a second row there.
 
-Authority selects one source namespace for an account, fact kind, registered basis and half-open period. Conflicting authority on one scope fails; parallel bases remain independent. Confirming authority selects supported facts. Complete replacement additionally requires live complete statement evidence and can eclipse weaker evidence only inside the dates that evidence actually covers.
-
-Overlapping authoritative statements may confirm shared keys and contribute distinct keys without a revision. Disagreeing authoritative observations block. A source-stated or reviewed reissue replaces evidence only within its declared account/fact/basis/period. Replaced complete evidence cannot qualify as live authority. Events without live recognized support become retracted under their retained identities; a subsequent reversal remains a separate event.
-
-Movement intervals, balance points and pending snapshots retain their separate meanings. OFX search bounds do not prove completeness. Balance guards include bound observation quantities, position, commodity and point semantics, not just envelope membership.
-
-### Keep participation evidence-backed
-
-Importer-declared status mappings establish source candidates. Recognized evidence can establish recognition; a pending item disappearing from another window remains pending. A reviewed participation assignment may cancel, but cannot manufacture recognition or substitute for source revision. Retracting cancellation restores source-derived participation.
-
-Pending-to-posted proposals require unique compatible signed quantities and bound positions within a bounded date window. They remain suggestions until an explicit identity decision is recorded.
-
-### Review before enrichment
-
-Identity and statement-revision decisions execute in merge, before rules, assignments and splits. Original first-record order applies within each stage. Every structural guard seals all named source or statement operands, including financial facts and canonical membership or scoped disposition. Supersession and retraction re-evaluate dependent guards at their original positions.
-
-Journal declaration provenance records reviewed identity and support changes. Native source evidence retains source provenance. Retired identities retain inspectable inactive event targets but cannot duplicate canonical source support.
+An unresolved pair blocks publication. If only one row is keyed, the keyless row is ambiguous; otherwise both are. Retain the source occurrences for diagnosis.
 
 ## Consequences
 
-- New downloads can confirm a family without growing the journal or regenerating retired IDs.
-- Scoped reissues do not discard unrelated financial facts, and pending absence does not invent cancellation.
-- Unresolved disagreement remains reviewable without permitting uncertified publication.
-- Replay retains exact authority policy, source revision evidence, journal bodies and pre-entry bases.
-- Importers must state completeness and revision semantics explicitly; format search bounds and arrival timestamps are insufficient.
+Movement intervals can help detect overlap without proving statement completeness. Coverage and each extract's balance equation are independent checks. Neither an overlapping statement nor a change in its balance grants authority to supersede other evidence. [Statement replacement and competing feed authority](../developer/deferred-scope.md) require a concrete provider workflow.
 
 ## Alternatives considered
 
@@ -64,11 +42,7 @@ This discards parallel bases and out-of-scope movements, and can hide a genuine 
 
 ### Merge similar transactions automatically
 
-Equal amounts and nearby dates cannot establish identity. Deterministic proposals reduce review work without making that decision.
-
-### Keep historical support on retired published identities
-
-One occurrence/component has one canonical membership. Duplicating it under a retired identity would violate occurrence accounting; retired rows remain inspectable without active support.
+Two purchases at the same shop on the same day can have identical amounts. Similarity cannot establish that one is a duplicate.
 
 ## Related
 

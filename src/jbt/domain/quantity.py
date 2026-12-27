@@ -20,14 +20,6 @@ class EventState(StrEnum):
     RETRACTED = "retracted"
 
 
-class FactKind(StrEnum):
-    """Independently scoped financial evidence families."""
-
-    MOVEMENT = "movement"
-    BALANCE = "balance"
-    ACTION = "action"
-
-
 class ReviewState(StrEnum):
     """Descriptive review state, independent of economic recognition."""
 

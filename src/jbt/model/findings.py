@@ -29,8 +29,6 @@ class FindingCode(StrEnum):
     KEY_CONFLICT = "source_key_conflict"
     OVERLAP = "unresolved_overlap"
     SOURCE_REVISION = "source_revision_conflict"
-    AUTHORITY = "source_authority_conflict"
-    IDENTITY = "identity_decision_unsupported"
     RULE_UNUSED = "rule_unused"
     RULE_SHADOWED = "rule_shadowed"
     RULE_REDUNDANT = "rule_redundant"

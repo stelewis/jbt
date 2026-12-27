@@ -305,6 +305,30 @@ def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:
     assert recon["card", "USD"].status == ReconciliationStatus.UNVERIFIED
 
 
+def test_ignored_section_does_not_suppress_another_download(tmp_path: Path) -> None:
+    init_project(tmp_path)
+    _write_checking_card_config(tmp_path)
+    import_paths(
+        tmp_path, (EXAMPLES / "prior.ofx",), bindings={"1": "checking", "2": None}
+    )
+    import_paths(
+        tmp_path, (EXAMPLES / "main.ofx",), bindings={"1": "checking", "2": "card"}
+    )
+    result = run_build(tmp_path)
+    assert result.ok
+    assert format_decimal(result.account_totals["card", "USD"]) == "6"
+
+    import_paths(
+        tmp_path, (EXAMPLES / "prior.ofx",), bindings={"1": "checking", "2": "checking"}
+    )
+    conflict = run_build(tmp_path)
+    assert not conflict.ok
+    assert any(
+        f.code == FindingCode.AMBIGUOUS_BINDING
+        for f in conflict.book.resolution.findings
+    )
+
+
 def test_cli_interactive_import_and_json_build(tmp_path: Path) -> None:
     runner = CliRunner()
     res = runner.invoke(cli, ["init", "--root", str(tmp_path), "--entity", "family"])

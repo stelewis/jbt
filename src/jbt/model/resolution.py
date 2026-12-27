@@ -14,21 +14,8 @@ if TYPE_CHECKING:
     from datetime import date
 
     from jbt.domain.ids import EntityId, RecordId, SemanticKey
-    from jbt.model.evidence import (
-        IdentitySelection,
-        Movement,
-        SourceRevision,
-        SourceStatementRevision,
-        Statement,
-        StatementReplacement,
-    )
-    from jbt.model.policy import (
-        Binding,
-        IgnoredSection,
-        Position,
-        SourceAuthority,
-        Symbol,
-    )
+    from jbt.model.evidence import Movement, SourceRevision
+    from jbt.model.policy import Binding, Position, Symbol
     from jbt.model.rules import Evaluation, Rule
 
 
@@ -88,21 +75,12 @@ class Inputs:
     entity: EntityId
     horizon: date | None
     bindings: tuple[Binding, ...]
-    ignored: tuple[IgnoredSection, ...]
     symbols: tuple[Symbol, ...]
     positions: tuple[Position, ...]
     rules: tuple[Rule, ...]
     movements: tuple[Movement, ...]
     authored: tuple[Event, ...]
-    findings: tuple[Finding, ...]
-    blocked: tuple[RecordId, ...]
-    categories: tuple[SemanticKey, ...] = ()
-    authorities: tuple[SourceAuthority, ...] = ()
-    statements: tuple[Statement, ...] = ()
     source_revisions: tuple[SourceRevision, ...] = ()
-    source_statement_revisions: tuple[SourceStatementRevision, ...] = ()
-    identity_selections: tuple[IdentitySelection, ...] = ()
-    statement_replacements: tuple[StatementReplacement, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +90,6 @@ class Resolution:
     determinations: tuple[Determination, ...]
     findings: tuple[Finding, ...]
     rules: tuple[Evaluation, ...] = ()
-    retired: tuple[RecordId, ...] = ()
     links: tuple[Link, ...] = ()
 
     @property

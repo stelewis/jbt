@@ -104,13 +104,9 @@ def _inputs(event: Event, rules: tuple[Rule, ...]) -> Inputs:
         (),
         (),
         (),
-        (),
         rules,
         (),
         (event,),
-        (),
-        (),
-        categories=(SemanticKey("expense"), SemanticKey("income")),
     )
 
 

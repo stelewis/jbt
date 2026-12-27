@@ -329,14 +329,6 @@ class ObservationSet:
     locators: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class BlobRevision:
-    """A source-stated relationship to an earlier retained source."""
-
-    relationship: Literal["replaces", "confirms"]
-    source_blob_digest: str
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Section:
     """One account's evidence within a source."""
@@ -349,7 +341,6 @@ class Section:
     cash_currencies: frozenset[str]
     evidence: tuple[MovementInterval | PointEvidence | ObservationSet, ...]
     account_context: tuple[tuple[str, str], ...] = ()
-    revisions: tuple[BlobRevision, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

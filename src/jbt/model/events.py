@@ -81,7 +81,6 @@ class Support:
 
     source_record: RecordId
     kind: SupportKind
-    decision: RecordId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +105,6 @@ class Event:
     times: tuple[tuple[TimeRole, TimeObservation], ...] = ()
     description: str | None = None
     rules: tuple[tuple[RuleField, tuple[RecordId, ...]], ...] = ()
-    identity_decision: RecordId | None = None
     action: CorporateAction | None = None
     action_movement_source: RecordId | None = None
     opening_offset: SemanticKey | None = None

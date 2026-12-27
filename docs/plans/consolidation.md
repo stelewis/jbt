@@ -46,11 +46,11 @@ Treat [custody and publication](../adr/0012-local-vault-and-guarded-corrections.
 
 **Exit:** use small filesystem cases for a changed original, failed staging with an existing output, and a successful subsequent rebuild. Check writer exclusion at the lock boundary if not already proved. No process-kill matrix, generation store or reader protocol.
 
-### 4. Remove the retired merge and review paths
+### 4. Remove the retired merge and review paths — Completed
 
-Start with [merge](../../src/jbt/model/merge.py), [correspondence](../../src/jbt/model/correspondence.py) and [authority](../../src/jbt/model/authority.py). Keep source-stated row replacement and deletion, pending participation, conflict detection, overlap blocking and correction identity. Remove unsupported statement authority, whole-statement supersession, reviewed family redirects, occurrence splits and identity retirement, including repeated graph calculations and tests specific to them. Keep statement intervals used for coverage and source checks.
+[Merge](../../src/jbt/model/merge.py) and [correspondence](../../src/jbt/model/correspondence.py) resolve source-stated row revisions once, preserving pending participation, conflict detection, overlap blocking and correction identity. Statement intervals still inform overlap, coverage and source checks. Statement authority, whole-statement supersession and manual identity changes are [deferred](../developer/deferred-scope.md).
 
-Two old review views illustrate the boundary. Both fed the decision workflow removed at `d8b0637`; their remaining callers are tests. Remove them unless tracing a current command or published field demonstrates a real dependency.
+Neither retired review view had a command or published field that required it.
 
 | View | Question it answered | What must survive |
 | --- | --- | --- |
