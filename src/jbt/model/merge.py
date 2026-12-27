@@ -244,7 +244,9 @@ def _determine(
     )
     if live and not recognized and selected.state == EventState.PENDING:
         findings.append(Finding(FindingCode.PENDING, identity, blocking=False))
-    emitted = not blocked and selected.when <= inputs.horizon
+    emitted = not blocked and (
+        inputs.horizon is None or selected.when <= inputs.horizon
+    )
     candidates = (
         ()
         if emitted
@@ -311,7 +313,7 @@ def merge(inputs: Inputs) -> Resolution:
     determinations.extend(
         Determination(event.identity, ResolutionStatus.RESOLVED, event)
         for event in inputs.authored
-        if event.when <= inputs.horizon
+        if inputs.horizon is None or event.when <= inputs.horizon
     )
     determinations.extend(
         Determination(identity, ResolutionStatus.BLOCKED, None)

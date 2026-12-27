@@ -19,7 +19,7 @@ Keep exact arithmetic, distinct observation and event identities, guarded decisi
 
 Deliver the slices below in order, each independently reviewable. Change tests and documentation with their owner rather than leaving cleanup to the end. A decision about one booking option need not block the other slices.
 
-### 1. Keep disposal arithmetic exact through publication
+### 1. Keep disposal arithmetic exact through publication — Completed
 
 The [Parquet writer](../../src/jbt/sinks/parquet.py) repeats part of booking after converting values to context-sensitive decimals. The demonstrated error is small, but the result depends on the process precision rather than the financial inputs. Removing that second calculation is worthwhile even if the discrepancy never affects a household total.
 
@@ -28,11 +28,11 @@ The [Parquet writer](../../src/jbt/sinks/parquet.py) repeats part of booking aft
 
 **Exit:** a one-unit FIFO purchase for `1000000000000000000.0000000001` sold for `1000000000000000001` without fees retains its cost and gain `0.9999999999` through the disposal column round trip. Reuse ordinary sale, pool and cash consideration examples to check that retained basis is not released twice.
 
-### 2. Make extraction faithful to the evidence
+### 2. Make extraction faithful to the evidence — Completed
 
 - In [extraction](../../src/jbt/app/extract.py), distinguish an absent optional status from an unknown supplied status. Require a supported participation mapping. Account explicitly for unsupported economic payloads and unusable dates with source and locator; do not drop financial rows or reject intentionally informational observations.
 - Use one [commodity resolution policy](../../src/jbt/model/binding.py) for movements, balances and prices. Preserve source tokens until resolution. Do not choose a winner by declaration order.
-- Resolve the build horizon from an explicit date or the documented relevant evidence, including prices. For an empty history, keep a fresh project usable without consulting the clock; require an explicit date only where a date-dependent decision needs one.
+- Resolve the [build horizon](../user/quickstart.md#4-build-and-reconcile) from an explicit date or dated evidence. Keep a fresh project usable without consulting the clock; require an explicit date only where a date-dependent decision needs one.
 
 **Exit:** a trade date alone cannot certify a posted balance. An unmapped status cannot create a recognized movement. A conflicting scoped alias cannot yield different holdings and prices. Exercise these cases directly at the boundary, checking the built-in profiles before removing any fallback.
 

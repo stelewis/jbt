@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from jbt.app.workflows import BindAction, ImportItem
 
 _CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
-_AS_OF_HELP = "Reporting date (defaults to latest observed date)."
+_AS_OF_HELP = "Reporting date (defaults to the latest dated evidence, not today)."
 
 
 def _cli_errors() -> tuple[type[Exception], ...]:

@@ -43,7 +43,7 @@ Implement the on-chain families in the acceptance inventory: separately paid net
 
 Promote the independent reader checks into reference staging and deterministic intermediates against published Parquet snapshots. Add declaration resolution and tests at the same time as the first dependent model. Replay recorded allocations and reference changes; do not repeat upstream booking. Use the analytical contract's arithmetic, lineage, and snapshot rules without importing pipeline types.
 
-Implement multi-entity correspondence, shared-account authority intervals, invested-feed continuity, ownership attribution, and internal-flow treatment. Add valuation, FX, and performance models with explicit policies and missing-data outcomes. When analytical queries consume `disposals.parquet`, decide whether corporate-action disposals (return of capital, cash-in-lieu, merger boot) should keep predecessor lot `units` or expose nullable/released units separately from the released basis already recorded in `cost_principal`, `cost_fees`, `cost_total`, and `book_gain`.
+Implement multi-entity correspondence, shared-account authority intervals, invested-feed continuity, ownership attribution, and internal-flow treatment. Add valuation, FX, and performance models with explicit policies and missing-data outcomes. Resolve [deferred corporate-action disposal units](../developer/deferred-scope.md) with the first dependent analysis.
 
 **Exit:** independently calculated single-entity and consolidated examples pass. Mixed snapshots, broken references, ambiguous authority, financial disagreements, and unavailable valuation inputs produce the defined failures. Separate entity records still build independently.
 

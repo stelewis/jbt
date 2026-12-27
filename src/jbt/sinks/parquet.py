@@ -353,7 +353,7 @@ def _balances_table(result: BuildResult) -> pa.Table:
             "is_midnight": b.is_midnight,
         }
         for b in result.balances
-        if b.within_horizon(result.as_of)
+        if result.as_of is None or b.within_horizon(result.as_of)
     ]
     schema = pa.schema(
         [
@@ -383,7 +383,7 @@ def _prices_table(result: BuildResult) -> pa.Table:
             "rate": _dec(p.rate),
         }
         for p in result.prices
-        if p.when <= result.as_of
+        if result.as_of is None or p.when <= result.as_of
     ]
     schema = pa.schema(
         [

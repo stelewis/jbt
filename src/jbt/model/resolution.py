@@ -86,7 +86,7 @@ class Inputs:
     """Complete immutable context for one bounded quantity resolution."""
 
     entity: EntityId
-    horizon: date
+    horizon: date | None
     bindings: tuple[Binding, ...]
     ignored: tuple[IgnoredSection, ...]
     symbols: tuple[Symbol, ...]

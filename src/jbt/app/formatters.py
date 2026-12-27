@@ -129,8 +129,9 @@ def _append_sections(
 
 def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
     """Render a human-readable build summary including all blocking conditions."""
+    period = f"through {result.as_of}" if result.as_of else "without dated evidence"
     lines = [
-        f"jbt build ({result.config.entity.value}) through {result.as_of.isoformat()}",
+        f"jbt build ({result.config.entity.value}) {period}",
         "",
         "Accounts:",
     ]
@@ -246,7 +247,7 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
                 "",
                 (
                     "Note: --as-of not set; coverage evaluated through latest data "
-                    f"date {result.as_of.isoformat()}. Pass --as-of YYYY-MM-DD to "
+                    f"date {result.as_of}. Pass --as-of YYYY-MM-DD to "
                     "check trailing missing statements."
                 ),
             ]
@@ -546,7 +547,7 @@ def build_json(result: BuildResult) -> dict[str, object]:
     """Serialize BuildResult into a machine-readable JSON object."""
     return {
         "entity": result.config.entity.value,
-        "as_of": result.as_of.isoformat(),
+        "as_of": result.as_of.isoformat() if result.as_of else None,
         "ok": result.ok,
         "accounts": {
             f"{acc}:{comm}": format_decimal(amt)

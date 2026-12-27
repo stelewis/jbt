@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from jbt.app.config import (
@@ -13,6 +13,7 @@ from jbt.app.config import (
     DEFAULT_TRANSFER_CATEGORY,
     AccountConfig,
     AccountKind,
+    ConfigError,
     ProjectConfig,
     decl_record_id,
     load_config,
@@ -119,7 +120,7 @@ class BuildResult:
     """Complete typed build output consumed by CLI, Beancount, and Parquet sinks."""
 
     config: ProjectConfig
-    as_of: date
+    as_of: date | None
     as_of_explicit: bool
     sources: tuple[SourceEntry, ...]
     documents: tuple[DocumentEntry, ...]
@@ -505,14 +506,12 @@ def _build_policies(
 ) -> tuple[
     tuple[Binding, ...],
     tuple[IgnoredSection, ...],
-    tuple[Symbol, ...],
     tuple[Position, ...],
     BookInputs,
 ]:
     entity = config.entity
     unbounded = Validity(None, None)
     bindings, ignored = _extract_bindings(entity, extracted)
-    symbols = _extract_symbols(config)
 
     positions: list[Position] = []
     pos_policies: list[PositionPolicy] = []
@@ -640,7 +639,7 @@ def _build_policies(
         action_scopes=action_scopes,
         pools=tuple(pool_policies),
     )
-    return bindings, ignored, symbols, tuple(positions), book_inputs
+    return bindings, ignored, tuple(positions), book_inputs
 
 
 def _account_policy(acc: AccountConfig) -> Policy:
@@ -761,7 +760,8 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     authored_manual = manual_events(config, load_manual_transactions(root))
 
     extracted = tuple(extract_source(config.vault_dir, entry) for entry in sources)
-    collected = collect_observations(config, extracted)
+    symbols = _extract_symbols(config)
+    collected = collect_observations(config, extracted, symbols)
     openings, opening_lots = _opening_events_and_lots(config)
     action_events, action_scopes = _corporate_action_events_and_scopes(config)
     authored_all = (*openings, *authored_manual, *action_events)
@@ -772,11 +772,18 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
             *(m.when for m in collected.movements),
             *(o.when for o in authored_all),
             *(b.when for b in collected.balances),
+            *(p.when for p in collected.prices),
+            *(c.period.end - timedelta(days=1) for c in collected.coverage_claims),
             *(d.when for d in documents),
         ]
-        horizon = max(all_dates) if all_dates else datetime.now(tz=UTC).date()
+        horizon = max(all_dates, default=None)
+        if horizon is None and any(
+            a.coverage is not None or a.closed is not None for a in config.accounts
+        ):
+            message = "no dated evidence; pass --as-of to evaluate coverage or closure"
+            raise ConfigError(message)
 
-    bindings, ignored, symbols, positions, book_inputs = _build_policies(
+    bindings, ignored, positions, book_inputs = _build_policies(
         config, extracted, opening_lots, action_scopes
     )
     categories = (
@@ -816,14 +823,17 @@ def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
     booked = book(book_inputs, transferred)
 
     events = booked.resolution.events
-    active_documents, stale_documents = validate_documents(
-        config, documents, events, as_of=horizon
-    )
-    source_checks = _evaluate_source_checks(
-        collected.source_intervals, collected.source_points, horizon
-    )
+    if horizon is None:
+        active_documents, stale_documents, source_checks, coverage = (), (), (), ()
+    else:
+        active_documents, stale_documents = validate_documents(
+            config, documents, events, as_of=horizon
+        )
+        source_checks = _evaluate_source_checks(
+            collected.source_intervals, collected.source_points, horizon
+        )
+        coverage = _evaluate_coverage(config, collected.coverage_claims, horizon)
     reconciliations = reconcile_balances(config, events, collected.balances, horizon)
-    coverage = _evaluate_coverage(config, collected.coverage_claims, horizon)
     lifecycle_violations = _evaluate_lifecycle(config, events)
     account_totals = _compute_totals(events)
     uncategorized = tuple(

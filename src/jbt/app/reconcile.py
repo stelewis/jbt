@@ -139,7 +139,7 @@ def reconcile_balances(
     config: ProjectConfig,
     events: tuple[Event, ...],
     balances: tuple[ObservedBalance, ...],
-    as_of: date,
+    as_of: date | None,
 ) -> tuple[ReconciliationResult, ...]:
     """Reconcile every historical assertion per account/commodity; flag unverified."""
     active = active_balance_points(config, balances, as_of)

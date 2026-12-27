@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
+import pytest
+
+from jbt.app.build import _extract_symbols, run_build
 from jbt.app.config import (
     AccountBasis,
     AccountConfig,
@@ -18,16 +22,26 @@ from jbt.app.extract import (
     extract_bytes,
 )
 from jbt.app.reconcile import ReconciliationStatus, reconcile_balances
-from jbt.app.vault import SourceEntry
+from jbt.app.vault import SourceEntry, save_sources
 from jbt.checks.results import CheckStatus
 from jbt.checks.source import AssertionKind, evaluate_source_checks
+from jbt.domain.actions import ActionKind
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
 from jbt.domain.ids import EntityId, SemanticKey
 from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
 from jbt.domain.time import DATE_ROLES, TimeRole
+from jbt.extraction import ExtractionError
 from jbt.model.events import Event, EventKind, Leg
+from jbt.observations.model import (
+    CorporateAction,
+    Price,
+    Record,
+    Transaction,
+    civil_date,
+)
+from jbt.observations.model import Leg as ObservedLeg
 
 _ENTITY = EntityId("household")
 
@@ -219,6 +233,120 @@ def _source(ref: str, sha_char: str, payload: bytes) -> ExtractedSource:
     return ExtractedSource(entry, ext)
 
 
+def _statement() -> ExtractedSource:
+    return _source(
+        "jan",
+        "a",
+        _ofx_bytes("20260101", "20260201", "", bal_amt="100", bal_dt="20260115"),
+    )
+
+
+def test_unmapped_status_and_missing_posting_date_are_located() -> None:
+    config = _config()
+    item = _statement()
+    section = item.extraction.sections[0].ref
+    cash = ObservedLeg(
+        "cash", PostingRole.CASH, "checking", "USD", ExactDecimal.parse("1")
+    )
+    trade = Transaction({"traded": "2026-01-05"}, {}, None, None, None, (cash,))
+    posted = replace(trade, dates={"posted": "2026-01-05"}, status="unknown")
+    undated_leg = replace(cash, date_overrides={"posted": None})
+    for payload, code in (
+        (trade, "missing_posted_date"),
+        (posted, "unmapped_transaction_status"),
+        (
+            replace(posted, status=None, legs=(undated_leg,)),
+            "unsupported_posted_leg_date",
+        ),
+    ):
+        row = Record(
+            section=section, locator="row-1", event="transaction", payload=payload
+        )
+        source = replace(item, extraction=replace(item.extraction, records=(row,)))
+        with pytest.raises(ExtractionError, match=f"{code}: jan:row-1"):
+            collect_observations(config, (source,), _extract_symbols(config))
+
+
+def test_unsupported_action_blocks_instead_of_disappearing() -> None:
+    config = _config()
+    item = _statement()
+    action = CorporateAction(
+        time=civil_date(date(2026, 1, 5)),
+        action_kind=ActionKind.SPLIT,
+        commodity="EXMP",
+        effective_date="2026-01-05",
+        announcement_date=None,
+        record_date=None,
+        payment_date=None,
+        status=None,
+        effects=(),
+    )
+    row = Record(
+        section=item.extraction.sections[0].ref,
+        locator="split-1",
+        event="action",
+        payload=action,
+    )
+    source = replace(item, extraction=replace(item.extraction, records=(row,)))
+    (issue,) = collect_observations(
+        config, (source,), _extract_symbols(config)
+    ).unsupported
+    assert (issue.source_ref, issue.locator, issue.family) == (
+        "jan",
+        "split-1",
+        "action",
+    )
+
+
+def test_statement_and_price_horizons_and_scoped_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _statement()
+    save_sources(tmp_path, (item.entry,))
+    config = tmp_path / "jbt.toml"
+    declarations = (
+        'entity = "household"\n[accounts.checking]\nkind = "checking"\n'
+        '[instruments.fund]\naliases = [{scope = "ofx", token = "EXMP"}]\n'
+    )
+    config.write_text(declarations, encoding="utf-8")
+    monkeypatch.setattr("jbt.app.build.extract_source", lambda *_: item)
+    assert run_build(tmp_path).as_of == date(2026, 1, 31)
+
+    day = date(2026, 2, 3)
+    price = Price(
+        civil_date(day),
+        day.isoformat(),
+        "EXMP",
+        "USD",
+        ExactDecimal.parse("4"),
+        None,
+        None,
+    )
+    row = Record(
+        section=item.extraction.sections[0].ref,
+        locator="quote",
+        event="price",
+        payload=price,
+    )
+    item = replace(
+        item,
+        extraction=replace(item.extraction, records=(*item.extraction.records, row)),
+    )
+    result = run_build(tmp_path)
+    assert result.as_of == day
+    assert result.prices[0].commodity == "fund"
+    config.write_text(
+        declarations + '[instruments.other]\naliases = ["EXMP"]\n', encoding="utf-8"
+    )
+    with pytest.raises(ExtractionError, match="symbol_scope_disagreement: jan:quote"):
+        run_build(tmp_path)
+    config.write_text(declarations.replace("EXMP", "USD"), encoding="utf-8")
+    with pytest.raises(
+        ExtractionError, match=r"symbol_scope_disagreement: jan:.*LEDGERBAL"
+    ):
+        run_build(tmp_path)
+
+
 def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
     prior = _source(
         "prior",
@@ -244,7 +372,8 @@ def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
             "20260101", "20260201", jan_body, bal_amt="85.00", bal_dt="20260131"
         ),
     )
-    collected = collect_observations(_config(), (prior, jan))
+    config = _config()
+    collected = collect_observations(config, (prior, jan), _extract_symbols(config))
     outcomes = [
         c
         for c in evaluate_source_checks(
@@ -282,7 +411,8 @@ def test_cross_extract_revision_marks_source_check_not_evaluable() -> None:
             "20260201", "20260301", feb_body, bal_amt="85.00", bal_dt="20260228"
         ),
     )
-    collected = collect_observations(_config(), (jan, feb))
+    config = _config()
+    collected = collect_observations(config, (jan, feb), _extract_symbols(config))
     feb_outcomes = [
         c
         for c in evaluate_source_checks(

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from jbt.domain.ids import RecordId
     from jbt.model.evidence import Movement, SourceLeg
+    from jbt.model.policy import Symbol
     from jbt.model.resolution import Inputs
 
 
@@ -51,29 +52,29 @@ def resolve_binding(
 
 
 def resolve_commodity(
-    inputs: Inputs, scope: SemanticKey, when: date, token: str
-) -> tuple[SemanticKey | None, FindingCode | None]:
+    symbols: tuple[Symbol, ...], scope: SemanticKey, when: date, token: str
+) -> SemanticKey | FindingCode:
     """Resolve one dated source token without assuming a custody position."""
     candidates = tuple(
         symbol
-        for symbol in inputs.symbols
+        for symbol in symbols
         if symbol.token == token and symbol.scope in {None, scope}
     )
     applicable = tuple(s for s in candidates if s.validity.applies(when))
     global_ids = {s.commodity for s in applicable if s.scope is None}
     scoped_ids = {s.commodity for s in applicable if s.scope is not None}
     if global_ids and scoped_ids and global_ids != scoped_ids:
-        return None, FindingCode.SYMBOL_DISAGREEMENT
+        return FindingCode.SYMBOL_DISAGREEMENT
     keys = global_ids | scoped_ids
     if len(keys) != 1:
-        return None, (
+        return (
             FindingCode.SYMBOL_AMBIGUOUS
             if keys
             else FindingCode.SYMBOL_VALIDITY
             if candidates
             else FindingCode.SYMBOL
         )
-    return next(iter(keys)), None
+    return next(iter(keys))
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,9 +96,9 @@ def resolve_source_location(
     binding = resolve_binding(inputs, scope=scope, section=section, when=when)
     if isinstance(binding, FindingCode):
         return binding
-    commodity, error = resolve_commodity(inputs, scope, when, coordinate.token)
-    if commodity is None:
-        return error or FindingCode.SYMBOL
+    commodity = resolve_commodity(inputs.symbols, scope, when, coordinate.token)
+    if isinstance(commodity, FindingCode):
+        return commodity
     positions = {
         p.key
         for p in inputs.positions
@@ -147,11 +148,11 @@ def _position_leg(
     )
     currencies: dict[str | None, SemanticKey] = {}
     for token in dict.fromkeys(t for t in tokens if t is not None):
-        currency, error = resolve_commodity(
-            inputs, movement.anchor.namespace, movement.when, token
+        currency = resolve_commodity(
+            inputs.symbols, movement.anchor.namespace, movement.when, token
         )
-        if currency is None:
-            return error or FindingCode.SYMBOL
+        if isinstance(currency, FindingCode):
+            return currency
         currencies[token] = currency
     return Leg(
         source.key,

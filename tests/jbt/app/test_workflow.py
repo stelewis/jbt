@@ -32,6 +32,7 @@ from jbt.checks.coverage import CoverageReason, Period
 from jbt.checks.results import CheckStatus
 from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import EventState
+from jbt.domain.time import TimeRole
 from jbt.model.findings import FindingCode
 from jbt.sinks.beancount import render_beancount
 
@@ -71,6 +72,25 @@ def _write_checking_card_config(root: Path) -> None:
         'set = { category = "income" }\n',
         encoding="utf-8",
     )
+
+
+def test_undated_build_requires_horizon_only_for_dated_decisions(
+    tmp_path: Path,
+) -> None:
+    init_project(tmp_path)
+    result = run_build(tmp_path)
+    assert result.ok
+    assert build_json(result)["as_of"] is None
+    assert "without dated evidence" in format_build_summary(result)
+
+    (tmp_path / "jbt.toml").write_text(
+        'entity = "household"\n[accounts.bank]\nkind = "checking"\n'
+        'coverage = { cadence = "monthly", start = 2026-01-01 }\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="--as-of"):
+        run_build(tmp_path)
+    assert not run_build(tmp_path, as_of=date(2026, 2, 28)).ok
 
 
 def test_checking_card_workflow(tmp_path: Path) -> None:
@@ -114,6 +134,8 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
         e for e in result.book.resolution.events if e.state == EventState.PENDING
     ]
     assert len(pending) == 1
+    assert pending[0].effective_role == TimeRole.INITIATED
+    assert pending[0].when == date(2026, 1, 24)
 
     assert len(result.uncategorized) == 4
     summary = format_build_summary(result)

@@ -303,7 +303,7 @@ def _directive_blocks(
     blocks = _balance_blocks(result, used_accounts, used_commodities)
 
     for price in result.prices:
-        if price.when > result.as_of:
+        if result.as_of is not None and price.when > result.as_of:
             continue
         sym = _symbol(result, price.commodity)
         quote = _symbol(result, price.quote_commodity)
@@ -319,7 +319,7 @@ def _directive_blocks(
         )
 
     for acc in result.config.accounts:
-        if acc.closed is None or acc.closed > result.as_of:
+        if acc.closed is None or result.as_of is None or acc.closed > result.as_of:
             continue
         close_date = acc.closed + timedelta(days=1)
         candidate_commodities = list(acc.all_currencies)
@@ -477,6 +477,8 @@ def render_beancount(result: BuildResult, *, validate: bool = True) -> str:
         and isinstance(link.target, AccountTarget)
     ]
     earliest = min((*(b[0] for b in blocks), *doc_dates), default=result.as_of)
+    if earliest is None:
+        return "\n".join(_OPTIONS) + "\n"
     open_date = (
         min(result.config.beancount_start, earliest)
         if result.config.beancount_start is not None

@@ -1,6 +1,6 @@
 # Quickstart
 
-`jbt` turns archived bank and brokerage downloads, TOML configuration, rules, and guarded manual corrections into a reconciled Beancount ledger and 8 analytical Parquet tables.
+`jbt` turns archived bank and brokerage downloads, TOML configuration, rules, and guarded manual corrections into analytical Parquet tables and an optional Beancount ledger.
 
 ## 1. Initialize a workspace
 
@@ -86,9 +86,13 @@ Every archived file must resolve all of its sections and bind at least one decla
 jbt build --root "$ROOT" --as-of 2026-01-31 --beancount
 ```
 
-`jbt build` deterministically replays all sources, rules, and corrections, checks each retained extract's own movements against its opening and closing balance points, and reconciles every account against all historical source balance assertions (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). Any account with a `coverage` schedule (`monthly`, `quarterly`, `annual`, `monthly_cycle`, or `irregular`) is checked through `--as-of`, blocking publication if a due period is missing or gapped. On a clean build, `jbt` atomically writes:
+Pass `--as-of` to check for missing statements through a particular day. Otherwise the build uses the latest movement, authored event, balance, price, document or last day covered by a qualifying statement, not today's date. With no dated evidence, the build is undated (`as_of: null` in JSON); coverage or account closure requires an explicit date in that case.
 
-- `out/ledger.beancount` — validated with Beancount at zero tolerance, with `txn_id` metadata on every transaction and `document` directives for supporting documents
+`jbt build` checks each extract's own movements against its opening and closing balances, then reconciles the model against historical assertions (`PASS`, `FAIL`, or `UNVERIFIED` when a feed supplies no balance points). A due gap in a declared `coverage` schedule blocks publication. The account basis must match the dates the source supplies: a trade date cannot stand in for a posting date. Pending OFX transactions remain visible by initiation date without affecting balances. If a status is unmapped or a symbol is ambiguous, resolve the importer mapping or instrument aliases before publishing.
+
+On a clean build, `jbt` writes:
+
+- `out/ledger.beancount` — generated automatically when all accounts have ledger paths and transactions are classified; `--beancount` requires a valid ledger. It includes `txn_id` metadata and `document` directives for supporting documents.
 - `out/tables/*.parquet` — `accounts`, `instruments`, `transactions`, `postings`, `lots`, `disposals`, `balances`, `prices`, and `documents`
 - `out/documents/` — unified, human-navigable symlink projection of every archived source and supporting document in `vault/`
 
