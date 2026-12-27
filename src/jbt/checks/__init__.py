@@ -1,1 +1,1 @@
-"""Independent checks over retained evidence or projected financial tables."""
+"""Source, coverage and lifecycle checks over retained evidence."""

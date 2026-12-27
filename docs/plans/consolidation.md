@@ -72,11 +72,11 @@ Neither retired review view had a command or published field that required it.
 
 **Exit:** supported lots, pools, transfers and [declared actions](../user/inventory.md) still conserve units and cost components. Unsupported declarations still fail clearly. If a real case emerges, preserve the necessary invariant and decide its smallest end-to-end contract before adding authoring syntax; do not reinstate a general decision journal.
 
-### 6. Reconcile the actual financial record
+### 6. Reconcile the actual financial record — Completed
 
-Replace the [projected evidence adapter](../../src/jbt/app/reconcile.py) and general [check dispatcher](../../src/jbt/checks/model.py) with a pure calculation over recognized movements and applicable balance assertions. Remove unused reader-style occurrence, classification and transfer checks, not the active merge, classification or transfer rules.
+[Balance reconciliation](../../src/jbt/app/reconcile.py) consumes recognized movements and applicable assertions directly. Merge, classification and transfer rules remain with their owners. Coverage and lifecycle checks return typed outcomes without a second, generic check representation.
 
-Group movements by the required position, commodity and date basis. Evaluate successive boundaries with exact running totals rather than scanning all postings for every assertion. Preserve result ordering, source references, duplicate or conflicting assertions, and opening versus closing boundaries. Distinguish disagreement from insufficient evidence; missing required facts must not become a pass. Keep each extract's independent equation separate.
+Each asserted position uses an exact running total on the account's date basis. Preserve result ordering, source references, duplicate or conflicting assertions, and opening versus closing boundaries. Keep each extract's [independent equation](../../src/jbt/checks/source.py) separate.
 
 **Exit:** an intermediate mismatch still fails when the final balance agrees; an account without assertions reports `unverified`; a manual entry cannot conceal a broken source equation. Compare elapsed time and peak memory on the same synthetic multi-year history before and after, outside the test gate.
 

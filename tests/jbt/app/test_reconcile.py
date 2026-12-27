@@ -17,7 +17,6 @@ from jbt.app.config import (
 from jbt.app.extract import (
     ExtractedSource,
     ObservedBalance,
-    active_balance_points,
     collect_observations,
     extract_bytes,
 )
@@ -167,7 +166,8 @@ def test_reconcile_catches_offsetting_intermediate_errors_and_conflicts() -> Non
         _bal(date(2026, 2, 28), "75", source_ref="feb-conflict"),
     )
 
-    results = reconcile_balances(cfg, events, balances, date(2026, 2, 28))
+    results = reconcile_balances(cfg, events[::-1], balances, date(2026, 2, 28))
+    assert [r.source_ref for r in results] == ["jan", "feb", "feb-conflict"]
     by_src = {r.source_ref: r for r in results}
 
     assert by_src["jan"].status == ReconciliationStatus.FAIL
@@ -186,20 +186,44 @@ def test_opening_assertion_evaluates_before_same_day_movement_and_deduplicates()
     events = (
         _event("open", date(2026, 1, 1), "100"),
         _event("same-day", date(2026, 1, 5), "-45"),
+        replace(_event("pending", date(2026, 1, 5), "-8"), state=EventState.PENDING),
     )
     balances = (
         _bal(date(2026, 1, 4), "100.00", kind=AssertionKind.CLOSING, source_ref="s1"),
         _bal(date(2026, 1, 5), "100", kind=AssertionKind.OPENING, source_ref="s2"),
+        _bal(date(2026, 1, 5), "55", kind=AssertionKind.CLOSING, source_ref="s3"),
     )
 
-    active = active_balance_points(cfg, balances, date(2026, 1, 10))
-    assert len(active) == 1
-    (res,) = reconcile_balances(cfg, events, balances, date(2026, 1, 10))
+    res, close = reconcile_balances(cfg, events, balances, date(2026, 1, 10))
     assert res.status == ReconciliationStatus.OK
+    assert res.source_ref == "s2"
     assert res.observed == ExactDecimal("100", 0, None)
+    assert close.status == ReconciliationStatus.OK
+    assert close.observed == ExactDecimal("55", 0, None)
 
     (unverified,) = reconcile_balances(cfg, events, (), date(2026, 1, 10))
     assert unverified.status == ReconciliationStatus.UNVERIFIED
+
+
+def test_missing_required_date_blocks_only_the_affected_balance() -> None:
+    day = date(2026, 1, 10)
+    wrong_basis = replace(
+        _event("trade", day, "5"),
+        effective_role=TimeRole.TRADED,
+        dates=tuple(
+            day if role == TimeRole.TRADED.value else None for role in DATE_ROLES
+        ),
+    )
+    eur = replace(_bal(day, "0"), commodity="EUR")
+    other, affected = reconcile_balances(
+        _config(), (wrong_basis,), (_bal(day, "0"), eur), day
+    )
+    assert other.commodity == "EUR"
+    assert other.status == ReconciliationStatus.OK
+    assert affected.status == ReconciliationStatus.FAIL
+    assert affected.expected == ExactDecimal.parse("0")
+    assert affected.observed is None
+    assert affected.difference is None
 
 
 def _ofx_bytes(start: str, end: str, body: str, *, bal_amt: str, bal_dt: str) -> bytes:

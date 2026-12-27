@@ -166,7 +166,11 @@ def active_balance_points(
     balances: tuple[ObservedBalance, ...],
     as_of: date | None,
 ) -> tuple[ObservedBalance, ...]:
-    """Return deduplicated in-horizon balance points after each account's opening."""
+    """Return applicable points in account, commodity and boundary order.
+
+    Equal amounts at one boundary share the last source reference.
+    Conflicting amounts remain separate assertions.
+    """
     accounts = config.account_map()
     grouped: dict[tuple[str, str, date], dict[BoundedRational, ObservedBalance]] = {}
     for point in balances:

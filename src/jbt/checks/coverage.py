@@ -1,4 +1,4 @@
-"""Civil-period expectations and lifecycle checks over projected evidence."""
+"""Civil-period expectations and account lifecycle checks."""
 
 from calendar import monthrange
 from dataclasses import dataclass
@@ -7,11 +7,10 @@ from enum import StrEnum
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
-from jbt.checks.results import Check, CheckKind, CheckStatus
-from jbt.domain.canonical import json_text
-from jbt.domain.ids import SemanticKey
+from jbt.checks.results import CheckStatus
 
 if TYPE_CHECKING:
+    from jbt.domain.ids import SemanticKey
     from jbt.domain.time import TimeRole
 
 _DAY = timedelta(days=1)
@@ -67,7 +66,6 @@ class Policy:
     """One effective account revision, not the account's holding lifetime."""
 
     account: SemanticKey
-    declaration: SemanticKey
     valid_from: date | None
     valid_to: date | None
     opened: date | None
@@ -164,48 +162,17 @@ def _calendar(policy: Policy, horizon: date) -> tuple[ExpectedPeriod, ...]:
     return tuple(results)
 
 
-def _wire(periods: tuple[Period, ...]) -> list[dict[str, str]]:
-    return [
-        {"start": period.start.isoformat(), "end": period.end.isoformat()}
-        for period in periods
-    ]
-
-
 @dataclass(frozen=True, slots=True)
 class CoverageOutcome:
     """One evaluated due coverage period."""
 
     account: SemanticKey
-    declaration: SemanticKey
     basis: SemanticKey
     period: Period
     status: CheckStatus
     reason: CoverageReason
     gaps: tuple[Period, ...]
     matching_statements: int | None
-
-    def to_check(self) -> Check:
-        """Project this typed outcome into the generic Check wire shape."""
-        return Check(
-            SemanticKey(
-                f"coverage:{self.account.value}:{self.basis.value}:"
-                f"{self.period.start}:{self.period.end}:{self.declaration.value}"
-            ),
-            CheckKind.COVERAGE,
-            self.status,
-            json_text({"basis": self.basis.value, "period": _wire((self.period,))[0]}),
-            json_text(
-                {
-                    "gaps": _wire(self.gaps),
-                    "reason": self.reason.value,
-                    "matching_statements": self.matching_statements,
-                }
-            ),
-            None,
-            self.account,
-            (),
-            policies=(self.declaration,),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,7 +199,6 @@ class _Expectation:
         )
         return CoverageOutcome(
             account=self.policy.account,
-            declaration=self.policy.declaration,
             basis=self.basis,
             period=self.period,
             status=status,
@@ -317,24 +283,6 @@ def _cycles(
     return tuple(results)
 
 
-def _vacuous_pass(
-    key: str, kind: CheckKind, policies: tuple[Policy, ...]
-) -> tuple[Check, ...]:
-    return (
-        Check(
-            SemanticKey(key),
-            kind,
-            CheckStatus.PASS,
-            0,
-            0,
-            None,
-            None,
-            (),
-            policies=tuple(policy.declaration for policy in policies),
-        ),
-    )
-
-
 def evaluate_coverage(
     policies: tuple[Policy, ...], claims: tuple[Claim, ...], *, horizon: date
 ) -> tuple[CoverageOutcome, ...]:
@@ -363,16 +311,6 @@ def evaluate_coverage(
     return tuple(results)
 
 
-def coverage_checks(
-    policies: tuple[Policy, ...], claims: tuple[Claim, ...], *, horizon: date
-) -> tuple[Check, ...]:
-    """Report each due expectation; missing evidence is an evaluable failure."""
-    outcomes = evaluate_coverage(policies, claims, horizon=horizon)
-    if not outcomes:
-        return _vacuous_pass("coverage:no_due_periods", CheckKind.COVERAGE, policies)
-    return tuple(outcome.to_check() for outcome in outcomes)
-
-
 @dataclass(frozen=True, slots=True)
 class LifecycleViolation:
     """One movement falling outside its account's declared open interval."""
@@ -381,21 +319,6 @@ class LifecycleViolation:
     account: SemanticKey
     when: date | None
     status: CheckStatus
-    policies: tuple[SemanticKey, ...]
-
-    def to_check(self) -> Check:
-        """Project this violation into the generic Check wire shape."""
-        return Check(
-            SemanticKey(f"lifecycle:{self.identity.value}"),
-            CheckKind.LIFECYCLE,
-            self.status,
-            "movement within the applicable account open interval",
-            self.when.isoformat() if self.when is not None else "unknown_date",
-            None,
-            self.account,
-            (),
-            policies=self.policies,
-        )
 
 
 def evaluate_lifecycle(
@@ -429,21 +352,6 @@ def evaluate_lifecycle(
                     if movement.when is not None
                     else CheckStatus.NOT_EVALUABLE
                 ),
-                policies=tuple(
-                    policy.declaration
-                    for policy in policies
-                    if policy.account == movement.account
-                ),
             )
         )
     return tuple(failures)
-
-
-def lifecycle_checks(
-    policies: tuple[Policy, ...], movements: tuple[Movement, ...]
-) -> tuple[Check, ...]:
-    """Never waive missing applicable policy or an out-of-lifetime movement."""
-    violations = evaluate_lifecycle(policies, movements)
-    if not violations:
-        return _vacuous_pass("lifecycle", CheckKind.LIFECYCLE, policies)
-    return tuple(violation.to_check() for violation in violations)

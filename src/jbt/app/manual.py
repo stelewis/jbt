@@ -163,7 +163,7 @@ def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
         message = f"manual.{item.id}: unknown account {item.account!r}"
         raise ConfigError(message)
     commodity = item.currency or acc.currency
-    pos_key = SemanticKey(f"{acc.key}:{commodity}")
+    pos_key = acc.position_key(commodity)
     anchor = AuthoredAnchor(SemanticKey(f"manual-{item.id}"))
     occurrence = Occurrence(anchor, SemanticKey("transaction"))
     eid = event_id(entity, occurrence)

@@ -23,7 +23,7 @@ Account opening, closure, `as_of`, and explicit statement endpoints are inclusiv
 - `monthly_cycle` uses `cadence = "monthly_cycle"`, `cycle_end_day` in 1–31, and `tolerance_days` in 0–13 in `[accounts.<key>].coverage`. The nominal closing day clamps to the month length. The tolerance limit keeps adjacent cycle-closing windows disjoint even in February. Other cadences reject cycle fields.
 - Accounts without expected statements omit `coverage` and have no expected periods.
 
-Each due calendar or explicit period is covered by the union of complete, live movement claims in the same account, basis, and date role. An empty complete statement counts. A balance point, a partial movement interval, or an eclipsed/replaced segment does not.
+Each due calendar or explicit period is covered by the union of qualifying movement intervals in the same account, basis, and date role. An empty statement can cover a period. A balance point or an explicitly partial interval cannot.
 
 For example, claims `[January 1, January 10)` and `[January 11, February 1)` leave exactly `[January 10, January 11)` uncovered. Overlapping claims count once.
 
@@ -37,10 +37,8 @@ Adoption and declaration validity intersect cycle periods rather than selecting 
 
 ## Evaluated evidence and findings
 
-Movement claims are collected per account, coverage basis, date role, and half-open `[period_start, period_end)` interval, preserving `is_complete` and eclipsing semantics without flattening independent bases or applying an envelope-wide replacement to unrelated evidence.
-
-The check engine evaluates those claims against each account's declared `coverage` schedule and the build's `--as-of` horizon. Coverage findings identify the account and expected half-open period, together with exact gaps, the comparison reason, and the matching-statement count for cycles.
+Evaluate the account's `coverage` schedule through the build horizon. Each due period has an outcome with the account, expected half-open period, exact gaps, comparison reason and matching-statement count for cycles. If nothing is due, there are no outcomes.
 
 Missing due evidence is `fail`, not `not_evaluable`: the expectation is known. Any failing coverage outcome on an account with a declared `coverage` schedule blocks `jbt build` publication; rejection preserves the preceding `out/` generation.
 
-Account lifecycle is mandatory independently of optional output checks. Lifecycle and monthly summaries use the resolved posting date, or the resolved trade date when no posted date is supplied and the posting inherits it. An explicit unknown posting date is not replaced. Pending lifecycle evidence uses retained initiation instead. Movements outside the applicable account opening/closure dates fail; an unavailable required date is not evaluable. Declaration revision boundaries do not become holding lifetimes. Beancount positions use the latest account revision starting on or before `as_of`, even after that revision expires; positions remain open across policy revisions. Their close directive uses the day after the account's inclusive closure date, allowing the final day's closing balance assertion to render at its next-day comparison boundary.
+Lifecycle checks apply to recognized movements independently of coverage. A movement outside the account's inclusive opening and closure dates fails; a missing required date cannot establish compliance. Policy revision boundaries do not open or close an account. Beancount closes positions the day after account closure so the final closing balance can render at its next-day comparison boundary.

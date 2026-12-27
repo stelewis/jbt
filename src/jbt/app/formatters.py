@@ -43,13 +43,12 @@ def _summary_reconciliations(
 def _format_reconciliation_failure(item: ReconciliationResult) -> str:
     when = item.as_of.isoformat() if item.as_of else "?"
     exp = format_decimal(item.expected) if item.expected is not None else "?"
-    obs = format_decimal(item.observed) if item.observed is not None else "?"
-    diff = format_decimal(item.difference) if item.difference is not None else "?"
     src = f", source={item.source_ref}" if item.source_ref else ""
-    return (
-        f"  {item.account} ({item.commodity}, as_of={when}{src}): "
-        f"expected {exp}, observed {obs}, diff {diff}"
-    )
+    label = f"  {item.account} ({item.commodity}, as_of={when}{src}): expected {exp}"
+    if item.observed is None or item.difference is None:
+        return f"{label}, cannot establish movement position or date on account basis"
+    obs = format_decimal(item.observed)
+    return f"{label}, observed {obs}, diff {format_decimal(item.difference)}"
 
 
 def _format_source_check_failure(item: SourceCheckOutcome) -> str:
@@ -75,8 +74,11 @@ def _recon_badge(recon: ReconciliationResult | None, *, styled: bool = False) ->
         text = f"[PASS as of {recon.as_of}]"
         return click.style(text, fg="green") if styled else text
     exp = format_decimal(recon.expected) if recon.expected else "?"
-    diff = format_decimal(recon.difference) if recon.difference else "?"
-    text = f"[FAIL expected {exp}, diff {diff}]"
+    text = (
+        f"[FAIL expected {exp}, diff {format_decimal(recon.difference)}]"
+        if recon.difference is not None
+        else "[FAIL balance unavailable]"
+    )
     return click.style(text, fg="red", bold=True) if styled else text
 
 

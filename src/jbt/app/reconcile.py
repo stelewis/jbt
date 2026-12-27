@@ -1,30 +1,24 @@
-"""Automatic balance reconciliation delegating to jbt.checks.model."""
+"""Compare booked position movements with historical balance assertions."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING
 
-from jbt.app.extract import ObservedBalance, active_balance_points
-from jbt.checks.model import (
-    ModelEvidence,
-    ProjectedAssertion,
-    ProjectedBalance,
-    ProjectedPosition,
-    ProjectedPosting,
-    model_checks,
-)
-from jbt.checks.results import CheckKind, CheckStatus, Measurement, ScopeKind
-from jbt.domain.ids import SemanticKey
-from jbt.domain.numbers import ExactDecimal
+from jbt.app.extract import active_balance_points
+from jbt.domain.inventory import ZERO
 from jbt.domain.quantity import EventState, LegKind
-from jbt.domain.time import TimeRole
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
     from datetime import date
 
     from jbt.app.config import ProjectConfig
+    from jbt.app.extract import ObservedBalance
+    from jbt.domain.numbers import ExactDecimal
     from jbt.model.events import Event
 
 
@@ -50,89 +44,37 @@ class ReconciliationResult:
     source_ref: str | None = None
 
 
-def _projected_postings(events: tuple[Event, ...]) -> tuple[ProjectedPosting, ...]:
-    postings: list[ProjectedPosting] = []
-    for event in events:
-        other = (
-            ((event.effective_role, event.when),)
-            if event.effective_role != TimeRole.POSTED
-            else ()
+def _reconcile_position(
+    points: Iterable[ObservedBalance],
+    movements: list[tuple[date, ExactDecimal]] | None,
+) -> Iterator[ReconciliationResult]:
+    """Advance once through dated movements at successive exclusive boundaries."""
+    running = ZERO.rational()
+    index = 0
+    if movements is not None:
+        movements.sort(key=itemgetter(0))
+    for point in points:
+        observed = difference = None
+        status = ReconciliationStatus.FAIL
+        if movements is not None:
+            boundary = point.boundary
+            while index < len(movements) and movements[index][0] < boundary:
+                running = running.add(movements[index][1].rational())
+                index += 1
+            observed = running.exact_decimal()
+            difference = running.subtract(point.amount.rational()).exact_decimal()
+            if difference.coefficient == "0":
+                status = ReconciliationStatus.OK
+        yield ReconciliationResult(
+            account=point.account,
+            commodity=point.commodity,
+            as_of=point.when,
+            status=status,
+            expected=point.amount,
+            observed=observed,
+            difference=difference,
+            source_ref=point.source_ref,
         )
-        postings.extend(
-            ProjectedPosting(
-                event=SemanticKey(event.identity.value),
-                position=leg.position,
-                commodity=leg.commodity,
-                amount=leg.amount,
-                state=event.state,
-                kind=leg.kind,
-                category=leg.category,
-                when=event.when if event.effective_role == TimeRole.POSTED else None,
-                identity=SemanticKey(event.leg_id(leg).value),
-                other_dates=other,
-            )
-            for leg in event.legs
-        )
-    return tuple(postings)
-
-
-def _build_assertions(
-    config: ProjectConfig,
-    active: tuple[ObservedBalance, ...],
-) -> tuple[tuple[ProjectedAssertion, ...], set[tuple[str, str]]]:
-    accounts = config.account_map()
-    assertions: list[ProjectedAssertion] = []
-    checked: set[tuple[str, str]] = set()
-    for idx, point in enumerate(active):
-        acc = accounts[point.account]
-        checked.add((point.account, point.commodity))
-        pos_id = SemanticKey(f"{point.account}:{point.commodity}")
-        aid = f"{point.account}:{point.commodity}:{point.boundary.isoformat()}:{idx}"
-        assertions.append(
-            ProjectedAssertion(
-                identity=SemanticKey(aid),
-                account=SemanticKey(point.account),
-                scope_kind=ScopeKind.POSITIONS,
-                measurement=Measurement.UNITS,
-                when=point.boundary,
-                complete=True,
-                positions=(
-                    ProjectedPosition(
-                        identity=pos_id,
-                        account=SemanticKey(point.account),
-                        commodity=SemanticKey(point.commodity),
-                    ),
-                ),
-                balances=(
-                    ProjectedBalance(
-                        position=pos_id,
-                        commodity=SemanticKey(point.commodity),
-                        amount=point.amount,
-                    ),
-                ),
-                evaluable=True,
-                date_role=acc.date_role,
-            )
-        )
-    return tuple(assertions), checked
-
-
-def _expected_pairs(
-    config: ProjectConfig, events: tuple[Event, ...]
-) -> list[tuple[str, str]]:
-    accounts = config.account_map()
-    pairs: list[tuple[str, str]] = [(acc.key, acc.currency) for acc in config.accounts]
-    seen = set(pairs)
-    for event in events:
-        if event.state != EventState.RECOGNIZED:
-            continue
-        for leg in event.legs:
-            if leg.kind == LegKind.POSITION and leg.account is not None:
-                pair = (leg.account.value, leg.commodity.value)
-                if pair not in seen and leg.account.value in accounts:
-                    seen.add(pair)
-                    pairs.append(pair)
-    return pairs
 
 
 def reconcile_balances(
@@ -141,56 +83,41 @@ def reconcile_balances(
     balances: tuple[ObservedBalance, ...],
     as_of: date | None,
 ) -> tuple[ReconciliationResult, ...]:
-    """Reconcile every historical assertion per account/commodity; flag unverified."""
+    """Check every applicable assertion, then report unasserted holdings."""
     active = active_balance_points(config, balances, as_of)
-    assertions, checked = _build_assertions(config, active)
-    results: list[ReconciliationResult] = []
-    if assertions:
-        evidence = ModelEvidence(
-            assertions=assertions,
-            postings=_projected_postings(events),
-            required_occurrences=(),
-            supported_occurrences=(),
-        )
-        checks = model_checks(evidence, frozenset({CheckKind.MODEL}))
-        for point, check in zip(active, checks, strict=True):
-            expected = (
-                check.expected if isinstance(check.expected, ExactDecimal) else None
-            )
-            observed = (
-                check.observed if isinstance(check.observed, ExactDecimal) else None
-            )
-            diff = (
-                observed.rational().subtract(expected.rational()).exact_decimal()
-                if observed is not None and expected is not None
-                else None
-            )
-            status = (
-                ReconciliationStatus.OK
-                if check.status == CheckStatus.PASS
-                else ReconciliationStatus.FAIL
-            )
-            results.append(
-                ReconciliationResult(
-                    account=point.account,
-                    commodity=point.commodity,
-                    as_of=point.when,
-                    status=status,
-                    expected=expected,
-                    observed=observed,
-                    difference=diff,
-                    source_ref=point.source_ref,
-                )
-            )
+    accounts = config.account_map()
+    expected = dict.fromkeys((acc.key, acc.currency) for acc in config.accounts)
+    histories: dict[tuple[str, str], list[tuple[date, ExactDecimal]] | None] = {
+        (point.account, point.commodity): [] for point in active
+    }
+    for event in events:
+        if event.state != EventState.RECOGNIZED:
+            continue
+        for leg in event.legs:
+            if leg.kind != LegKind.POSITION or leg.account is None:
+                continue
+            account = accounts.get(leg.account.value)
+            if account is None:
+                continue
+            pair = account.key, leg.commodity.value
+            expected[pair] = None
+            history = histories.get(pair)
+            if history is None:
+                continue
+            if leg.position != account.position_key(leg.commodity.value) or (
+                event.effective_role != account.date_role
+            ):
+                # An undatable or unbound movement cannot safely be left out.
+                histories[pair] = None
+            else:
+                history.append((event.when, leg.amount))
 
+    results = []
+    for pair, points in groupby(active, key=lambda p: (p.account, p.commodity)):
+        results.extend(_reconcile_position(points, histories[pair]))
     results.extend(
-        ReconciliationResult(
-            account=acc_key,
-            commodity=commodity,
-            as_of=None,
-            status=ReconciliationStatus.UNVERIFIED,
-        )
-        for acc_key, commodity in _expected_pairs(config, events)
-        if (acc_key, commodity) not in checked
+        ReconciliationResult(account, commodity, None, ReconciliationStatus.UNVERIFIED)
+        for account, commodity in expected
+        if (account, commodity) not in histories
     )
     return tuple(results)

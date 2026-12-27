@@ -122,6 +122,10 @@ class AccountConfig:
         """Operating currency plus any additional brokerage cash currencies."""
         return tuple(dict.fromkeys((self.currency, *self.cash_currencies)))
 
+    def position_key(self, commodity: str) -> SemanticKey:
+        """Identify this account's position in one commodity."""
+        return SemanticKey(f"{self.key}:{commodity}")
+
 
 @dataclass(frozen=True, slots=True)
 class InstrumentAlias:

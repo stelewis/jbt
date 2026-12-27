@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from jbt.checks.results import CheckStatus, comparison
+from jbt.checks.results import CheckStatus
 from jbt.domain.quantity import total
 
 if TYPE_CHECKING:
@@ -177,7 +177,13 @@ def _closing_check(
         symbol=closing.symbol,
         opening_date=opening[0].when if evaluable else None,
         closing_date=closing.when,
-        status=comparison(closing.amount, observed),
+        status=(
+            CheckStatus.NOT_EVALUABLE
+            if diff is None
+            else CheckStatus.PASS
+            if diff.coefficient == "0"
+            else CheckStatus.FAIL
+        ),
         expected=closing.amount,
         observed=observed,
         difference=diff,

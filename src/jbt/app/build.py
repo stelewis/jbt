@@ -166,10 +166,6 @@ class BuildResult:
         )
 
 
-def _position_key(account: str, commodity: str) -> SemanticKey:
-    return SemanticKey(f"{account}:{commodity}")
-
-
 def _opening_events_and_lots(
     config: ProjectConfig,
 ) -> tuple[tuple[Event, ...], tuple[OpeningLot, ...]]:
@@ -188,7 +184,7 @@ def _opening_events_and_lots(
                 anchor = AuthoredAnchor(SemanticKey(key))
                 occurrence = Occurrence(anchor, SemanticKey("opening"))
                 eid = event_id(entity, occurrence)
-                pos_key = _position_key(account.key, commodity)
+                pos_key = account.position_key(commodity)
                 decl = decl_record_id(entity, key)
                 dates = tuple(
                     opening.when if r == account.date_role.value else None
@@ -243,7 +239,7 @@ def _opening_events_and_lots(
             anchor = AuthoredAnchor(SemanticKey(lot_key))
             occurrence = Occurrence(anchor, SemanticKey("opening"))
             eid = event_id(entity, occurrence)
-            pos_key = _position_key(account.key, lot_cfg.instrument)
+            pos_key = account.position_key(lot_cfg.instrument)
             decl = decl_record_id(entity, lot_key)
             dates = tuple(
                 lot_cfg.when if r == account.date_role.value else None
@@ -380,7 +376,7 @@ def _corporate_action_events_and_scopes(
                     per_unit=cfg.cash.per_unit,
                     total=cfg.cash.total,
                     scope=scope_id,
-                    position=_position_key(cfg.account, cfg.cash.currency),
+                    position=acc.position_key(cfg.cash.currency),
                 )
             )
         action = CorporateAction(
@@ -514,7 +510,7 @@ def _build_policies(
 
     for acc in config.accounts:
         for curr in acc.all_currencies:
-            pos_key = _position_key(acc.key, curr)
+            pos_key = acc.position_key(curr)
             decl = decl_record_id(entity, f"pos-{acc.key}-{curr}")
             positions.append(
                 Position(
@@ -542,7 +538,7 @@ def _build_policies(
         if acc.kind != AccountKind.BROKERAGE:
             continue
         for inst in config.instruments:
-            ipos = _position_key(acc.key, inst.key)
+            ipos = acc.position_key(inst.key)
             idecl = decl_record_id(entity, f"pos-{acc.key}-{inst.key}")
             positions.append(
                 Position(
@@ -639,7 +635,6 @@ def _account_policy(acc: AccountConfig) -> Policy:
     cov = acc.coverage
     return Policy(
         account=SemanticKey(acc.key),
-        declaration=SemanticKey(f"policy-{acc.key}"),
         valid_from=None,
         valid_to=None,
         opened=acc.opened,
