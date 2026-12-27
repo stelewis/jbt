@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from jbt.app.build import BuildResult, build_project, load_project
@@ -39,19 +39,12 @@ from jbt.app.documents import (
 )
 from jbt.app.guards import snapshot_expected
 from jbt.app.manifests import next_id
-from jbt.app.manual import (
-    ManualTransaction,
-    SplitItem,
-    append_manual_transaction,
-    build_manual_event,
-    parse_manual,
-    read_manual,
-)
 from jbt.app.rules import RULES_FILENAME, starter_rules
 from jbt.app.transfers import (
     TransferError,
     TransferLink,
     save_transfers,
+    validate_transfer_decisions,
     validate_transfer_pair,
 )
 from jbt.app.vault import (
@@ -68,12 +61,14 @@ from jbt.app.vault import (
     write_text_atomic,
 )
 from jbt.domain.quantity import EventState
+from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import date
     from pathlib import Path
 
+    from jbt.app.manual import SplitItem
     from jbt.model.events import Event
 
 
@@ -144,12 +139,6 @@ def fix_transaction(
     as_of: date | None = None,
 ) -> Correction:
     """Append a guarded correction targeting a resolved transaction ID."""
-    if category is None and payee is None and narration is None and not splits:
-        message = "specify at least one of --category, --payee, --narration, or --split"
-        raise ValueError(message)
-    if category is not None and splits:
-        message = "specify either --category or --split, not both"
-        raise ValueError(message)
     with project_lock(root):
         project = load_project(root)
         validate_categories(
@@ -157,11 +146,12 @@ def fix_transaction(
         )
         result = build_project(project, as_of=as_of)
         target = find_event(result, txn_id)
+        if target.kind != EventKind.TRANSACTION:
+            message = f"cannot fix a {target.kind.value} event; edit its declaration"
+            raise CorrectionError(message)
         if target.state == EventState.RETRACTED:
             message = f"cannot fix retracted transaction {target.identity.value}"
             raise CorrectionError(message)
-        if splits:
-            validate_splits(target, splits)
         expected = snapshot_expected(target)
         if expected is None:
             message = "cannot fix a transaction without an account position"
@@ -178,6 +168,9 @@ def fix_transaction(
             narration=narration,
             splits=splits,
         )
+        validate_transfer_decisions((correction,), project.transfers)
+        if splits:
+            validate_splits(target, splits, location=correction.id)
         save_corrections(root, (*existing, correction))
         return correction
 
@@ -214,27 +207,10 @@ def link_transfer(
             expected_outgoing=outgoing,
             expected_incoming=incoming,
         )
-        save_transfers(root, (*existing, link))
+        links = (*existing, link)
+        validate_transfer_decisions(project.corrections, links)
+        save_transfers(root, links)
         return link
-
-
-def add_manual_transaction(
-    root: Path,
-    item: ManualTransaction,
-) -> ManualTransaction:
-    """Validate and atomically append a manual transaction under project lock."""
-    with project_lock(root):
-        config = load_config(root)
-        existing = read_manual(root)
-        existing_ids = {entry.id for entry in parse_manual(existing)}
-        resolved_id = item.id or next_id("manual", existing_ids)
-        if resolved_id in existing_ids:
-            message = f"duplicate manual transaction id {resolved_id!r}"
-            raise ConfigError(message)
-        resolved = replace(item, id=resolved_id)
-        build_manual_event(config, resolved)
-        append_manual_transaction(root, resolved, existing=existing)
-        return resolved
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,7 +417,7 @@ def publish_build(
     root: Path,
     result: BuildResult,
     *,
-    beancount: bool | None = None,
+    beancount: bool | None,
 ) -> Path:
     """Write Parquet tables, vault projection, and optional Beancount ledger."""
     if not result.ok:

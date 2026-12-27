@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from jbt.app.build import BuildResult
     from jbt.app.config import ProjectConfig
+    from jbt.domain.ids import RecordId
     from jbt.model.booking.records import BookChange
 
 _OPTIONS = (
@@ -187,8 +188,8 @@ def _render_cost_posting(
 def _render_event(
     names: _LedgerNames,
     event: Event,
-    changes_by_posting: dict[str, list[BookChange]],
-    capitalized_postings: set[str],
+    changes_by_posting: dict[RecordId, list[BookChange]],
+    capitalized_postings: set[RecordId],
     txn_documents: tuple[str, ...],
 ) -> list[str]:
     payee = f" {_quote(event.payee)}" if event.payee else ""
@@ -204,7 +205,7 @@ def _render_event(
 
     opening_cost_commodities: set[str] = set()
     for leg in event.legs:
-        posting_id = event.leg_id(leg).value
+        posting_id = event.leg_id(leg)
         if posting_id in capitalized_postings:
             continue
         if (
@@ -364,17 +365,13 @@ def validate_beancount_file(path: Path) -> None:
 
 def render_beancount(result: BuildResult, links: tuple[ProjectedDocument, ...]) -> str:
     """Render ledger text for validation alongside the staged documents."""
-    if not result.ok:
-        message = "cannot render Beancount for a build with blocking errors"
-        raise BeancountRenderError(message)
-
     names = _LedgerNames(result.config)
     step_order = result.book.ordering.event_sequence()
-    changes_by_posting: dict[str, list[BookChange]] = defaultdict(list)
+    changes_by_posting: dict[RecordId, list[BookChange]] = defaultdict(list)
     for change in result.book.changes:
-        changes_by_posting[change.posting.value].append(change)
+        changes_by_posting[change.posting].append(change)
     capitalized_postings = {
-        fee.posting.value
+        fee.posting
         for fee in result.book.fees
         if fee.treatment == FeeTreatment.CAPITALIZED and fee.posting is not None
     }
@@ -390,7 +387,7 @@ def render_beancount(result: BuildResult, links: tuple[ProjectedDocument, ...]) 
     blocks: list[tuple[date, int, str, list[str]]] = [
         (
             event.when,
-            step_order.get(event.identity.value, 0),
+            step_order.get(event.identity, 0),
             event.identity.value,
             _render_event(
                 names,

@@ -16,7 +16,7 @@ from jbt.domain.inventory import (
     PostingRole,
     WeightKind,
 )
-from jbt.domain.quantity import LegKind, equal, negate, total
+from jbt.domain.quantity import LegKind, equal, is_positive, negate, total
 from jbt.model.booking.action_outputs import (
     assign_outputs,
     output_holdings,
@@ -28,7 +28,6 @@ from jbt.model.booking.action_terms import (
     ActionError,
     action_terms,
     eligible_slices,
-    positive,
     require,
 )
 from jbt.model.booking.records import (
@@ -212,11 +211,11 @@ class _Replay:
             plan,
             outputs,
             releases_basis=action.kind == ActionKind.RETURN_OF_CAPITAL
-            or (action.kind == ActionKind.MERGER and positive(plan.cash)),
+            or (action.kind == ActionKind.MERGER and is_positive(plan.cash)),
         )
         for output, target in zip(outputs, retained, strict=True):
             self._deliver(origin, holding, output, target)
-        if cash is not None and positive(plan.cash):
+        if cash is not None and is_positive(plan.cash):
             self._consideration(action, cash, plan, source, retained)
 
     def _deliver(
@@ -246,7 +245,8 @@ class _Replay:
         address = output.position.location.key, change.asset.identity
         current = self.updates.get(address)
         self.updates[address] = receive_holding(
-            current if current is not None and positive(current.units) else None, target
+            current if current is not None and is_positive(current.units) else None,
+            target,
         )
         if (basis := output.basis) is not None:
             require(
@@ -433,7 +433,7 @@ def apply_action(
     fractional = any(term.increment is not None for term in terms.units)
     for plan in plans:
         require(
-            not fractional or positive(plan.fraction) == positive(plan.cash),
+            not fractional or is_positive(plan.fraction) == is_positive(plan.cash),
             FindingCode.ACTION_RESIDUAL,
         )
         outputs = assign_outputs(plan, terms, positions, single=len(eligible) == 1)
@@ -449,6 +449,6 @@ def apply_action(
         )
     if terms.cash is not None:
         payment = total(plan.cash for plan in plans)
-        if positive(payment):
+        if is_positive(payment):
             replay.pay(terms.cash, payment, positions)
     return replay.finish()

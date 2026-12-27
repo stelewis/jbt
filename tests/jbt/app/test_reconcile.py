@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from jbt.app.build import run_build
+from jbt.app.build import build_project, load_project
 from jbt.app.config import (
     AccountBasis,
     AccountConfig,
@@ -18,7 +18,6 @@ from jbt.app.extract import (
     ExtractedSource,
     ObservedBalance,
     collect_observations,
-    extract_bytes,
 )
 from jbt.app.policies import extract_symbols
 from jbt.app.reconcile import ReconciliationStatus, reconcile_balances
@@ -32,7 +31,8 @@ from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.quantity import EventState, LegKind, ReviewState
 from jbt.domain.time import DATE_ROLES, TimeRole
-from jbt.extraction import ExtractionError
+from jbt.extraction import ExtractionError, extract
+from jbt.importers.ofx import importer
 from jbt.model.events import Event, EventKind, Leg
 from jbt.observations.model import (
     BrokerMatch,
@@ -245,7 +245,7 @@ def _ofx_bytes(start: str, end: str, body: str, *, bal_amt: str, bal_dt: str) ->
 
 
 def _source(ref: str, sha_char: str, payload: bytes) -> ExtractedSource:
-    ext = extract_bytes(payload, importer_name="ofx")
+    ext = extract(importer, payload)
     sec_id = ext.sections[0].ref.section_id
     entry = SourceEntry(
         reference=ref,
@@ -360,7 +360,7 @@ def test_statement_and_price_horizons_and_scoped_symbols(
     )
     config.write_text(declarations, encoding="utf-8")
     monkeypatch.setattr("jbt.app.build.extract_source", lambda *_: item)
-    assert run_build(tmp_path).as_of == date(2026, 1, 31)
+    assert build_project(load_project(tmp_path), as_of=None).as_of == date(2026, 1, 31)
 
     day = date(2026, 2, 3)
     price = Price(
@@ -382,19 +382,19 @@ def test_statement_and_price_horizons_and_scoped_symbols(
         item,
         extraction=replace(item.extraction, records=(*item.extraction.records, row)),
     )
-    result = run_build(tmp_path)
+    result = build_project(load_project(tmp_path), as_of=None)
     assert result.as_of == day
     assert result.prices[0].commodity == "fund"
     config.write_text(
         declarations + '[instruments.other]\naliases = ["EXMP"]\n', encoding="utf-8"
     )
     with pytest.raises(ExtractionError, match="symbol_scope_disagreement: jan:quote"):
-        run_build(tmp_path)
+        build_project(load_project(tmp_path), as_of=None)
     config.write_text(declarations.replace("EXMP", "USD"), encoding="utf-8")
     with pytest.raises(
         ExtractionError, match=r"symbol_scope_disagreement: jan:.*LEDGERBAL"
     ):
-        run_build(tmp_path)
+        build_project(load_project(tmp_path), as_of=None)
 
 
 def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:

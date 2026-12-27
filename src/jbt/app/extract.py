@@ -153,11 +153,14 @@ def resolve_importer(name: str) -> Importer:
     matches = [ep for ep in entry_points(group="jbt.importers") if ep.name == name]
     if not matches:
         message = f"unknown importer {name!r}"
-        raise ValueError(message)
+        raise ConfigError(message)
+    if len(matches) != 1:
+        message = f"multiple importers registered as {name!r}"
+        raise ConfigError(message)
     loaded = matches[0].load()
     if not isinstance(loaded, Importer):
         message = f"entry point {name!r} does not implement Importer"
-        raise TypeError(message)
+        raise ConfigError(message)
     return loaded
 
 
@@ -189,15 +192,10 @@ def active_balance_points(
     )
 
 
-def extract_bytes(data: bytes, *, importer_name: str) -> Extraction:
-    """Run an importer on verified bytes and return typed observations."""
-    return extract(resolve_importer(importer_name), data)
-
-
 def extract_source(vault_dir: Path, entry: SourceEntry) -> ExtractedSource:
     """Read verified bytes from vault_dir and extract with the bound importer."""
     data = read_verified_bytes(vault_dir, entry.sha256)
-    extraction = extract_bytes(data, importer_name=entry.importer)
+    extraction = extract(resolve_importer(entry.importer), data)
     unknown = entry.bindings.keys() - {s.ref.section_id for s in extraction.sections}
     if unknown:
         sections = ", ".join(sorted(unknown))
@@ -236,10 +234,6 @@ def _civil_date(
     except ValueError:
         code = "invalid_source_date"
         raise ExtractionError(code, location) from None
-
-
-def _is_midnight_time(raw: SourceTimeObservation) -> bool:
-    return raw.local is not None and is_midnight(raw.local)
 
 
 def _commodity(
@@ -309,8 +303,8 @@ def _interval_period(interval: MovementInterval, reference: str) -> Period:
     try:
         start = date.fromisoformat(interval.start.time.date)
         end = date.fromisoformat(interval.end.time.date)
-        if interval.end.time.local is not None and not _is_midnight_time(
-            interval.end.time
+        if interval.end.time.local is not None and not is_midnight(
+            interval.end.time.local
         ):
             end += timedelta(days=1)
         return Period(start, end)
@@ -449,7 +443,7 @@ def _balance_observations(
         msg = "unsupported_balance_assertion"
         raise ExtractionError(msg, location)
     when = _point_date(payload, location)
-    is_mid = _is_midnight_time(payload.time)
+    is_mid = payload.time.local is not None and is_midnight(payload.time.local)
     kind = AssertionKind(payload.kind)
     is_trade_date = meaning == "trade_date_position"
     basis = AccountBasis.TRADE_DATE if is_trade_date else AccountBasis.POSTED

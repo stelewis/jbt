@@ -15,11 +15,13 @@ from jbt.app.guards import (
 from jbt.app.manifests import records, required_str
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
-from jbt.domain.quantity import EventState, LegKind
+from jbt.domain.quantity import EventState, LegKind, is_negative
 
 if TYPE_CHECKING:
+    from datetime import date
     from pathlib import Path
 
+    from jbt.app.corrections import Correction
     from jbt.model.events import Event, Leg
     from jbt.model.resolution import Resolution
 
@@ -108,6 +110,31 @@ def save_transfers(root: Path, existing: tuple[TransferLink, ...]) -> None:
     write_json_atomic(root / TRANSFERS_FILENAME, payload)
 
 
+def validate_transfer_decisions(
+    corrections: tuple[Correction, ...], links: tuple[TransferLink, ...]
+) -> None:
+    """Each payment can have only one explicit clearing decision."""
+    classified = {
+        edit.txn_id: edit.id
+        for edit in corrections
+        if edit.category is not None or edit.splits
+    }
+    linked: set[str] = set()
+    for link in links:
+        for target in (link.outgoing_txn_id, link.incoming_txn_id):
+            if target in linked:
+                message = f"{link.id}: transaction {target} is already linked"
+                raise TransferError(message)
+            linked.add(target)
+            if target in classified:
+                message = (
+                    f"transfer {link.id} conflicts with classification "
+                    f"{classified[target]}: "
+                    "choose either transfer clearing or a category/split correction"
+                )
+                raise TransferError(message)
+
+
 def _single_position_leg(event: Event) -> Leg | None:
     positions = [leg for leg in event.legs if leg.kind == LegKind.POSITION]
     return positions[0] if len(positions) == 1 else None
@@ -127,9 +154,6 @@ def validate_transfer_pair(
         message = "cannot link a transaction to itself"
         raise TransferError(message)
     all_legs = (*out_event.legs, *in_event.legs)
-    if any(leg.transfer is not None for leg in all_legs):
-        message = "one or both transactions are already linked as a transfer"
-        raise TransferError(message)
     for leg in all_legs:
         if leg.commodity.value in cost_instruments:
             message = (
@@ -150,7 +174,7 @@ def validate_transfer_pair(
             "(outgoing negative, incoming positive)"
         )
         raise TransferError(message)
-    if not out_pos.amount.coefficient.startswith("-"):
+    if not is_negative(out_pos.amount):
         message = "first argument must be the outgoing (negative) transaction"
         raise TransferError(message)
 
@@ -175,6 +199,7 @@ def apply_transfers(
     resolution: Resolution,
     links: tuple[TransferLink, ...],
     *,
+    as_of: date | None,
     cost_instruments: frozenset[str],
 ) -> tuple[Resolution, tuple[StaleTransfer, ...]]:
     """Apply guarded, conserving transfer links to paired outgoing/incoming events."""
@@ -189,6 +214,11 @@ def apply_transfers(
     for link in links:
         out_event = by_id.get(link.outgoing_txn_id)
         in_event = by_id.get(link.incoming_txn_id)
+        if as_of is not None and (
+            (out_event is None and link.expected_outgoing.when > as_of)
+            or (in_event is None and link.expected_incoming.when > as_of)
+        ):
+            continue
         if out_event is None or in_event is None:
             stale.append(StaleTransfer(link.id, "linked transaction no longer exists"))
             continue
@@ -212,12 +242,8 @@ def apply_transfers(
         except TransferError as exc:
             stale.append(StaleTransfer(link.id, str(exc)))
             continue
-        upd_out = _mark_transfer(out_event, link.id)
-        upd_in = _mark_transfer(in_event, link.id)
-        by_id[link.outgoing_txn_id] = upd_out
-        by_id[link.incoming_txn_id] = upd_in
-        changed[upd_out.identity] = upd_out
-        changed[upd_in.identity] = upd_in
+        changed[out_event.identity] = _mark_transfer(out_event, link.id)
+        changed[in_event.identity] = _mark_transfer(in_event, link.id)
 
     if not changed:
         return resolution, tuple(stale)

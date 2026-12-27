@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.quantity import absolute, total
 from jbt.domain.time import DATE_ROLES, TimeRole
@@ -17,10 +18,11 @@ from jbt.model.events import event_dates
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
     from jbt.app.documents import ProjectedDocument
+    from jbt.domain.ids import RecordId, SemanticKey
     from jbt.model.booking.records import Disposal, Weight
     from jbt.model.events import Event, Leg
 
-    type Postings = dict[str, tuple[Event, Leg]]
+    type _Postings = dict[RecordId, tuple[Event, Leg]]
 
 _DEC_PRECISION = 38
 _DEC_SCALE = 10
@@ -134,7 +136,7 @@ def _transactions_table(result: BuildResult) -> pa.Table:
                 "payee": event.payee,
                 "narration": event.narration,
                 "description": event.description,
-                "sequence": step_order.get(event.identity.value),
+                "sequence": step_order.get(event.identity),
                 "source_record_id": (
                     event.selected_source.value
                     if event.selected_source is not None
@@ -161,60 +163,49 @@ def _transactions_table(result: BuildResult) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _index_postings(events: tuple[Event, ...]) -> Postings:
-    postings: Postings = {}
+def _index_postings(events: tuple[Event, ...]) -> _Postings:
+    postings: _Postings = {}
     for event in events:
         for leg in event.legs:
-            pid = event.leg_id(leg).value
+            pid = event.leg_id(leg)
             if pid in postings:
-                message = (
-                    f"duplicate posting {pid} in transaction {event.identity.value}"
-                )
+                message = f"duplicate posting {pid.value} "
+                f"in transaction {event.identity.value}"
                 raise ParquetRenderError(message)
             postings[pid] = event, leg
     return postings
 
 
-def _inventory_posting(postings: Postings, pid: str) -> tuple[Event, Leg]:
-    try:
-        return postings[pid]
-    except KeyError:
-        message = f"inventory change refers to missing posting {pid}"
-        raise ParquetRenderError(message) from None
-
-
 def _posting_weights(
     weights: tuple[Weight, ...],
-) -> dict[str, tuple[ExactDecimal, str]]:
-    amounts: dict[str, tuple[ExactDecimal, str]] = {}
+) -> dict[RecordId, Money[SemanticKey]]:
+    amounts: dict[RecordId, Money[SemanticKey]] = {}
     for weight in weights:
-        pid = weight.posting.value
-        currency = weight.commodity.value
+        pid = weight.posting
         amount = weight.amount
-        if pid in amounts:
-            prior, prior_currency = amounts[pid]
-            if currency != prior_currency:
+        if prior := amounts.get(pid):
+            if weight.commodity != prior.commodity:
                 message = (
-                    f"posting {pid} has mixed weight currencies "
-                    f"{prior_currency} and {currency}"
+                    f"posting {pid.value} has mixed weight currencies "
+                    f"{prior.commodity.value} and {weight.commodity.value}"
                 )
                 raise ParquetRenderError(message)
-            amount = total((prior, amount))
-        amounts[pid] = amount, currency
+            amount = total((prior.amount, amount))
+        amounts[pid] = Money(amount, weight.commodity)
     return amounts
 
 
-def _postings_table(result: BuildResult, postings: Postings) -> pa.Table:
+def _postings_table(result: BuildResult, postings: _Postings) -> pa.Table:
     entity = result.config.entity.value
     weight_by_posting = _posting_weights(result.book.weights)
     rows = []
     for pid, (event, leg) in postings.items():
-        amount, currency = weight_by_posting.get(pid, (None, None))
+        weight = weight_by_posting.get(pid)
         rows.append(
             {
                 "entity_id": entity,
                 "txn_id": event.identity.value,
-                "posting_id": pid,
+                "posting_id": pid.value,
                 "leg_key": leg.key.value,
                 "kind": leg.kind.value,
                 "role": leg.role.value,
@@ -224,8 +215,8 @@ def _postings_table(result: BuildResult, postings: Postings) -> pa.Table:
                 "commodity_id": leg.commodity.value,
                 "amount": _dec(leg.amount),
                 "amount_scale": leg.amount.scale,
-                "weight_amount": _dec(amount),
-                "weight_commodity": currency,
+                "weight_amount": _dec(weight.amount) if weight else None,
+                "weight_commodity": weight.commodity.value if weight else None,
             }
         )
     schema = pa.schema(
@@ -249,11 +240,11 @@ def _postings_table(result: BuildResult, postings: Postings) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _lots_table(result: BuildResult, postings: Postings) -> pa.Table:
+def _lots_table(result: BuildResult, postings: _Postings) -> pa.Table:
     entity = result.config.entity.value
     rows = []
     for change in result.book.changes:
-        event, leg = _inventory_posting(postings, change.posting.value)
+        event, leg = postings[change.posting]
         is_pool = isinstance(change.asset, Pool)
         lot_id = change.asset.identity.value
         rows.append(
@@ -299,11 +290,11 @@ def _lots_table(result: BuildResult, postings: Postings) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def _disposals_table(disposals: tuple[Disposal, ...], postings: Postings) -> pa.Table:
+def _disposals_table(disposals: tuple[Disposal, ...], postings: _Postings) -> pa.Table:
     rows = []
     for disposal in disposals:
         change = disposal.change
-        event, leg = _inventory_posting(postings, change.posting.value)
+        event, leg = postings[change.posting]
         is_pool = isinstance(change.asset, Pool)
         cost_total, book_gain = disposal.cost_and_gain()
         rows.append(

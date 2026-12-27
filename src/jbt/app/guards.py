@@ -28,6 +28,18 @@ class ExpectedFacts:
     commodity: str
     description: str | None
 
+    def mismatch(self, actual: ExpectedFacts | None) -> str | None:
+        """Identify changed facts without exposing private source values."""
+        if actual is None:
+            return "target has no account position"
+        if self == actual:
+            return None
+        current = actual.to_json()
+        changed = [
+            key for key, value in self.to_json().items() if current[key] != value
+        ]
+        return f"target changed ({', '.join(changed)})"
+
     def to_json(self) -> dict[str, str | None]:
         """Encode the reviewed facts without derived classifications."""
         return {

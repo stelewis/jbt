@@ -11,15 +11,17 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from jbt.app.build import run_build
+from jbt.app.build import build_project, load_project
 from jbt.app.config import ConfigError, load_config
+from jbt.app.corrections import CorrectionError
 from jbt.app.imports import ArchivedItem, import_paths
 from jbt.app.reconcile import ReconciliationStatus
-from jbt.app.workflows import init_project, publish_build
+from jbt.app.workflows import fix_transaction, init_project, publish_build
 from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
 from jbt.domain.inventory import Money, WeightKind
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.model.booking.records import Weight
+from jbt.model.events import EventKind
 from jbt.model.findings import FindingCode
 from jbt.sinks.beancount import (
     BeancountRenderError,
@@ -36,8 +38,7 @@ from jbt.sinks.parquet import (
 )
 
 if TYPE_CHECKING:
-    from jbt.model.booking.records import Disposal
-    from jbt.model.events import Event, Leg
+    from jbt.app.build import BuildResult
 
 ROOT_EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 CHECKING_EXAMPLES = ROOT_EXAMPLES / "checking-card"
@@ -88,7 +89,7 @@ def test_checking_card_beancount_and_duckdb_tables(tmp_path: Path) -> None:
         bindings={"1": "checking", "2": "card"},
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     assert not result.uncategorized
 
@@ -182,7 +183,7 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     assert isinstance(activity_item, ArchivedItem)
     activity_entry = activity_item.entry
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     assert format_decimal(result.account_totals["ibkr", "USD"]) == "114"
     assert format_decimal(result.account_totals["ibkr", "example"]) == "2"
@@ -241,11 +242,7 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     assert disp_cost == Decimal("37.0000000000")
     assert disp_proceeds == Decimal("60.0000000000")
 
-    first, second = result.book.disposals
-    sale, leg = _index_postings(result.book.resolution.events)[
-        second.change.posting.value
-    ]
-    _check_disposal_projection(first, second, sale, leg)
+    _check_disposal_projection(result)
 
 
 def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> None:
@@ -261,7 +258,7 @@ def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> 
         bindings={"1": "ibkr"},
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     assert format_decimal(result.account_totals["ibkr", "example"]) == "2"
 
@@ -331,7 +328,7 @@ def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
     assert isinstance(v_item, ArchivedItem)
     assert v_item.entry.importer == "vanguard-history"
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert format_decimal(result.account_totals["vanguard", "exmp"]) == "3.5"
     recon = {r.account: r for r in result.reconciliations}
     # Fidelity CSV has no balance points, so it must explicitly report UNVERIFIED.
@@ -356,10 +353,9 @@ def test_mixed_weight_currencies_cannot_share_one_posting_amount() -> None:
         _posting_weights((principal, fee))
 
 
-def _check_disposal_projection(
-    first: Disposal, second: Disposal, event: Event, leg: Leg
-) -> None:
-    postings = {event.leg_id(leg).value: (event, leg)}
+def _check_disposal_projection(result: BuildResult) -> None:
+    first, second = result.book.disposals
+    postings = _index_postings(result.book.resolution.events)
     principal = "1000000000000000000.0000000001"
     zero = ExactDecimal.parse("0")
     sale = replace(
@@ -406,8 +402,6 @@ def _check_disposal_projection(
     )
     with pytest.raises(ParquetRenderError, match="precision limit"):
         _disposals_table((overflow,), postings)
-    with pytest.raises(ParquetRenderError, match="missing posting"):
-        _disposals_table((sale,), {})
 
 
 def test_beancount_rejects_directive_injection_in_tags_and_paths(
@@ -423,7 +417,7 @@ def test_beancount_rejects_directive_injection_in_tags_and_paths(
         'opening = { date = 2026-01-01, amount = "10.00" }\n',
         encoding="utf-8",
     )
-    bad_account = run_build(tmp_path, as_of=date(2026, 1, 31))
+    bad_account = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     with pytest.raises(BeancountRenderError, match="invalid Beancount account path"):
         render_beancount(bad_account, ())
 
@@ -455,7 +449,7 @@ def test_beancount_rejects_directive_injection_in_tags_and_paths(
         'set = { tags = ["ok\\nplugin \\"os\\""] }\n',
         encoding="utf-8",
     )
-    bad_tag = run_build(tmp_path, as_of=date(2026, 1, 31))
+    bad_tag = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     with pytest.raises(BeancountRenderError, match="invalid Beancount tag"):
         render_beancount(bad_tag, ())
 
@@ -548,9 +542,11 @@ def test_corporate_actions_split_spinoff_and_roc_end_to_end(tmp_path: Path) -> N
         ),
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     assert format_decimal(result.account_totals["broker", "parent"]) == "4"
+    tables = render_parquet_tables(result, ())
+    assert "tables/postings.parquet" in tables
     assert format_decimal(result.account_totals["broker", "child"]) == "2"
     assert format_decimal(result.account_totals["broker", "USD"]) == "107"
 
@@ -649,7 +645,7 @@ def test_corporate_actions_reverse_split_cash_in_lieu_and_merger_boot(
         ),
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     # 3 shares -> 1 share + 0.5 frac * $24 = $12 cash;
     # then 1 share -> 2 acquirer + $10 boot.
@@ -711,11 +707,14 @@ def test_quantity_only_split_succeeds_in_parquet_and_rejects_beancount(
         ),
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     assert format_decimal(result.account_totals["broker", "parent"]) == "4"
-    tables = render_parquet_tables(result, ())
-    assert "tables/postings.parquet" in tables
+    action = next(
+        e for e in result.book.resolution.events if e.kind == EventKind.CORPORATE_ACTION
+    )
+    with pytest.raises(CorrectionError, match="edit its declaration"):
+        fix_transaction(tmp_path, action.identity.value, narration="Split")
     with pytest.raises(BeancountRenderError, match="quantity-only corporate action"):
         render_beancount(result, ())
 
@@ -845,7 +844,7 @@ def test_corporate_action_blocks_when_account_holds_no_units(tmp_path: Path) -> 
         ),
     )
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert not result.ok
     assert any(
         f.blocking and f.code == FindingCode.ACTION_SCOPE

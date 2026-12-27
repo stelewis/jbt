@@ -346,14 +346,14 @@ def cmd_build(
     as_json: bool,
 ) -> None:
     """Rebuild financial records, reconcile balances, and publish outputs."""
-    from jbt.app.build import run_build  # noqa: PLC0415
+    from jbt.app.build import build_project, load_project  # noqa: PLC0415
     from jbt.app.formatters import build_json, format_build_summary  # noqa: PLC0415
     from jbt.app.vault import project_lock  # noqa: PLC0415
     from jbt.app.workflows import BuildBlockedError, publish_build  # noqa: PLC0415
 
     try:
         with project_lock(root):
-            result = run_build(root, as_of=as_of)
+            result = build_project(load_project(root), as_of=as_of)
             publish_build(root, result, beancount=True if beancount else None)
     except BuildBlockedError as exc:
         if beancount:
@@ -385,11 +385,11 @@ def cmd_review(
     as_json: bool,
 ) -> None:
     """List uncategorized, blocked, and stale items."""
-    from jbt.app.build import run_build  # noqa: PLC0415
+    from jbt.app.build import build_project, load_project  # noqa: PLC0415
     from jbt.app.formatters import format_review, review_json  # noqa: PLC0415
 
     try:
-        result = run_build(root, as_of=as_of)
+        result = build_project(load_project(root), as_of=as_of)
     except (OSError, ValueError) as exc:
         _fail(exc)
     if as_json:
@@ -531,14 +531,12 @@ def cmd_add(  # noqa: PLR0913, PLR0917
 ) -> None:
     """Add a manual transaction to manual.toml."""
     from jbt.app.config import parse_decimal  # noqa: PLC0415
-    from jbt.app.manual import ManualTransaction  # noqa: PLC0415
-    from jbt.app.workflows import add_manual_transaction  # noqa: PLC0415
+    from jbt.app.manual import ManualTransaction, add_manual_transaction  # noqa: PLC0415
 
     try:
-        item = add_manual_transaction(
+        added_id = add_manual_transaction(
             root,
             ManualTransaction(
-                id=txn_id or "",
                 when=when,
                 account=account,
                 amount=parse_decimal(amount, location="amount"),
@@ -548,10 +546,11 @@ def cmd_add(  # noqa: PLR0913, PLR0917
                 narration=narration,
                 splits=_parse_split_args(split_args),
             ),
+            txn_id=txn_id,
         )
     except (OSError, ValueError) as exc:
         _fail(exc)
-    click.echo(f"Added manual transaction {item.id} to manual.toml")
+    click.echo(f"Added manual transaction {added_id} to manual.toml")
 
 
 def _parse_period_arg(raw: str | None) -> DocumentPeriod | None:
@@ -745,11 +744,11 @@ def cmd_show(
     as_of: date | None,
 ) -> None:
     """Inspect a transaction's source facts, rules, corrections, and lot slices."""
-    from jbt.app.build import run_build  # noqa: PLC0415
+    from jbt.app.build import build_project, load_project  # noqa: PLC0415
     from jbt.app.formatters import format_show  # noqa: PLC0415
 
     try:
-        result = run_build(root, as_of=as_of)
+        result = build_project(load_project(root), as_of=as_of)
         output = format_show(result, txn_id)
     except (OSError, ValueError) as exc:
         _fail(exc)

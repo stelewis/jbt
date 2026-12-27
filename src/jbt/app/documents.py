@@ -337,21 +337,6 @@ def save_documents(root: Path, entries: Sequence[DocumentEntry]) -> None:
     write_json_atomic(root / DOCUMENTS_FILENAME, payload)
 
 
-def _guard_mismatches(expected: ExpectedFacts, actual: ExpectedFacts) -> list[str]:
-    pairs = (
-        ("date", expected.when.isoformat(), actual.when.isoformat()),
-        ("account", expected.account, actual.account),
-        ("amount", expected.amount, actual.amount),
-        ("commodity", expected.commodity, actual.commodity),
-        ("description", expected.description, actual.description),
-    )
-    return [
-        f"{name}: expected {exp_val!r}, got {act_val!r}"
-        for name, exp_val, act_val in pairs
-        if exp_val != act_val
-    ]
-
-
 def _check_transaction_target(
     doc_id: str,
     target: TransactionTarget,
@@ -377,12 +362,8 @@ def _check_transaction_target(
         actual = snapshot_document_expected(event)
     except DocumentError as exc:
         return StaleDocument(doc_id=doc_id, target=target.txn_id, reason=str(exc))
-    if diffs := _guard_mismatches(target.expected, actual):
-        return StaleDocument(
-            doc_id=doc_id,
-            target=target.txn_id,
-            reason="target changed (" + "; ".join(diffs) + ")",
-        )
+    if reason := target.expected.mismatch(actual):
+        return StaleDocument(doc_id=doc_id, target=target.txn_id, reason=reason)
     return None
 
 

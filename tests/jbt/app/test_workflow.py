@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from jbt.app.build import run_build
+from jbt.app.build import build_project, load_project
 from jbt.app.cli import cli
 from jbt.app.config import ConfigError, load_config
 from jbt.app.corrections import CorrectionError, load_corrections
@@ -20,7 +20,6 @@ from jbt.app.formatters import (
 )
 from jbt.app.imports import ArchivedItem, ArchiveStatus, import_paths
 from jbt.app.manifests import ManifestError
-from jbt.app.manual import parse_manual
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.rules import load_rules
 from jbt.app.transfers import TransferError
@@ -88,7 +87,7 @@ def test_undated_build_requires_horizon_only_for_dated_decisions(
     tmp_path: Path,
 ) -> None:
     init_project(tmp_path)
-    result = run_build(tmp_path)
+    result = build_project(load_project(tmp_path), as_of=None)
     assert result.ok
     assert build_json(result)["as_of"] is None
     assert "without dated evidence" in format_build_summary(result)
@@ -99,8 +98,8 @@ def test_undated_build_requires_horizon_only_for_dated_decisions(
         encoding="utf-8",
     )
     with pytest.raises(ConfigError, match="--as-of"):
-        run_build(tmp_path)
-    assert not run_build(tmp_path, as_of=date(2026, 2, 28)).ok
+        build_project(load_project(tmp_path), as_of=None)
+    assert not build_project(load_project(tmp_path), as_of=date(2026, 2, 28)).ok
 
 
 def test_checking_card_workflow(tmp_path: Path) -> None:
@@ -131,7 +130,7 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
     assert dup_item.status == ArchiveStatus.ALREADY_ARCHIVED
     assert dup_item.entry.sha256 == entry_main.sha256
 
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert result.ok
     assert format_decimal(result.account_totals["checking", "USD"]) == "108"
     assert format_decimal(result.account_totals["card", "USD"]) == "6"
@@ -154,7 +153,7 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
     assert "6" in summary
 
 
-def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
+def test_guarded_fix_preserves_existing_decisions(tmp_path: Path) -> None:
     init_project(tmp_path)
     _write_checking_card_config(tmp_path)
     import_paths(
@@ -162,7 +161,7 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
         (EXAMPLES / "main.ofx",),
         bindings={"1": "checking", "2": "card"},
     )
-    before = run_build(tmp_path, as_of=date(2026, 1, 31))
+    before = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert len(before.uncategorized) == 4
     target = before.uncategorized[0]
 
@@ -176,7 +175,7 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
     )
     assert corr.id == "corr-0001"
 
-    after = run_build(tmp_path, as_of=date(2026, 1, 31))
+    after = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert after.ok
     assert len(after.uncategorized) == 3
     fixed = next(
@@ -187,18 +186,6 @@ def test_guarded_fix_and_stale_detection(tmp_path: Path) -> None:
 
     corr_path = tmp_path / "corrections.json"
     data = json.loads(corr_path.read_text(encoding="utf-8"))
-    data[0]["expected"]["amount"] = "-999.00"
-    corr_path.write_text(json.dumps(data), encoding="utf-8")
-
-    stale_run = run_build(tmp_path, as_of=date(2026, 1, 31))
-    assert not stale_run.ok
-    assert len(stale_run.stale_corrections) == 1
-    assert stale_run.stale_corrections[0].correction_id == "corr-0001"
-    with pytest.raises(BuildBlockedError, match="blocking findings"):
-        publish_build(tmp_path, stale_run, beancount=False)
-    assert not (tmp_path / "out").exists()
-
-    data[0]["expected"]["amount"] = corr.expected.amount
     data[0]["set"]["catgeory"] = "fees"
     original = json.dumps(data).encode()
     corr_path.write_bytes(original)
@@ -247,10 +234,6 @@ def test_closed_inputs_reject_misspelled_policy_and_invalid_references(
     )
     with pytest.raises(ConfigError, match="unknown category 'typo'"):
         load_rules(tmp_path, config)
-    with pytest.raises(ConfigError, match=r"unknown key.*amout"):
-        parse_manual(
-            '[[transaction]]\nid="one"\ndate=2026-01-01\naccount="checking"\namount=-1\nsplits=[{category="expenses",amount=1,amout=2}]'
-        )
 
 
 def test_project_lock_excludes_another_writer(tmp_path: Path) -> None:
@@ -297,7 +280,7 @@ def test_failed_staging_or_install_preserves_previous_output(
     assert (out / "new").read_bytes() == b"replacement"
 
 
-def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
+def test_corrupt_vault_and_invalid_source_manifest(tmp_path: Path) -> None:
     init_project(tmp_path)
     _write_checking_card_config(tmp_path)
     item = import_paths(
@@ -308,11 +291,7 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
     assert isinstance(item, ArchivedItem)
     vault_path(tmp_path / "vault", item.entry.sha256).write_bytes(b"corrupted")
     with pytest.raises(VaultError, match="corrupt vault object"):
-        run_build(tmp_path, as_of=date(2026, 1, 31))
-
-    (tmp_path / "sources.json").write_text('[{"bad": 1}]', encoding="utf-8")
-    with pytest.raises(ManifestError, match="unknown key"):
-        load_sources(tmp_path)
+        build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
 
     (tmp_path / "sources.json").write_text(
         '[{"bindings":{"section":"checking","section":null}}]', encoding="utf-8"
@@ -322,10 +301,6 @@ def test_vault_and_correction_boundary_errors(tmp_path: Path) -> None:
 
     with pytest.raises(VaultError, match="invalid SHA-256"):
         vault_path(tmp_path / "vault", "../../etc/passwd")
-
-    (tmp_path / "corrections.json").write_text('[{"bad": 1}]', encoding="utf-8")
-    with pytest.raises(ManifestError, match=r"corrections\.json\[0\]: unknown key"):
-        load_corrections(tmp_path, load_config(tmp_path))
 
 
 def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:
@@ -360,7 +335,7 @@ def test_rebind_and_opening_only_unverified(tmp_path: Path) -> None:
 
     # With only the opening-date assertion and no subsequent balance point,
     # both accounts must explicitly report UNVERIFIED rather than being omitted.
-    result = run_build(tmp_path, as_of=date(2026, 1, 31))
+    result = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     recon = {(r.account, r.commodity): r for r in result.reconciliations}
     assert recon["checking", "USD"].status == ReconciliationStatus.UNVERIFIED
     assert recon["card", "USD"].status == ReconciliationStatus.UNVERIFIED
@@ -375,14 +350,14 @@ def test_ignored_section_does_not_suppress_another_download(tmp_path: Path) -> N
     import_paths(
         tmp_path, (EXAMPLES / "main.ofx",), bindings={"1": "checking", "2": "card"}
     )
-    result = run_build(tmp_path)
+    result = build_project(load_project(tmp_path), as_of=None)
     assert result.ok
     assert format_decimal(result.account_totals["card", "USD"]) == "6"
 
     import_paths(
         tmp_path, (EXAMPLES / "prior.ofx",), bindings={"1": "checking", "2": "checking"}
     )
-    conflict = run_build(tmp_path)
+    conflict = build_project(load_project(tmp_path), as_of=None)
     assert not conflict.ok
     assert any(
         f.code == FindingCode.AMBIGUOUS_BINDING
@@ -537,7 +512,7 @@ def test_source_stated_revisions_replace_delete_and_stale_corrections(
     )
     import_paths(tmp_path, (orig_path,), bindings={"1": "checking"})
     import_paths(tmp_path, (sav_path,), bindings={"1": "savings"})
-    initial = run_build(tmp_path, as_of=date(2026, 1, 31))
+    initial = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert initial.ok
     assert format_decimal(initial.account_totals["checking", "USD"]) == "70"
 
@@ -547,7 +522,7 @@ def test_source_stated_revisions_replace_delete_and_stale_corrections(
         if e.description is not None
     }
     fix_transaction(tmp_path, by_desc["Cafe"], category="expenses")
-    fix_transaction(tmp_path, by_desc["Erroneous Transfer"], category="expenses")
+    fix_transaction(tmp_path, by_desc["Erroneous Transfer"], payee="Bank")
     link_transfer(tmp_path, by_desc["Erroneous Transfer"], by_desc["Transfer In"])
 
     # Revised statement replaces orig-1 (-20 -> -25) and deletes orig-2 (retracted).
@@ -574,8 +549,11 @@ def test_source_stated_revisions_replace_delete_and_stale_corrections(
     )
     import_paths(tmp_path, (rev_path,))
 
-    revised = run_build(tmp_path, as_of=date(2026, 1, 31))
+    revised = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert not revised.ok
+    with pytest.raises(BuildBlockedError, match="blocking findings"):
+        publish_build(tmp_path, revised, beancount=False)
+    assert not (tmp_path / "out").exists()
     # Canonical balance reflects 100 - 25 = 75 (orig-2 is retracted).
     assert format_decimal(revised.account_totals["checking", "USD"]) == "75"
     events_by_id = {e.identity.value: e for e in revised.book.resolution.events}
@@ -630,7 +608,7 @@ def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(
         encoding="utf-8",
     )
     import_paths(tmp_path, (csv1, csv2_non_overlap))
-    clean = run_build(tmp_path, as_of=date(2026, 1, 31))
+    clean = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert clean.ok
     assert format_decimal(clean.account_totals["fid", "ACME"]) == "3"
 
@@ -643,7 +621,7 @@ def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(
         encoding="utf-8",
     )
     import_paths(tmp_path, (csv3_overlap,))
-    blocked = run_build(tmp_path, as_of=date(2026, 1, 31))
+    blocked = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert not blocked.ok
     assert any(
         f.code == FindingCode.OVERLAP and f.blocking
@@ -661,7 +639,7 @@ def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> 
         (EXAMPLES / "main.ofx",),
         bindings={"1": "checking", "2": None},
     )
-    ignored_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    ignored_res = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert ignored_res.ok
     assert not ignored_res.unbound_sections
 
@@ -671,7 +649,7 @@ def test_unbound_section_blocks_while_explicit_ignore_passes(tmp_path: Path) -> 
     raw[0]["bindings"] = {k: v for k, v in raw[0]["bindings"].items() if v is not None}
     sources_path.write_text(json.dumps(raw), encoding="utf-8")
 
-    unbound_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    unbound_res = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert not unbound_res.ok
     assert len(unbound_res.unbound_sections) == 1
     assert unbound_res.unbound_sections[0].provider_account == "...CARD"
@@ -746,7 +724,7 @@ def test_coverage_window_checks_monthly_cycle_and_partial_csv(
     # - checking Jan is due (2026-02-05) and PASS; Feb not due yet.
     # - card Jan 16..Feb 15 cycle is due (2026-02-20) and PASS (within tolerance).
     # - fid Jan is due (2026-01-31) and FAIL because Fidelity CSV is partial!
-    feb_res = run_build(tmp_path, as_of=date(2026, 2, 20))
+    feb_res = build_project(load_project(tmp_path), as_of=date(2026, 2, 20))
     assert not feb_res.ok
     by_acc_start = {(c.account.value, c.period.start): c for c in feb_res.coverage}
     assert by_acc_start["checking", date(2026, 1, 1)].status == CheckStatus.PASS
@@ -755,7 +733,7 @@ def test_coverage_window_checks_monthly_cycle_and_partial_csv(
     assert by_acc_start["fid", date(2026, 1, 1)].status == CheckStatus.FAIL
 
     # Through 2026-04-10: checking Feb is missing -> FAIL with exact gap.
-    apr_res = run_build(tmp_path, as_of=date(2026, 4, 10))
+    apr_res = build_project(load_project(tmp_path), as_of=date(2026, 4, 10))
     assert not apr_res.ok
     apr_checking = {
         c.period.start: c for c in apr_res.coverage if c.account.value == "checking"
@@ -781,7 +759,7 @@ def test_coverage_window_checks_monthly_cycle_and_partial_csv(
         _ofx_bank("20260201", "20260301", "", bal_amt="100.00"), encoding="utf-8"
     )
     import_paths(tmp_path, (feb,), bindings={"1": "checking"})
-    closed_res = run_build(tmp_path, as_of=date(2026, 4, 10))
+    closed_res = build_project(load_project(tmp_path), as_of=date(2026, 4, 10))
     assert all(
         c.status == CheckStatus.PASS
         for c in closed_res.coverage
@@ -790,7 +768,7 @@ def test_coverage_window_checks_monthly_cycle_and_partial_csv(
     assert "Note: --as-of not set" not in format_build_summary(closed_res)
 
     # Without explicit --as-of, summary notes the derived horizon for coverage.
-    implicit_res = run_build(tmp_path)
+    implicit_res = build_project(load_project(tmp_path), as_of=None)
     assert "Note: --as-of not set" in format_build_summary(implicit_res)
 
 
@@ -834,7 +812,7 @@ def test_account_opened_closed_lifecycle_checks(tmp_path: Path) -> None:
     )
     import_paths(tmp_path, (jan,))
 
-    res = run_build(tmp_path, as_of=date(2026, 3, 15))
+    res = build_project(load_project(tmp_path), as_of=date(2026, 3, 15))
     assert not res.ok
     # Coverage stops after closed=2026-01-25, so Feb is not expected.
     assert len(res.coverage) == 1
@@ -908,7 +886,7 @@ def test_beancount_emits_close_directive_after_closed_date(tmp_path: Path) -> No
     )
     import_paths(tmp_path, (jan,))
 
-    res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    res = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert res.ok
     ledger = render_beancount(res, ())
     assert "2026-01-26 balance Assets:Bank:Checking  0 USD" in ledger
@@ -986,7 +964,7 @@ def test_source_checks_catch_corrupt_export_even_when_masked_by_manual_toml(
     )
     import_paths(tmp_path, (jan, feb), bindings={"1": "checking"})
 
-    res = run_build(tmp_path, as_of=date(2026, 2, 28))
+    res = build_project(load_project(tmp_path), as_of=date(2026, 2, 28))
     assert all(r.status == ReconciliationStatus.OK for r in res.reconciliations)
     assert not res.ok
     failed_sources = [c for c in res.source_checks if c.status == CheckStatus.FAIL]

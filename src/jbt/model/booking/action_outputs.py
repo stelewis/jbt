@@ -5,14 +5,13 @@ from typing import TYPE_CHECKING
 
 from jbt.domain.identity import successor_lot_id
 from jbt.domain.inventory import ZERO
-from jbt.domain.quantity import equal, exceeds, negate, total
+from jbt.domain.quantity import equal, exceeds, is_positive, negate, total
 from jbt.model.booking.action_terms import (
     ActionError,
     assigned_basis,
     cash_amounts,
     delivered_units,
     destination,
-    positive,
     require,
 )
 from jbt.model.booking.records import opposite_holding, slice_holding
@@ -83,7 +82,7 @@ def _retained_split(
     fraction: ExactDecimal,
     booking: BookingPolicy,
 ) -> Holding:
-    if not positive(fraction):
+    if not is_positive(fraction):
         return holding
     _, retained = slice_holding(
         replace(holding, units=total((delivered, fraction))), fraction, booking.rounding
@@ -133,14 +132,14 @@ def assign_outputs(
             amount = assigned_basis(assigned, principal, delivered, single=single)
         elif terms.basis or len(plan.delivered) != 1:
             raise ActionError(FindingCode.ACTION_BASIS)
-        elif positive(fraction) and holding is not None:
+        elif is_positive(fraction) and holding is not None:
             if (booking := item.position.booking) is None:
                 raise ActionError(FindingCode.ACTION_BASIS)
             amount = (
                 _retained_split(
                     holding, delivered, fraction, booking
                 ).components.principal
-                if positive(delivered)
+                if is_positive(delivered)
                 else ZERO
             )
         else:
@@ -184,13 +183,13 @@ def _branch_shares(
     retained = []
     prior = ZERO
     for output in outputs:
-        if not positive(output.units):
+        if not is_positive(output.units):
             retained.append(None)
             continue
         amount = output.principal
         if output.effect is None or amount is None or principal is None:
             raise ActionError(FindingCode.ACTION_BASIS)
-        if positive(principal):
+        if is_positive(principal):
             consumed, _ = slice_holding(
                 replace(holding, units=principal),
                 amount,
@@ -230,7 +229,9 @@ def output_holdings(
         kept = total(o.principal for o in outputs if o.principal is not None)
         require(
             not exceeds(kept, principal)
-            and (releases_basis or positive(plan.fraction) or equal(principal, kept)),
+            and (
+                releases_basis or is_positive(plan.fraction) or equal(principal, kept)
+            ),
             FindingCode.ACTION_RESIDUAL,
         )
     elif branched:
@@ -241,7 +242,7 @@ def output_holdings(
         _with_output(
             _retained_split(holding, output.units, plan.fraction, booking), output
         )
-        if positive(output.units)
+        if is_positive(output.units)
         else None
         for output in outputs
     )

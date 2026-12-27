@@ -12,7 +12,7 @@ from jbt.app.config import (
     ProjectConfig,
     load_config,
 )
-from jbt.app.extract import extract_bytes, resolve_importer
+from jbt.app.extract import resolve_importer
 from jbt.app.vault import (
     SourceEntry,
     VaultError,
@@ -28,7 +28,7 @@ from jbt.app.vault import (
     store_bytes,
 )
 from jbt.domain.time import is_midnight
-from jbt.extraction import ExtractionError
+from jbt.extraction import ExtractionError, extract
 from jbt.observations.model import (
     BalanceAssertion,
     MovementInterval,
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
+    from jbt.extraction import Importer
     from jbt.observations.model import Extraction, Section
 
 
@@ -381,33 +382,42 @@ def _discover_import_candidates(
     return tuple(candidates)
 
 
-def _read_candidate_bytes(
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    importer: str
+    adapter: Importer
+    data: bytes
+
+
+def _read_candidate(
     source_path: Path,
     *,
     importer: str | None,
     explicit: bool,
-) -> tuple[str, bytes] | SkippedItem | ImportErrorItem:
+) -> _Candidate | SkippedItem | ImportErrorItem:
     with source_path.open("rb") as handle:
-        head = handle.read(2048)
-    resolved_importer = importer or detect_importer(source_path, head)
-    if resolved_importer is None:
-        if explicit:
-            message = (
-                f"could not auto-detect importer for {source_path.name}; "
-                "pass --importer (ofx, ibkr-flex, fidelity-history, vanguard-history)"
-            )
-            raise VaultError(message)
-        return SkippedItem(path=source_path, reason="unrecognized format", notes=())
-    max_bytes = resolve_importer(resolved_importer).maximum_bytes
-    if source_path.stat().st_size > max_bytes:
+        if importer is None:
+            importer = detect_importer(source_path, handle.read(2048))
+            handle.seek(0)
+        if importer is None:
+            if explicit:
+                message = (
+                    f"could not auto-detect importer for {source_path.name}; "
+                    "select a format with --importer"
+                )
+                raise VaultError(message)
+            return SkippedItem(path=source_path, reason="unrecognized format", notes=())
+        adapter = resolve_importer(importer)
+        max_bytes = adapter.maximum_bytes
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
         message = (
-            f"{source_path.name} exceeds {resolved_importer} maximum size "
-            f"({max_bytes} bytes)"
+            f"{source_path.name} exceeds {importer} maximum size ({max_bytes} bytes)"
         )
         if explicit:
             raise VaultError(message)
         return ImportErrorItem(path=source_path, reason=message)
-    return resolved_importer, source_path.read_bytes()
+    return _Candidate(importer, adapter, data)
 
 
 def _clean_if_requested(
@@ -436,7 +446,7 @@ def _process_existing_candidate(
     entries: list[SourceEntry],
     idx: int,
     source_path: Path,
-    data: bytes,
+    candidate: _Candidate,
 ) -> ImportItem:
     existing = entries[idx]
     digest = existing.sha256
@@ -453,7 +463,12 @@ def _process_existing_candidate(
         )
 
     active_importer = existing.importer
-    extracted = extract_bytes(data, importer_name=active_importer)
+    adapter = (
+        candidate.adapter
+        if candidate.importer == active_importer
+        else resolve_importer(active_importer)
+    )
+    extracted = extract(adapter, candidate.data)
     bound = _bind_sections(
         extracted,
         ctx,
@@ -495,24 +510,20 @@ def _process_candidate(
     *,
     explicit: bool,
 ) -> ImportItem:
-    loaded = _read_candidate_bytes(
-        source_path, importer=ctx.importer, explicit=explicit
-    )
-    if not isinstance(loaded, tuple):
+    loaded = _read_candidate(source_path, importer=ctx.importer, explicit=explicit)
+    if not isinstance(loaded, _Candidate):
         return loaded
-    resolved_importer, data = loaded
-
-    digest = sha256_bytes(data)
+    digest = sha256_bytes(loaded.data)
     for idx, existing in enumerate(entries):
         if existing.sha256 == digest:
-            return _process_existing_candidate(ctx, entries, idx, source_path, data)
+            return _process_existing_candidate(ctx, entries, idx, source_path, loaded)
 
     existing_refs = {e.reference: e.sha256 for e in entries}
-    extracted = extract_bytes(data, importer_name=resolved_importer)
+    extracted = extract(loaded.adapter, loaded.data)
     bound = _bind_sections(
         extracted,
         ctx,
-        remembered=remembered_bindings(tuple(entries), importer=resolved_importer),
+        remembered=remembered_bindings(tuple(entries), importer=loaded.importer),
         existing_bindings=None,
     )
     if bound.skipped:
@@ -534,7 +545,7 @@ def _process_candidate(
     resolved_ref = _derive_reference(
         extracted,
         bindings=bound.bindings,
-        importer=resolved_importer,
+        importer=loaded.importer,
         sha256=digest,
         existing_refs=existing_refs,
     )
@@ -542,13 +553,13 @@ def _process_candidate(
         reference=resolved_ref,
         sha256=digest,
         original_name=source_path.name,
-        importer=resolved_importer,
+        importer=loaded.importer,
         imported_at=now_utc_iso(),
         bindings=bound.bindings,
         section_hints=bound.section_hints,
     )
     if not ctx.dry_run:
-        store_bytes(ctx.config.vault_dir, data)
+        store_bytes(ctx.config.vault_dir, loaded.data)
         entries.append(entry)
         save_sources(ctx.root, tuple(entries))
     cleaned = _clean_if_requested(

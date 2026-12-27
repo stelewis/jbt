@@ -41,7 +41,12 @@ from jbt.app.reconcile import (
     reconcile_balances,
 )
 from jbt.app.rules import load_rules
-from jbt.app.transfers import StaleTransfer, apply_transfers, load_transfers
+from jbt.app.transfers import (
+    StaleTransfer,
+    apply_transfers,
+    load_transfers,
+    validate_transfer_decisions,
+)
 from jbt.app.vault import SourceEntry, load_sources
 from jbt.checks.coverage import (
     Claim,
@@ -253,20 +258,18 @@ class ProjectInputs:
 def load_project(root: Path) -> ProjectInputs:
     """Read the declarations and complete manifests once per operation."""
     config = load_config(root)
+    corrections = load_corrections(root, config)
+    transfers = load_transfers(root)
+    validate_transfer_decisions(corrections, transfers)
     return ProjectInputs(
         config=config,
         rules=load_rules(root, config),
         sources=load_sources(root),
         documents=load_documents(root),
-        corrections=load_corrections(root, config),
-        transfers=load_transfers(root),
+        corrections=corrections,
+        transfers=transfers,
         manual=manual_events(config, root),
     )
-
-
-def run_build(root: Path, *, as_of: date | None = None) -> BuildResult:
-    """Execute the deterministic rebuild from TOML config and vault."""
-    return build_project(load_project(root), as_of=as_of)
 
 
 def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
@@ -317,9 +320,12 @@ def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
 
     merged = merge(inputs)
     enriched = enrich(inputs, merged)
-    corrected, stale = apply_corrections(enriched, project.corrections)
+    corrected, stale = apply_corrections(enriched, project.corrections, as_of=as_of)
     transferred, stale_transfers = apply_transfers(
-        corrected, project.transfers, cost_instruments=config.cost_instruments()
+        corrected,
+        project.transfers,
+        as_of=as_of,
+        cost_instruments=config.cost_instruments(),
     )
     booked = book(book_inputs, transferred)
 

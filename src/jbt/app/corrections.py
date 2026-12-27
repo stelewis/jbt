@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from jbt.app.config import ConfigError, decl_record_id, parse_decimal
+from jbt.app.config import decl_record_id
 from jbt.app.guards import (
     ExpectedFacts,
     parse_expected,
@@ -13,14 +13,15 @@ from jbt.app.guards import (
     transaction_id,
 )
 from jbt.app.manifests import optional_str, record, records, required_str
-from jbt.app.manual import SplitItem
+from jbt.app.manual import SplitItem, parse_splits
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
 from jbt.domain.numbers import format_decimal
-from jbt.domain.quantity import EventState, LegKind, total
+from jbt.domain.quantity import EventState, LegKind, equal, total
 
 if TYPE_CHECKING:
     from collections.abc import Container
+    from datetime import date
     from pathlib import Path
 
     from jbt.app.config import ProjectConfig
@@ -91,23 +92,6 @@ def validate_categories(
             raise CorrectionError(message)
 
 
-def _parse_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
-    if not isinstance(raw, list) or not raw:
-        message = f"{location}: expected non-empty list"
-        raise CorrectionError(message)
-    items: list[SplitItem] = []
-    for idx, item in enumerate(raw):
-        sloc = f"{location}[{idx}]"
-        entry = record(item, {"category", "amount"}, sloc)
-        cat = required_str(entry, "category", sloc)
-        try:
-            amt = parse_decimal(entry.get("amount"), location=f"{sloc}.amount")
-        except ConfigError as exc:
-            raise CorrectionError(str(exc)) from None
-        items.append(SplitItem(category=cat, amount=amt))
-    return tuple(items)
-
-
 def load_corrections(root: Path, config: ProjectConfig) -> tuple[Correction, ...]:
     """Load append-only corrections from corrections.json if present."""
     items: list[Correction] = []
@@ -127,7 +111,7 @@ def load_corrections(root: Path, config: ProjectConfig) -> tuple[Correction, ...
             raise CorrectionError(message)
         category = optional_str(edits, "category", f"{loc}.set")
         splits = (
-            _parse_splits(edits["splits"], f"{loc}.set.splits")
+            parse_splits(edits["splits"], f"{loc}.set.splits")
             if "splits" in edits
             else ()
         )
@@ -190,7 +174,7 @@ def validate_splits(
     event: Event,
     splits: tuple[SplitItem, ...],
     *,
-    location: str = "splits",
+    location: str,
 ) -> Leg:
     """Validate that splits conserve the event's single boundary leg."""
     boundary_legs = [leg for leg in event.legs if leg.kind == LegKind.BOUNDARY]
@@ -199,8 +183,7 @@ def validate_splits(
         raise CorrectionError(message)
     target_leg = boundary_legs[0]
     split_sum = total(sp.amount for sp in splits)
-    diff = split_sum.rational().subtract(target_leg.amount.rational()).exact_decimal()
-    if diff.coefficient != "0":
+    if not equal(split_sum, target_leg.amount):
         message = (
             f"{location}: splits sum to {format_decimal(split_sum)} but boundary leg "
             f"is {format_decimal(target_leg.amount)}"
@@ -256,7 +239,7 @@ def _apply_to_event(event: Event, correction: Correction) -> Event:
 
 
 def apply_corrections(
-    resolution: Resolution, corrections: tuple[Correction, ...]
+    resolution: Resolution, corrections: tuple[Correction, ...], *, as_of: date | None
 ) -> tuple[Resolution, tuple[StaleCorrection, ...]]:
     """Apply guarded corrections in order, flagging missing or changed targets."""
     if not corrections:
@@ -269,6 +252,8 @@ def apply_corrections(
     for correction in corrections:
         event = by_id.get(correction.txn_id)
         if event is None:
+            if as_of is not None and correction.expected.when > as_of:
+                continue
             stale.append(
                 StaleCorrection(
                     correction.id,
@@ -286,15 +271,8 @@ def apply_corrections(
                 )
             )
             continue
-        actual = snapshot_expected(event)
-        if actual != correction.expected:
-            stale.append(
-                StaleCorrection(
-                    correction.id,
-                    correction.txn_id,
-                    f"target changed: expected {correction.expected}, got {actual}",
-                )
-            )
+        if reason := correction.expected.mismatch(snapshot_expected(event)):
+            stale.append(StaleCorrection(correction.id, correction.txn_id, reason))
             continue
         try:
             updated = _apply_to_event(event, correction)

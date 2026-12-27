@@ -7,7 +7,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from jbt.app.build import run_build
+from jbt.app.build import build_project, load_project
 from jbt.app.documents import (
     DocumentKind,
     DocumentPeriod,
@@ -70,7 +70,7 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
         (EXAMPLES / "main.ofx",),
         bindings={"1": "checking", "2": "card"},
     )
-    pre = run_build(tmp_path, as_of=date(2026, 1, 31))
+    pre = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     (txn,) = (e for e in pre.book.resolution.events if e.when == date(2026, 1, 3))
 
     # Transaction receipt (auto-dated/slugged + --clean), multi-account PDF, collision,
@@ -128,12 +128,12 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
     )
 
     # Historical build excludes the April tax doc without false stale errors.
-    jan_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    jan_res = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert jan_res.ok
     assert len(jan_res.documents) == 3
 
     # Full build projects sources + all documents, validates Beancount & Parquet.
-    full_res = run_build(tmp_path, as_of=date(2026, 4, 30))
+    full_res = build_project(load_project(tmp_path), as_of=date(2026, 4, 30))
     assert full_res.ok
     out_dir = publish_build(tmp_path, full_res, beancount=True)
 
@@ -144,13 +144,13 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
     raw = json.loads(docs_path.read_text(encoding="utf-8"))
     raw[0]["targets"][0]["expected"]["account"] = "other-account"
     docs_path.write_text(json.dumps(raw), encoding="utf-8")
-    stale_res = run_build(tmp_path, as_of=date(2026, 1, 31))
+    stale_res = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert not stale_res.ok
     assert len(stale_res.stale_documents) == 1
 
     vault_path(tmp_path / "vault", rcpt_res.entry.sha256).write_bytes(b"corrupt")
     with pytest.raises(VaultError, match="corrupt vault object"):
-        run_build(tmp_path, as_of=date(2025, 12, 31))
+        build_project(load_project(tmp_path), as_of=date(2025, 12, 31))
 
 
 def _check_projected_documents(out_dir: Path, txn_id: str, revised_digest: str) -> None:
@@ -248,7 +248,7 @@ def test_vault_clean_and_projection_boundary_guards(tmp_path: Path) -> None:
             slug="interest",
         ),
     )
-    res = run_build(workspace, as_of=date(2026, 3, 31))
+    res = build_project(load_project(workspace), as_of=date(2026, 3, 31))
     proj = plan_vault_projection(workspace, res.config, res.sources, res.documents)
     link_target = proj.symlinks["documents/checking/2026-03-31_tax_interest.pdf"]
     assert link_target.is_absolute()
@@ -259,6 +259,6 @@ def test_vault_clean_and_projection_boundary_guards(tmp_path: Path) -> None:
         (bad_ws / "jbt.toml").write_text(
             f'entity = "alice"\n{directory} = "out/{directory}"\n', encoding="utf-8"
         )
-        bad_res = run_build(bad_ws, as_of=date(2026, 3, 31))
+        bad_res = build_project(load_project(bad_ws), as_of=date(2026, 3, 31))
         with pytest.raises(VaultError, match="cannot reside inside"):
             plan_vault_projection(bad_ws, bad_res.config, (), ())

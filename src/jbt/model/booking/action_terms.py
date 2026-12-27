@@ -11,7 +11,7 @@ from jbt.domain.actions import (
 )
 from jbt.domain.inventory import ZERO, InventoryMethod, MeasurementKind
 from jbt.domain.numbers import RoundingMode, RoundingPolicy
-from jbt.domain.quantity import equal, total
+from jbt.domain.quantity import equal, is_positive, total
 from jbt.model.booking.policy import supports_individual
 from jbt.model.findings import FindingCode
 from jbt.model.policy import PositionPurpose
@@ -51,11 +51,6 @@ def require(condition: object, code: FindingCode) -> None:
     """Fail an action invariant."""
     if not condition:
         raise ActionError(code)
-
-
-def positive(value: ExactDecimal) -> bool:
-    """Read the sign of an exact amount."""
-    return value.rational().numerator > 0
 
 
 def product(left: ExactDecimal, right: ExactDecimal) -> ExactDecimal:
@@ -137,7 +132,7 @@ def delivered_units(
 ) -> tuple[ExactDecimal, ExactDecimal]:
     """Apply a ratio, separating whole increments from the fraction."""
     require(
-        positive(effect.numerator) and positive(effect.denominator),
+        is_positive(effect.numerator) and is_positive(effect.denominator),
         FindingCode.ACTION_TERMS,
     )
     entitlement = (
@@ -147,7 +142,7 @@ def delivered_units(
     )
     if effect.increment is None:
         return entitlement.exact_decimal(), ZERO
-    require(positive(effect.increment), FindingCode.ACTION_TERMS)
+    require(is_positive(effect.increment), FindingCode.ACTION_TERMS)
     multiples = entitlement.divide(effect.increment.rational()).round(
         RoundingPolicy(0, RoundingMode.TOWARD_ZERO)
     )
@@ -346,7 +341,7 @@ def eligible_slices(
             and (units := prior.quantities.get(key)) is not None
             and units.rational().numerator
         ):
-            require(positive(units), FindingCode.ACTION_UNITS)
+            require(is_positive(units), FindingCode.ACTION_UNITS)
             slices.append(Slice(position, units, None))
     if scope is not None:
         require(

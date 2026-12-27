@@ -113,21 +113,10 @@ def store_bytes(vault_dir: Path, data: bytes) -> str:
     """Store raw source bytes immutably and verify integrity if already present."""
     digest = sha256_bytes(data)
     target = vault_path(vault_dir, digest)
-    target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() or target.is_symlink():
         read_verified_bytes(vault_dir, digest)
         return digest
-    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp_path.replace(target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _write_atomic(target, data)
     return digest
 
 
@@ -148,20 +137,23 @@ def read_verified_bytes(vault_dir: Path, digest: str) -> bytes:
     return data
 
 
-def write_text_atomic(path: Path, text: str) -> None:
-    """Write UTF-8 text atomically via temp file, fsync, and rename."""
+def _write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         tmp_path.replace(path)
-    except Exception:
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Replace a UTF-8 file after flushing its contents to disk."""
+    _write_atomic(path, text.encode("utf-8"))
 
 
 def write_json_atomic(path: Path, payload: object) -> None:

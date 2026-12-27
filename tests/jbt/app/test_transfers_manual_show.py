@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 from click.testing import CliRunner
 
-from jbt.app.build import run_build
+from jbt.app.build import build_project, load_project
 from jbt.app.cli import cli
 from jbt.app.corrections import CorrectionError
 from jbt.app.formatters import format_show
@@ -102,7 +102,7 @@ def test_manual_add_conserving_split_and_show(tmp_path: Path) -> None:
     )
     assert bad.exit_code == 2
 
-    before = run_build(tmp_path, as_of=date(2026, 1, 31))
+    before = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert before.ok
     assert format_decimal(before.account_totals["cash", "USD"]) == "25"
     assert len(before.uncategorized) == 1
@@ -137,7 +137,7 @@ def test_manual_add_conserving_split_and_show(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0
 
-    after = run_build(tmp_path, as_of=date(2026, 1, 31))
+    after = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert after.ok
     assert not after.uncategorized
 
@@ -173,7 +173,7 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    before = run_build(tmp_path, as_of=date(2026, 1, 31))
+    before = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert len(before.uncategorized) == 2
     out_txn = next(
         e
@@ -190,6 +190,13 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
     with pytest.raises(TransferError, match="outgoing"):
         link_transfer(tmp_path, in_txn.identity.value, out_txn.identity.value)
 
+    fix_transaction(tmp_path, out_txn.identity.value, category="groceries")
+    with pytest.raises(TransferError, match="conflicts with classification"):
+        link_transfer(tmp_path, out_txn.identity.value, in_txn.identity.value)
+    corrections = tmp_path / "corrections.json"
+    classified = corrections.read_bytes()
+    corrections.unlink()
+
     link = link_transfer(
         tmp_path,
         out_txn.identity.value[-12:],
@@ -197,6 +204,13 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
         reason="January card payoff",
     )
     assert link.id == "xfer-0001"
+    corrections.write_bytes(classified)
+    with pytest.raises(TransferError, match="conflicts with classification"):
+        load_project(tmp_path)
+    corrections.unlink()
+    with pytest.raises(TransferError, match="conflicts with classification"):
+        fix_transaction(tmp_path, in_txn.identity.value, category="groceries")
+    assert not corrections.exists()
 
     # Double-linking an already-linked transaction is rejected.
     with pytest.raises(TransferError, match="already linked"):
@@ -206,7 +220,7 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
             in_txn.identity.value[-12:],
         )
 
-    after = run_build(tmp_path, as_of=date(2026, 1, 31))
+    after = build_project(load_project(tmp_path), as_of=date(2026, 1, 31))
     assert after.ok
     assert not after.uncategorized
     assert format_decimal(after.account_totals["checking", "USD"]) == "60"
@@ -216,8 +230,14 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
     ledger = (out_dir / "ledger.beancount").read_text(encoding="utf-8")
     assert "Assets:Transfers:In-Transit" in ledger
 
-    # Reassigning a manual entry preserves its ID and amount, not its review.
     fix = fix_transaction(tmp_path, out_txn.identity.value, payee="Bank")
+    project = load_project(tmp_path)
+    assert build_project(project, as_of=date(2026, 1, 14)).ok
+    between = build_project(project, as_of=date(2026, 1, 15))
+    assert between.ok
+    assert [e.payee for e in between.uncategorized] == ["Bank"]
+
+    # Reassigning a manual entry preserves its ID and amount, not its review.
     path = tmp_path / "manual.toml"
     path.write_text(
         path.read_text(encoding="utf-8").replace(
@@ -225,7 +245,7 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    changed = run_build(tmp_path)
+    changed = build_project(load_project(tmp_path), as_of=None)
     assert not changed.ok
     assert [s.transfer_id for s in changed.stale_transfers] == [link.id]
     assert [s.correction_id for s in changed.stale_corrections] == [fix.id]

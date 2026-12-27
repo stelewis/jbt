@@ -9,24 +9,27 @@ from typing import TYPE_CHECKING
 from jbt.app.config import (
     ConfigError,
     decl_record_id,
+    load_config,
     parse_date,
     parse_decimal,
     reject_unknown_keys,
 )
-from jbt.app.vault import write_text_atomic
+from jbt.app.manifests import next_id
+from jbt.app.vault import project_lock, write_text_atomic
 from jbt.domain.identity import AuthoredAnchor, Occurrence, event_id
-from jbt.domain.ids import EntityId, SemanticKey
+from jbt.domain.ids import EntityId, SemanticKey, validate_key
 from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal, format_decimal
-from jbt.domain.quantity import EventState, LegKind, ReviewState, negate, total
+from jbt.domain.quantity import EventState, LegKind, ReviewState, equal, negate, total
 from jbt.domain.time import DATE_ROLES
 from jbt.model.events import Event, EventKind, Leg
 
 if TYPE_CHECKING:
+    from collections.abc import Container, Mapping
     from datetime import date
     from pathlib import Path
 
-    from jbt.app.config import ProjectConfig
+    from jbt.app.config import AccountConfig, ProjectConfig
 
 MANUAL_FILENAME = "manual.toml"
 _ASCII_CONTROL_LIMIT = 0x20
@@ -53,28 +56,42 @@ class SplitItem:
 
 @dataclass(frozen=True, slots=True)
 class ManualTransaction:
-    """One human-authored transaction from manual.toml."""
+    """Transaction details independent of the assigned manual ID."""
 
-    id: str
     when: date
     account: str
     amount: ExactDecimal
-    currency: str | None = None
-    category: str | None = None
-    payee: str | None = None
-    narration: str | None = None
-    splits: tuple[SplitItem, ...] = ()
+    currency: str | None
+    category: str | None
+    payee: str | None
+    narration: str | None
+    splits: tuple[SplitItem, ...]
+
+    def __post_init__(self) -> None:
+        """A split replaces the single category."""
+        if self.category is not None and self.splits:
+            message = "specify either 'category' or 'splits', not both"
+            raise ConfigError(message)
 
 
-def _parse_manual_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
-    if not isinstance(raw, list):
-        message = f"{location}: expected list of tables"
+def _manual_id(value: object, location: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        message = f"{location}: expected non-empty ID without surrounding whitespace"
+        raise ConfigError(message)
+    validate_key(value, location)
+    return value
+
+
+def parse_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
+    """Read an explicit allocation from manual TOML or correction JSON."""
+    if not isinstance(raw, list) or not raw:
+        message = f"{location}: expected at least one split"
         raise ConfigError(message)
     splits: list[SplitItem] = []
     for sidx, sp in enumerate(raw, start=1):
         sloc = f"{location}[{sidx}]"
         if not isinstance(sp, dict):
-            message = f"{sloc}: expected table"
+            message = f"{sloc}: expected category and amount"
             raise ConfigError(message)
         reject_unknown_keys(sp, {"category", "amount"}, sloc)
         scat = sp.get("category")
@@ -96,7 +113,7 @@ def _opt_str(entry: dict[str, object], key: str, location: str) -> str | None:
     return value
 
 
-def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
+def _parse_manual_entry(entry: object, location: str) -> tuple[str, ManualTransaction]:
     if not isinstance(entry, dict):
         message = f"{location}: expected table"
         raise ConfigError(message)
@@ -115,12 +132,7 @@ def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
         },
         location,
     )
-    txn_id = entry.get("id")
-    if not isinstance(txn_id, str) or not txn_id.strip():
-        message = f"{location}.id: expected non-empty string"
-        raise ConfigError(message)
-    txn_id = txn_id.strip()
-    SemanticKey(txn_id)
+    txn_id = _manual_id(entry.get("id"), f"{location}.id")
     when = parse_date(entry.get("date"), f"{location}.date")
     account = entry.get("account")
     if not isinstance(account, str) or not account.strip():
@@ -131,15 +143,7 @@ def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
     category = _opt_str(entry, "category", location)
     payee = _opt_str(entry, "payee", location)
     narration = _opt_str(entry, "narration", location)
-    splits = _parse_manual_splits(entry.get("splits", []), f"{location}.splits")
-    if "splits" in entry and not splits:
-        message = f"{location}.splits: expected at least one split"
-        raise ConfigError(message)
-    if category is not None and splits:
-        message = f"{location}: specify either 'category' or 'splits', not both"
-        raise ConfigError(message)
-    return ManualTransaction(
-        id=txn_id,
+    return txn_id, ManualTransaction(
         when=when,
         account=account.strip(),
         amount=amount,
@@ -147,17 +151,19 @@ def _parse_manual_entry(entry: object, location: str) -> ManualTransaction:
         category=category.strip() if category is not None else None,
         payee=payee,
         narration=narration,
-        splits=splits,
+        splits=parse_splits(entry["splits"], f"{location}.splits")
+        if "splits" in entry
+        else (),
     )
 
 
-def read_manual(root: Path) -> str:
+def _read_manual(root: Path) -> str:
     """Keep the original TOML, including comments, for appending."""
     path = root / MANUAL_FILENAME
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
-def parse_manual(text: str) -> tuple[ManualTransaction, ...]:
+def _parse_manual(text: str) -> dict[str, ManualTransaction]:
     """Decode manual entries and reject colliding authored identities."""
     data = tomllib.loads(text)
     reject_unknown_keys(data, {"transaction"}, MANUAL_FILENAME)
@@ -165,44 +171,37 @@ def parse_manual(text: str) -> tuple[ManualTransaction, ...]:
     if not isinstance(raw, list):
         message = f"{MANUAL_FILENAME}: 'transaction' must be an array of tables"
         raise ConfigError(message)
-    items: list[ManualTransaction] = []
-    seen: set[str] = set()
+    items: dict[str, ManualTransaction] = {}
     for idx, entry in enumerate(raw, start=1):
         loc = f"{MANUAL_FILENAME}.transaction[{idx}]"
-        item = _parse_manual_entry(entry, loc)
-        if item.id in seen:
-            message = f"{loc}.id: duplicate manual transaction id {item.id!r}"
+        txn_id, item = _parse_manual_entry(entry, loc)
+        if txn_id in items:
+            message = f"{loc}.id: duplicate manual transaction id {txn_id!r}"
             raise ConfigError(message)
-        seen.add(item.id)
-        items.append(item)
-    return tuple(items)
+        items[txn_id] = item
+    return items
 
 
-def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
-    """Validate and convert one ManualTransaction into a resolved model Event."""
-    if not item.id or item.id != item.id.strip():
-        message = f"invalid manual transaction id {item.id!r}"
-        raise ConfigError(message)
-    SemanticKey(item.id)
-    if item.category is not None and item.splits:
-        message = f"manual.{item.id}: specify either 'category' or 'splits', not both"
-        raise ConfigError(message)
-    accounts = config.account_map()
-    categories = config.category_map()
-    entity: EntityId = config.entity
+def _manual_event(
+    txn_id: str,
+    item: ManualTransaction,
+    entity: EntityId,
+    accounts: Mapping[str, AccountConfig],
+    categories: Container[str],
+) -> Event:
     acc = accounts.get(item.account)
     if acc is None:
-        message = f"manual.{item.id}: unknown account {item.account!r}"
+        message = f"manual.{txn_id}: unknown account {item.account!r}"
         raise ConfigError(message)
     commodity = item.currency if item.currency is not None else acc.currency
     if commodity not in acc.all_currencies:
-        message = f"manual.{item.id}: undeclared currency {commodity!r} for {acc.key}"
+        message = f"manual.{txn_id}: undeclared currency {commodity!r} for {acc.key}"
         raise ConfigError(message)
     pos_key = acc.position_key(commodity)
-    anchor = AuthoredAnchor(SemanticKey(f"manual-{item.id}"))
+    anchor = AuthoredAnchor(SemanticKey(f"manual-{txn_id}"))
     occurrence = Occurrence(anchor, SemanticKey("transaction"))
     eid = event_id(entity, occurrence)
-    decl = decl_record_id(entity, f"manual-{item.id}")
+    decl = decl_record_id(entity, f"manual-{txn_id}")
     dates = tuple(item.when if r == acc.date_role.value else None for r in DATE_ROLES)
 
     boundary_expected = negate(item.amount)
@@ -219,18 +218,15 @@ def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
     ]
     if item.splits:
         split_sum = total(sp.amount for sp in item.splits)
-        diff = (
-            split_sum.rational().subtract(boundary_expected.rational()).exact_decimal()
-        )
-        if diff.coefficient != "0":
+        if not equal(split_sum, boundary_expected):
             message = (
-                f"manual.{item.id}: splits sum to {format_decimal(split_sum)} "
+                f"manual.{txn_id}: splits sum to {format_decimal(split_sum)} "
                 f"but balancing amount is {format_decimal(boundary_expected)}"
             )
             raise ConfigError(message)
         for idx, sp in enumerate(item.splits, start=1):
             if sp.category not in categories:
-                message = f"manual.{item.id}: unknown category {sp.category!r}"
+                message = f"manual.{txn_id}: unknown category {sp.category!r}"
                 raise ConfigError(message)
             legs.append(
                 Leg(
@@ -244,7 +240,7 @@ def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
             )
     else:
         if item.category is not None and item.category not in categories:
-            message = f"manual.{item.id}: unknown category {item.category!r}"
+            message = f"manual.{txn_id}: unknown category {item.category!r}"
             raise ConfigError(message)
         legs.append(
             Leg(
@@ -278,8 +274,10 @@ def build_manual_event(config: ProjectConfig, item: ManualTransaction) -> Event:
 
 def manual_events(config: ProjectConfig, root: Path) -> tuple[Event, ...]:
     """Resolve the manual entries against the current declarations."""
+    accounts, categories = config.account_map(), config.category_map()
     return tuple(
-        build_manual_event(config, item) for item in parse_manual(read_manual(root))
+        _manual_event(txn_id, item, config.entity, accounts, categories)
+        for txn_id, item in _parse_manual(_read_manual(root)).items()
     )
 
 
@@ -295,14 +293,10 @@ def _toml_str(text: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def append_manual_transaction(
-    root: Path, item: ManualTransaction, *, existing: str
-) -> None:
-    """Append one authored transaction block atomically to manual.toml."""
-    path = root / MANUAL_FILENAME
+def _render_transaction(txn_id: str, item: ManualTransaction) -> str:
     lines = [
         "[[transaction]]",
-        f"id = {_toml_str(item.id)}",
+        f"id = {_toml_str(txn_id)}",
         f"date = {item.when.isoformat()}",
         f"account = {_toml_str(item.account)}",
         f"amount = {_toml_str(format_decimal(item.amount))}",
@@ -322,10 +316,34 @@ def append_manual_transaction(
             for sp in item.splits
         )
         lines.append(f"splits = [{rendered}]")
-    block = "\n".join(lines) + "\n"
-    prefix = f"{existing.rstrip()}\n\n" if existing.strip() else ""
-    candidate = prefix + block
-    # An inline TOML array cannot be extended by an array of tables.
-    if existing.strip():
-        tomllib.loads(candidate)
-    write_text_atomic(path, candidate)
+    return "\n".join(lines) + "\n"
+
+
+def add_manual_transaction(
+    root: Path,
+    item: ManualTransaction,
+    *,
+    txn_id: str | None,
+) -> str:
+    """Allocate the ID and append a validated entry under the writer lock."""
+    with project_lock(root):
+        config = load_config(root)
+        existing = _read_manual(root)
+        entries = _parse_manual(existing)
+        if txn_id is None:
+            txn_id = next_id("manual", entries)
+        else:
+            txn_id = _manual_id(txn_id, "manual.id")
+        if txn_id in entries:
+            message = f"duplicate manual transaction id {txn_id!r}"
+            raise ConfigError(message)
+        _manual_event(
+            txn_id, item, config.entity, config.account_map(), config.category_map()
+        )
+        candidate = _render_transaction(txn_id, item)
+        if existing.strip():
+            # An inline TOML array cannot be extended by an array of tables.
+            candidate = f"{existing.rstrip()}\n\n{candidate}"
+            tomllib.loads(candidate)
+        write_text_atomic(root / MANUAL_FILENAME, candidate)
+        return txn_id
