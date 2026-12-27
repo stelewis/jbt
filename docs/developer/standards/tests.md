@@ -31,10 +31,10 @@ Prove shared behavior once at its actual owner, not in every caller. A source mo
 
 Relocate or consolidate tests when ownership changes rather than duplicating a suite because a module was split.
 
-### Integration and installed acceptance
+### Integration and packaging
 
 - Put workflow tests that exercise interactions across real boundaries in `tests/integration/`, mark them with `pytest.mark.integration`, and use workflow-oriented names.
-- Put tests that require a built distribution in `tests/e2e/` with `pytest.mark.e2e`. They are excluded by default because provisioning can access the network. The [release workflow](./releases.md#build-and-smoke-test-the-release) supplies the final wheel; detailed financial, publication, and replay behavior belong in the ordinary suite.
+- The [release workflow](./releases.md#build-and-smoke-test-the-release) checks the installed wheel separately. Keep financial, publication and replay behavior in the ordinary suite.
 
 ## Fixtures and expected results
 

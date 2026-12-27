@@ -108,12 +108,9 @@ addopts = [
     "--import-mode=importlib",
     "--strict-config",
     "--strict-markers",
-    "-m",
-    "not e2e",
 ]
 testpaths = ["tests"]
 markers = [
-    "e2e: mark end-to-end tests",
     "golden: deterministic golden/snapshot fixture tests (offline)",
     "integration: mark a test as an integration test",
     "regression: mark tests that exercise known regressions",

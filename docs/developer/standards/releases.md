@@ -16,13 +16,13 @@ The checked-out commit is the release source. Neither uncommitted files nor a la
 
 The release build job runs the ordinary quality gates against the exact tagged checkout, then runs `uv build --no-sources`. This builds the source distribution and builds the wheel from it. The packaging backend owns archive construction; no separate archive comparison is needed.
 
-The installed smoke test provisions that wheel and a synthetic external importer in an isolated `uv tool` environment. Authoring, building and replaying one record outside the checkout prove the console entry point, packaged resources, built-in and external importer discovery, and the wheel's release identity. Ordinary tests own detailed financial expectations, deterministic publication, and recovery failures. The importer interface remains [experimental pending interpreter qualification](../deferred-scope.md).
+The [wheel smoke test](../../../.github/scripts/smoke_wheel.sh) installs the final wheel with locked runtime dependencies in a fresh environment. The installed CLI initializes a workspace, imports a synthetic OFX statement and publishes balances. This checks packaging and built-in importer discovery without relying on the editable installation or development dependencies. The ordinary suite owns financial correctness. External importer support remains [experimental](../deferred-scope.md).
 
 To check packaging locally, build from the intended checkout into an empty output directory and test its wheel:
 
 ```bash
 uv build --no-sources --out-dir dist
-uv run --locked pytest -q -m e2e --release-wheel dist/*.whl
+bash .github/scripts/smoke_wheel.sh dist/*.whl
 ```
 
 Local builds include uncommitted edits. The smoke test does not change your tool installation or publish anything. Provisioning may contact package indexes and advisory services.

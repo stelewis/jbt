@@ -44,10 +44,7 @@ jobs:
       - name: Build distributions
         run: uv build --no-sources
       - name: Smoke-test the final wheel
-        run: |
-          wheels=(dist/*.whl)
-          test "${#wheels[@]}" -eq 1
-          uv run --no-sync pytest -q -m e2e --release-wheel "${wheels[0]}"
+        run: bash .github/scripts/smoke_wheel.sh dist/*.whl
       - name: Store distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
