@@ -21,7 +21,7 @@ outputs = [
 
 The ratio describes **resulting units per predecessor unit**, not the additional units. Give each action and each of its outputs a stable `id`. Build through the sale date. If an opening lot contained two units with USD 20 principal and USD 2 capitalized fees, it now contains four units at the same total cost. A later FIFO sale of three units from that lot releases USD 15 principal and USD 1.50 of fees. The original acquisition and the imported sale remain as reported.
 
-The event affects the named account's holding only, and its effective date applies on both the trade-date and posted bases. It is not a provider movement for source reconciliation. Do not enter the action again if it was already imported. Use dated evidence for the effective date; input order is not evidence that an action preceded a same-day trade.
+The event affects the named account's holding only, and its effective date applies on both the trade-date and posted bases. Corporate actions come from declarations, not imported action records, and do not count as provider movements for source reconciliation. Use dated evidence for the effective date; input order is not evidence that an action preceded a same-day trade.
 
 ### Other terms
 
@@ -29,7 +29,9 @@ The event affects the named account's holding only, and its effective date appli
 - For a `spinoff`, `stock_dividend`, or `merger`, name each output `instrument` (declared in `[instruments.<key>]`). Include the retained parent as an output when it survives. Each output specifies basis allocation (`basis_fraction`, `basis_per_unit`, or `basis_total`) and optional `basis_currency` (defaulting to the account's operating currency; otherwise one of its declared `cash_currencies`) in addition to its ratio. A unit ratio is not a basis allocation. Bind a provider alias on a new successor instrument only if the provider actually uses it.
 - For a `return_of_capital`, omit `outputs` (or leave it empty) and set `cash`, for example `cash = { currency = "USD", total = "20.00" }`. Cash terms can instead specify `per_unit`; for cash in lieu this is per fractional unit. `currency` defaults to the account's operating currency and must be declared on the account. The cash is booked to that currency's cash position. Use this form when the payment is recognized by the action itself, **not** to duplicate a separate imported settlement.
 
-Corporate actions on cost holdings require individual booking (`inventory = "individual"`). A split can also change units on a quantity-only holding (`measurement = "quantity"`), which publishes to Parquet but does not establish basis and is rejected by Beancount because an unbalanced unit restatement has no cost counterpart. Do not switch a longstanding pool to FIFO just to process an action.
+Corporate actions on cost holdings require individual booking (`inventory = "individual"`). Do not switch a longstanding pool to FIFO just to process an action.
+
+A split can also change units on a quantity-only holding (`measurement = "quantity"`). For that holding, supply only `date`, `instrument` and `units` in each opening entry. Use cost measurement to retain lot details. A quantity-only split publishes to Parquet but is rejected by Beancount because the unit restatement has no cost counterpart.
 
 For an ordinary ticker rename, add both tokens to the same instrument's `aliases`. Do not use aliases to represent a change in units or a ticker reused for a different instrument. Neither `symbol_change` nor `redenomination` is a supported action.
 

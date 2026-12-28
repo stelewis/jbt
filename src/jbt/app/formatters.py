@@ -12,6 +12,7 @@ from jbt.checks.results import CheckStatus
 from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import LegKind
 from jbt.model.booking.policy import Pool
+from jbt.model.booking.records import posting_weights
 
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
@@ -413,9 +414,9 @@ def format_show(result: BuildResult, txn_id: str) -> str:
             lines.append(f"{label}{value}")
 
     lines.extend(["", "Postings:"])
-    weights = {w.posting.value: w for w in result.book.weights}
-    for leg in event.legs:
-        pid = event.leg_id(leg).value
+    postings = {event.leg_id(leg): leg for leg in event.legs}
+    weights = posting_weights(w for w in result.book.weights if w.posting in postings)
+    for pid, leg in postings.items():
         target = (
             f"account:{leg.account.value}"
             if leg.account is not None
@@ -423,9 +424,9 @@ def format_show(result: BuildResult, txn_id: str) -> str:
             if leg.category is not None
             else "category:(unclassified)"
         )
-        w = weights.get(pid)
-        w_str = (
-            f"  [weight {format_decimal(w.amount)} {w.commodity.value}]" if w else ""
+        w_str = "".join(
+            f"  [weight {format_decimal(amount)} {currency.value}]"
+            for currency, amount in weights.get(pid, {}).items()
         )
         lines.append(
             f"  {leg.key.value:<14} {leg.role.value:<12} {target:<28} "

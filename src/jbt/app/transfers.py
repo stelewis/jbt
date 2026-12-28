@@ -16,11 +16,14 @@ from jbt.app.manifests import records, required_str
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
 from jbt.domain.quantity import EventState, LegKind, is_negative
+from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from datetime import date
     from pathlib import Path
 
+    from jbt.app.config import AccountConfig
     from jbt.app.corrections import Correction
     from jbt.model.events import Event, Leg
     from jbt.model.resolution import Resolution
@@ -144,23 +147,19 @@ def validate_transfer_pair(
     out_event: Event,
     in_event: Event,
     *,
-    cost_instruments: frozenset[str],
+    accounts: Mapping[str, AccountConfig],
 ) -> None:
-    """Validate that two events form a conserving non-cost internal transfer."""
-    if EventState.RETRACTED in {out_event.state, in_event.state}:
-        message = "cannot link a retracted transaction as a transfer"
-        raise TransferError(message)
+    """Only recognized cash transactions can clear one another."""
+    for event in (out_event, in_event):
+        if event.kind != EventKind.TRANSACTION:
+            message = f"cannot link {event.kind.value} events as transfers"
+            raise TransferError(message)
+        if event.state != EventState.RECOGNIZED:
+            message = f"cannot link a {event.state.value} transaction as a transfer"
+            raise TransferError(message)
     if out_event.identity == in_event.identity:
         message = "cannot link a transaction to itself"
         raise TransferError(message)
-    all_legs = (*out_event.legs, *in_event.legs)
-    for leg in all_legs:
-        if leg.commodity.value in cost_instruments:
-            message = (
-                f"cost-tracked instrument {leg.commodity.value!r} cannot be linked "
-                "via cash transfer clearing"
-            )
-            raise TransferError(message)
     out_pos = _single_position_leg(out_event)
     in_pos = _single_position_leg(in_event)
     if (
@@ -174,6 +173,11 @@ def validate_transfer_pair(
             "(outgoing negative, incoming positive)"
         )
         raise TransferError(message)
+    for leg in (out_pos, in_pos):
+        account = accounts.get(leg.account.value) if leg.account else None
+        if account is None or leg.commodity.value not in account.all_currencies:
+            message = f"transfer requires a cash position, got {leg.commodity.value!r}"
+            raise TransferError(message)
     if not is_negative(out_pos.amount):
         message = "first argument must be the outgoing (negative) transaction"
         raise TransferError(message)
@@ -200,7 +204,7 @@ def apply_transfers(
     links: tuple[TransferLink, ...],
     *,
     as_of: date | None,
-    cost_instruments: frozenset[str],
+    accounts: Mapping[str, AccountConfig],
 ) -> tuple[Resolution, tuple[StaleTransfer, ...]]:
     """Apply guarded, conserving transfer links to paired outgoing/incoming events."""
     if not links:
@@ -236,9 +240,7 @@ def apply_transfers(
             stale.append(StaleTransfer(link.id, "linked transaction facts changed"))
             continue
         try:
-            validate_transfer_pair(
-                out_event, in_event, cost_instruments=cost_instruments
-            )
+            validate_transfer_pair(out_event, in_event, accounts=accounts)
         except TransferError as exc:
             stale.append(StaleTransfer(link.id, str(exc)))
             continue

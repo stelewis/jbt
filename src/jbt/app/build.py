@@ -325,17 +325,17 @@ def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
         corrected,
         project.transfers,
         as_of=as_of,
-        cost_instruments=config.cost_instruments(),
+        accounts=config.account_map(),
     )
     booked = book(book_inputs, transferred)
 
     events = booked.resolution.events
+    active_documents, stale_documents = validate_documents(
+        config, documents, events, as_of=as_of
+    )
     if horizon is None:
-        active_documents, stale_documents, source_checks, coverage = (), (), (), ()
+        source_checks, coverage = (), ()
     else:
-        active_documents, stale_documents = validate_documents(
-            config, documents, events, as_of=horizon
-        )
         source_checks = _evaluate_source_checks(
             collected.source_intervals, collected.source_points, horizon
         )

@@ -43,6 +43,20 @@ class Weight:
     transfer: RecordId | None = None
 
 
+def posting_weights(
+    weights: Iterable[Weight],
+) -> dict[RecordId, dict[SemanticKey, ExactDecimal]]:
+    """Combine posting components without netting different currencies."""
+    grouped: dict[RecordId, dict[SemanticKey, ExactDecimal]] = {}
+    for weight in weights:
+        amounts = grouped.setdefault(weight.posting, {})
+        prior = amounts.get(weight.commodity)
+        amounts[weight.commodity] = (
+            weight.amount if prior is None else total((prior, weight.amount))
+        )
+    return grouped
+
+
 @dataclass(frozen=True, slots=True)
 class Lot:
     """An acquisition root or a successor with unchanged acquisition lineage."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
@@ -341,12 +341,9 @@ def _check_transaction_target(
     doc_id: str,
     target: TransactionTarget,
     events_by_id: Mapping[str, Event],
-    as_of: date,
 ) -> StaleDocument | None:
     event = events_by_id.get(target.txn_id)
     if event is None:
-        if target.expected.when > as_of:
-            return None
         return StaleDocument(
             doc_id=doc_id,
             target=target.txn_id,
@@ -372,7 +369,7 @@ def validate_documents(
     documents: tuple[DocumentEntry, ...],
     events: tuple[Event, ...],
     *,
-    as_of: date,
+    as_of: date | None,
 ) -> tuple[tuple[DocumentEntry, ...], tuple[StaleDocument, ...]]:
     """Verify every document blob in vault/ and check in-horizon targets.
 
@@ -387,10 +384,18 @@ def validate_documents(
 
     for doc in documents:
         read_verified_bytes(config.vault_dir, doc.sha256)
-        if doc.when > as_of:
+        if as_of is not None and doc.when > as_of:
             continue
+        targets = tuple(
+            target
+            for target in doc.targets
+            if as_of is None
+            or not isinstance(target, TransactionTarget)
+            or target.expected.when <= as_of
+            or target.txn_id in events_by_id
+        )
         doc_stale: list[StaleDocument] = []
-        for target in doc.targets:
+        for target in targets:
             if isinstance(target, AccountTarget):
                 if target.account not in accounts:
                     doc_stale.append(
@@ -401,13 +406,13 @@ def validate_documents(
                         )
                     )
             elif isinstance(target, TransactionTarget):
-                issue = _check_transaction_target(doc.id, target, events_by_id, as_of)
+                issue = _check_transaction_target(doc.id, target, events_by_id)
                 if issue is not None:
                     doc_stale.append(issue)
         if doc_stale:
             stale.extend(doc_stale)
-        else:
-            active.append(doc)
+        elif targets:
+            active.append(replace(doc, targets=targets))
     return tuple(active), tuple(stale)
 
 

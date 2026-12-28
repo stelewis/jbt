@@ -225,12 +225,6 @@ class ProjectConfig:
         """Index instruments by their stable TOML key."""
         return {instrument.key: instrument for instrument in self.instruments}
 
-    def cost_instruments(self) -> frozenset[str]:
-        """Exclude cost-tracked holdings from cash transfer clearing."""
-        return frozenset(
-            i.key for i in self.instruments if i.measurement == MeasurementKind.COST
-        )
-
     def currencies(self) -> set[str]:
         """Cash symbols available to importers and standing rules."""
         return {self.default_currency} | {
@@ -954,7 +948,7 @@ def _parse_corporate_actions(
     raw: object,
     *,
     accounts: tuple[AccountConfig, ...],
-    instruments: tuple[InstrumentConfig, ...],
+    instrument_map: Mapping[str, InstrumentConfig],
 ) -> tuple[CorporateActionConfig, ...]:
     if raw is None:
         return ()
@@ -962,7 +956,6 @@ def _parse_corporate_actions(
         message = "corporate_actions: expected array of tables ([[corporate_actions]])"
         raise ConfigError(message)
     account_map = {a.key: a for a in accounts}
-    instrument_map = {i.key: i for i in instruments}
     seen_ids: set[str] = set()
     return tuple(
         _parse_corporate_action(
@@ -976,10 +969,12 @@ def _parse_corporate_actions(
     )
 
 
-def _validate_positions(account: AccountConfig, instruments: set[str]) -> None:
+def _validate_positions(
+    account: AccountConfig, instruments: Mapping[str, InstrumentConfig]
+) -> None:
     loc = f"accounts.{account.key}"
     cash = account.all_currencies
-    holdings = instruments if account.kind == AccountKind.BROKERAGE else set()
+    holdings = instruments if account.kind == AccountKind.BROKERAGE else {}
     if account.opening and account.opening.currency not in (None, *cash):
         message = f"{loc}.opening: undeclared currency {account.opening.currency!r}"
         raise ConfigError(message)
@@ -988,10 +983,26 @@ def _validate_positions(account: AccountConfig, instruments: set[str]) -> None:
             message = f"{loc}.beancount_holdings: unknown commodity {commodity!r}"
             raise ConfigError(message)
     for index, lot in enumerate(account.opening_lots):
-        if lot.instrument not in holdings:
+        instrument = holdings.get(lot.instrument)
+        if instrument is None:
             message = (
                 f"{loc}.opening_lots[{index}]: unknown instrument "
                 f"{lot.instrument!r} for this account"
+            )
+            raise ConfigError(message)
+        if instrument.measurement == MeasurementKind.QUANTITY and any(
+            value is not None
+            for value in (
+                lot.acquired,
+                lot.principal,
+                lot.fees,
+                lot.currency,
+                lot.broker_lot,
+            )
+        ):
+            message = (
+                f"{loc}.opening_lots[{index}]: quantity-only holdings accept only "
+                "date, instrument and units"
             )
             raise ConfigError(message)
 
@@ -1037,14 +1048,14 @@ def load_config(root: Path) -> ProjectConfig:
         data.get("accounts"), default_currency=default_currency, default_tz=timezone
     )
     instruments = _parse_instruments(data.get("instruments"))
-    instrument_keys = {i.key for i in instruments}
+    instrument_map = {i.key: i for i in instruments}
     for account in accounts:
-        _validate_positions(account, instrument_keys)
+        _validate_positions(account, instrument_map)
     categories = _parse_categories(data.get("categories"))
     corporate_actions = _parse_corporate_actions(
         data.get("corporate_actions"),
         accounts=accounts,
-        instruments=instruments,
+        instrument_map=instrument_map,
     )
     return ProjectConfig(
         entity=entity,

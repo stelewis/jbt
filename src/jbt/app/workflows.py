@@ -190,7 +190,7 @@ def link_transfer(
         out_event = find_event(result, outgoing_id)
         in_event = find_event(result, incoming_id)
         validate_transfer_pair(
-            out_event, in_event, cost_instruments=project.config.cost_instruments()
+            out_event, in_event, accounts=project.config.account_map()
         )
         outgoing = snapshot_expected(out_event)
         incoming = snapshot_expected(in_event)

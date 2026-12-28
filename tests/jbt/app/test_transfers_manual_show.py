@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -11,17 +12,23 @@ from jbt.app.cli import cli
 from jbt.app.corrections import CorrectionError
 from jbt.app.formatters import format_show
 from jbt.app.manual import SplitItem
-from jbt.app.transfers import TransferError
+from jbt.app.transfers import TransferError, validate_transfer_pair
 from jbt.app.workflows import (
     fix_transaction,
     init_project,
     link_transfer,
     publish_build,
 )
+from jbt.domain.ids import SemanticKey
 from jbt.domain.numbers import ExactDecimal, format_decimal
+from jbt.domain.quantity import EventState
+from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from jbt.app.config import ProjectConfig
+    from jbt.model.events import Event
 
 
 def _setup_workspace(root: Path) -> None:
@@ -154,6 +161,25 @@ def test_manual_add_conserving_split_and_show(tmp_path: Path) -> None:
     assert "corr-0001" in shown
 
 
+def _check_ineligible_payments(
+    config: ProjectConfig, out_txn: Event, in_txn: Event
+) -> None:
+    accounts = config.account_map()
+    for invalid in (
+        replace(in_txn, state=EventState.PENDING),
+        replace(in_txn, kind=EventKind.OPENING),
+    ):
+        with pytest.raises(TransferError, match="cannot link"):
+            validate_transfer_pair(out_txn, invalid, accounts=accounts)
+
+    def shares(event: Event) -> Event:
+        legs = tuple(replace(leg, commodity=SemanticKey("FUND")) for leg in event.legs)
+        return replace(event, legs=legs)
+
+    with pytest.raises(TransferError, match="cash position"):
+        validate_transfer_pair(shares(out_txn), shares(in_txn), accounts=accounts)
+
+
 def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
     _setup_workspace(tmp_path)
     (tmp_path / "manual.toml").write_text(
@@ -185,6 +211,8 @@ def test_internal_transfer_link_and_conservation(tmp_path: Path) -> None:
         for e in before.uncategorized
         if any(leg.account and leg.account.value == "card" for leg in e.legs)
     )
+
+    _check_ineligible_payments(before.config, out_txn, in_txn)
 
     # Reversed direction (positive first) is rejected.
     with pytest.raises(TransferError, match="outgoing"):

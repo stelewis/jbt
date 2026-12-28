@@ -14,6 +14,7 @@ import pytest
 from jbt.app.build import build_project, load_project
 from jbt.app.config import ConfigError, load_config
 from jbt.app.corrections import CorrectionError
+from jbt.app.formatters import format_show
 from jbt.app.imports import ArchivedItem, import_paths
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.workflows import fix_transaction, init_project, publish_build
@@ -215,6 +216,10 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
         [str(out_dir / "tables" / "postings.parquet")],
     ).fetchall()
     assert weights == [(-3, -37, "USD"), (2, 22, "USD"), (3, 45, "USD")]
+    sale, _ = _index_postings(result.book.resolution.events)[
+        result.book.disposals[0].change.posting
+    ]
+    assert "[weight -37 USD]" in format_show(result, sale.identity.value)
     rem_row = con.execute(
         """
         SELECT SUM(units), SUM(principal + capitalized_fees)
@@ -684,6 +689,20 @@ def test_corporate_actions_reverse_split_cash_in_lieu_and_merger_boot(
             Decimal("4.5000000000"),
         ),
     ]
+
+
+def test_quantity_opening_cannot_discard_cost_basis(tmp_path: Path) -> None:
+    _write_action_project(
+        tmp_path,
+        opening_lots=(
+            '{ date = 2026-01-01, instrument = "parent", '
+            'units = "2", principal = "20" }'
+        ),
+        measurement="quantity",
+        actions_toml="",
+    )
+    with pytest.raises(ConfigError, match=r"opening_lots\[0\]: quantity-only"):
+        load_config(tmp_path)
 
 
 def test_quantity_only_split_succeeds_in_parquet_and_rejects_beancount(

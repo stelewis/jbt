@@ -10,9 +10,10 @@ import pyarrow.parquet as pq
 
 from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
-from jbt.domain.quantity import absolute, total
+from jbt.domain.quantity import absolute
 from jbt.domain.time import DATE_ROLES, TimeRole
 from jbt.model.booking.policy import Pool
+from jbt.model.booking.records import posting_weights
 from jbt.model.events import event_dates
 
 if TYPE_CHECKING:
@@ -180,18 +181,13 @@ def _posting_weights(
     weights: tuple[Weight, ...],
 ) -> dict[RecordId, Money[SemanticKey]]:
     amounts: dict[RecordId, Money[SemanticKey]] = {}
-    for weight in weights:
-        pid = weight.posting
-        amount = weight.amount
-        if prior := amounts.get(pid):
-            if weight.commodity != prior.commodity:
-                message = (
-                    f"posting {pid.value} has mixed weight currencies "
-                    f"{prior.commodity.value} and {weight.commodity.value}"
-                )
-                raise ParquetRenderError(message)
-            amount = total((prior.amount, amount))
-        amounts[pid] = Money(amount, weight.commodity)
+    for pid, currencies in posting_weights(weights).items():
+        if len(currencies) > 1:
+            names = " and ".join(key.value for key in currencies)
+            message = f"posting {pid.value} has mixed weight currencies {names}"
+            raise ParquetRenderError(message)
+        ((currency, amount),) = currencies.items()
+        amounts[pid] = Money(amount, currency)
     return amounts
 
 

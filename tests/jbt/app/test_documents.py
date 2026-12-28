@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -9,9 +10,11 @@ import pytest
 
 from jbt.app.build import build_project, load_project
 from jbt.app.documents import (
+    AccountTarget,
     DocumentKind,
     DocumentPeriod,
     plan_vault_projection,
+    validate_documents,
 )
 from jbt.app.imports import import_paths
 from jbt.app.vault import VaultError, clean_archived_source, store_bytes, vault_path
@@ -89,6 +92,19 @@ def test_supporting_documents_projection_beancount_parquet_and_guards(
     )
     assert not receipt.exists()
     assert rcpt_res.entry.slug == "invented-expense"
+
+    # A receipt may predate the posted transaction it supports.
+    earlier = date(2026, 1, 2)
+    account = AccountTarget("card")
+    receipt_entry = replace(
+        rcpt_res.entry, when=earlier, targets=(*rcpt_res.entry.targets, account)
+    )
+    active, stale = validate_documents(pre.config, (receipt_entry,), (), as_of=earlier)
+    assert not stale
+    assert active[0].targets == (account,)
+    active, stale = validate_documents(pre.config, (receipt_entry,), (), as_of=None)
+    assert not active
+    assert stale[0].doc_id == receipt_entry.id
 
     combo_pdf = tmp_path / "combo.pdf"
     combo_pdf.write_bytes(b"%PDF-1.4 combined-statement")

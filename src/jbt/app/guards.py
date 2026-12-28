@@ -10,6 +10,7 @@ from jbt.app.manifests import ManifestError, optional_str, record, required_str
 from jbt.domain.ids import validate_digest
 from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import LegKind
+from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -31,7 +32,7 @@ class ExpectedFacts:
     def mismatch(self, actual: ExpectedFacts | None) -> str | None:
         """Identify changed facts without exposing private source values."""
         if actual is None:
-            return "target has no account position"
+            return "target is not a transaction with an account position"
         if self == actual:
             return None
         current = actual.to_json()
@@ -79,7 +80,9 @@ def parse_expected(raw: object, location: str) -> ExpectedFacts:
 
 
 def snapshot_expected(event: Event) -> ExpectedFacts | None:
-    """A missing account position cannot substantiate a guard."""
+    """Only transactions with an account position can substantiate a guard."""
+    if event.kind != EventKind.TRANSACTION:
+        return None
     for leg in event.legs:
         if leg.kind == LegKind.POSITION and leg.account is not None:
             return ExpectedFacts(
