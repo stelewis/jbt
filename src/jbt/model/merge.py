@@ -17,12 +17,10 @@ from jbt.model.events import (
     SupportKind,
 )
 from jbt.model.findings import Finding, FindingCode
-from jbt.model.resolution import Resolution
-from jbt.model.rules import Field
-lazy from jbt.domain.ids import SemanticKey
+from jbt.model.resolution import BlockedEvent, Resolution
 
 if TYPE_CHECKING:
-    from jbt.domain.ids import RecordId
+    from jbt.domain.ids import RecordId, SemanticKey
     from jbt.model.evidence import Movement
     from jbt.model.resolution import Inputs
 
@@ -32,10 +30,9 @@ class _Selection:
     deleted: set[RecordId]
     conflicts: set[RecordId | SemanticKey]
     overlapping: set[RecordId]
-    compare_description: bool
 
 
-def _facts(movement: Movement, *, compare_description: bool) -> tuple:
+def _facts(movement: Movement) -> tuple:
     """Every source fact two occurrences must share to confirm each other."""
     return (
         movement.anchor.namespace,
@@ -44,7 +41,7 @@ def _facts(movement: Movement, *, compare_description: bool) -> tuple:
         movement.effective_role,
         movement.state,
         movement.payee,
-        movement.narration,
+        movement.description,
         tuple(
             (
                 leg.amount.rational(),
@@ -55,7 +52,6 @@ def _facts(movement: Movement, *, compare_description: bool) -> tuple:
         ),
         movement.dates,
         movement.times,
-        movement.description if compare_description else None,
     )
 
 
@@ -75,7 +71,7 @@ def _source_event(
         movement.state,
         ReviewState.UNREVIEWED,
         movement.payee,
-        movement.narration,
+        movement.description,
         legs,
         support,
         None,
@@ -109,16 +105,12 @@ def _determine(
     movements: list[Movement],
     selection: _Selection,
 ) -> tuple[Event | None, list[Finding]]:
-    movements = sorted(movements, key=lambda m: m.source_record.value)
     live = [m for m in movements if m.source_record not in selection.deleted]
     recognized = [m for m in live if m.state == EventState.RECOGNIZED]
     preferred = recognized or live
     findings = []
     if len(preferred) > 1:
-        facts = (
-            _facts(m, compare_description=selection.compare_description)
-            for m in preferred
-        )
+        facts = map(_facts, preferred)
         first = next(facts)
         if any(other != first for other in facts):
             findings.append(Finding(FindingCode.KEY_CONFLICT, identity, blocking=True))
@@ -160,21 +152,17 @@ def merge(inputs: Inputs) -> Resolution:
         revisions.deleted,
         {f.scope for f in revisions.findings},
         overlapping_identities(inputs, groups, revisions.deleted),
-        compare_description=any(
-            p.field == Field.DESCRIPTION
-            for rule in inputs.rules
-            for p in rule.predicates
-        ),
     )
     findings = list(revisions.findings)
     events = list(inputs.authored)
     blocked = []
     for identity, movements in groups.items():
+        movements.sort(key=lambda m: m.source_record.value)
         event, issues = _determine(
             inputs, identity, occurrences[identity], movements, selection
         )
         if event is None:
-            blocked.append(identity)
+            blocked.append(BlockedEvent(identity, tuple(m.anchor for m in movements)))
         else:
             events.append(event)
         findings.extend(issues)
@@ -182,7 +170,7 @@ def merge(inputs: Inputs) -> Resolution:
         events = [event for event in events if event.when <= inputs.horizon]
     return Resolution(
         tuple(sorted(events, key=lambda e: e.identity.value)),
-        tuple(sorted(blocked, key=lambda key: key.value)),
+        tuple(sorted(blocked, key=lambda event: event.identity.value)),
         tuple(
             sorted(
                 set(findings), key=lambda f: (f.code.value, f.scope.value, f.blocking)

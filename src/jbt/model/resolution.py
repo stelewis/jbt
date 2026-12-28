@@ -7,27 +7,34 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import date
 
+    from jbt.domain.identity import AcquiredAnchor
     from jbt.domain.ids import EntityId, RecordId
     from jbt.model.events import Event
     from jbt.model.evidence import Movement, SourceRevision
     from jbt.model.findings import Finding
     from jbt.model.policy import Binding, Position, Symbol
-    from jbt.model.rules import Rule
 
 
 @dataclass(frozen=True, slots=True)
 class Inputs:
-    """Rules determine whether a description affects source agreement."""
+    """Evidence and declarations for resolving event identities."""
 
     entity: EntityId
     horizon: date | None
     bindings: tuple[Binding, ...]
     symbols: tuple[Symbol, ...]
     positions: tuple[Position, ...]
-    rules: tuple[Rule, ...]
     movements: tuple[Movement, ...]
     authored: tuple[Event, ...]
     source_revisions: tuple[SourceRevision, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedEvent:
+    """Identify conflicting occurrences without selecting a winner."""
+
+    identity: RecordId
+    sources: tuple[AcquiredAnchor, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +42,7 @@ class Resolution:
     """Only in-scope, unblocked events proceed to the next stage."""
 
     events: tuple[Event, ...]
-    blocked: tuple[RecordId, ...]
+    blocked: tuple[BlockedEvent, ...]
     findings: tuple[Finding, ...]
 
     def with_events(self, changes: Mapping[RecordId, Event]) -> Resolution:

@@ -843,7 +843,7 @@ def test_property_negative_quantity_blocks_its_event() -> None:
     event = cash_event("sale", "-1", EventKind.TRANSACTION)
     result = book(inputs(PositionKind.PROPERTY), resolution((event,)))
     assert result.resolution.events == ()
-    assert result.resolution.blocked == (event.identity,)
+    assert result.resolution.blocked[0].identity == event.identity
     assert {f.code for f in result.resolution.findings} == {
         FindingCode.PROPERTY_NEGATIVE
     }

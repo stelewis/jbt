@@ -411,7 +411,6 @@ def _transaction_movement(
         effective_role=role,
         state=state,
         payee=payload.payee,
-        narration=payload.description,
         legs=legs,
         dates=dates_tuple,
         times=tuple(times.items()),

@@ -56,12 +56,11 @@ class Movement:
     effective_role: TimeRole = field(kw_only=True)
     state: EventState
     payee: str | None
-    narration: str | None
+    description: str | None
     legs: tuple[SourceLeg, ...]
     dates: tuple[date | None, ...]
     times: tuple[tuple[TimeRole, TimeObservation], ...]
     movement_interval: Validity | None
-    description: str | None = None
 
     @property
     def download(self) -> tuple[SemanticKey, str]:

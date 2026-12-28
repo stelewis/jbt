@@ -36,7 +36,8 @@ def test_overlapping_keyless_download_cannot_displace_a_keyed_payment() -> None:
     keyed_row = movement("first", "payment", -5)
     unkeyed = movement("second", None, -5)
     result = merge(inputs((unkeyed, keyed_row)))
-    assert result.blocked == (event_id(ENTITY, Occurrence(unkeyed.anchor, COMPONENT)),)
+    (blocked,) = result.blocked
+    assert blocked.identity == event_id(ENTITY, Occurrence(unkeyed.anchor, COMPONENT))
     assert result.events[0].selected_source == keyed_row.source_record
 
 
@@ -114,7 +115,6 @@ def inputs(
                 policy,
             ),
         ),
-        (),
         movements,
         (),
         source_revisions,

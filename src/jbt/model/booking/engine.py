@@ -8,6 +8,7 @@ from jbt.model.booking.ordering import order
 from jbt.model.booking.policy import PolicyIndex
 from jbt.model.booking.replay import Replay
 from jbt.model.findings import Finding
+from jbt.model.resolution import BlockedEvent
 
 if TYPE_CHECKING:
     from jbt.model.booking.ordering import Order
@@ -68,7 +69,10 @@ def _booked_resolution(
         findings=(*resolution.findings, *findings),
         events=tuple(e for key, e in replay.events.items() if key not in blocked),
         blocked=tuple(
-            sorted((*resolution.blocked, *blocked), key=lambda key: key.value)
+            sorted(
+                (*resolution.blocked, *(BlockedEvent(key, ()) for key in blocked)),
+                key=lambda event: event.identity.value,
+            )
         ),
     )
 

@@ -117,7 +117,11 @@ jbt attach ~/Downloads/1099.pdf --root "$ROOT" --account checking --date 2026-03
 jbt add --root "$ROOT" --date 2026-01-10 --account cash --amount -4.50 --category expenses --payee "Corner Cafe" --narration "Coffee"
 ```
 
-Use `fix` for transactions. Edit opening balances and corporate actions in `jbt.toml`. Use `link` only for two recognized cash transactions with equal and opposite amounts in the same currency. Wait for pending payments to post. A transfer link takes precedence over standing classification rules, but cannot coexist with a category or split correction on either payment. Remove the conflicting decision before recording the other. You can still correct the payee or narration.
+For a source conflict, pass the blocked ID from `review` to `show` to locate the downloads, sections and rows involved. Resolve the conflict before editing the transaction.
+
+Use `fix` for transactions. Categories and splits apply to balancing legs present before booking, not calculated gains or losses. Edit opening balances and corporate actions in `jbt.toml`.
+
+Use `link` only for two recognized cash transactions with equal and opposite amounts in the same currency. Wait for pending payments to post. A transfer link takes precedence over standing classification rules, but cannot coexist with a category or split correction on either payment. Remove the conflicting decision before recording the other. You can still correct the payee or narration.
 
 Every fix, transfer link and transaction attachment records the reviewed account, date, amount, commodity and description. For example, moving an entry in `manual.toml` from checking to savings keeps its transaction ID but makes the old link stale. Review the affected entry in `corrections.json`, `transfers.json` or `documents.json` before publishing.
 

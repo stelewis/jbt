@@ -16,6 +16,7 @@ from jbt.app.formatters import (
     build_json,
     format_build_summary,
     format_review,
+    format_show,
     review_json,
 )
 from jbt.app.imports import ArchivedItem, ArchiveStatus, import_paths
@@ -80,7 +81,7 @@ def _write_checking_card_config(root: Path) -> None:
         'equals = { event_kind = "transaction", event_state = "recognized" }\n'
         'in = { review_state = ["unreviewed"] }\n'
         'contains = { description = "Invented income" }\n'
-        'set = { category = "income" }\n',
+        'set = { category = "income", review = "reviewed" }\n',
         encoding="utf-8",
     )
 
@@ -149,6 +150,8 @@ def test_checking_card_workflow(tmp_path: Path) -> None:
     assert pending[0].when == date(2026, 1, 24)
 
     assert len(result.uncategorized) == 4
+    income = next(e for e in result.book.resolution.events if e.matched_rules)
+    assert "Review:      reviewed" in format_show(result, income.identity.value)
     summary = format_build_summary(result)
     assert "PASS" in summary
     assert "108" in summary
@@ -573,6 +576,35 @@ def test_source_stated_revisions_replace_delete_and_stale_corrections(
         fix_transaction(tmp_path, by_desc["Erroneous Transfer"], category="expenses")
     with pytest.raises(TransferError, match="retracted"):
         link_transfer(tmp_path, by_desc["Erroneous Transfer"], by_desc["Transfer In"])
+
+
+def test_show_locates_both_downloads_of_a_conflicting_transaction(
+    tmp_path: Path,
+) -> None:
+    init_project(tmp_path)
+    _write_checking_card_config(tmp_path)
+    for amount in (15, 16):
+        path = tmp_path / f"jan-{amount}.ofx"
+        path.write_text(
+            _ofx_bank(
+                "20260101",
+                "20260201",
+                "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
+                f"<TRNAMT>-{amount}</TRNAMT><FITID>same</FITID></STMTTRN>",
+                bal_amt=str(100 - amount),
+                bal_dt="20260131",
+            ),
+            encoding="utf-8",
+        )
+        import_paths(tmp_path, (path,), bindings={"1": "checking"})
+    result = build_project(load_project(tmp_path), as_of=None)
+    (blocked,) = result.book.resolution.blocked
+    shown = format_show(result, blocked.identity.value[-12:])
+    for source in result.sources:
+        (section,) = source.bindings
+        assert f"{source.reference}  section {section}  ofx:" in shown
+    with pytest.raises(ValueError, match="blocked transaction"):
+        fix_transaction(tmp_path, blocked.identity.value, category="expenses")
 
 
 def test_keyless_csv_overlap_blocks_and_non_overlapping_passes(

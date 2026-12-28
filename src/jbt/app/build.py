@@ -307,7 +307,6 @@ def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
         bindings=bindings,
         symbols=symbols,
         positions=positions,
-        rules=project.rules,
         movements=collected.movements,
         authored=authored_all,
         source_revisions=collected.source_revisions,

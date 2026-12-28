@@ -13,6 +13,7 @@ from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import LegKind
 from jbt.model.booking.policy import Pool
 from jbt.model.booking.records import posting_weights
+from jbt.model.resolution import BlockedEvent
 
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
@@ -356,7 +357,10 @@ def format_review(result: BuildResult) -> str:
             ),
             (
                 "Blocked events:",
-                [f"  {key.value}" for key in result.book.resolution.blocked],
+                [
+                    f"  {event.identity.value}"
+                    for event in result.book.resolution.blocked
+                ],
             ),
         ),
         blank_before=False,
@@ -392,10 +396,23 @@ def _format_event_slices(result: BuildResult, event: Event) -> list[str]:
 def format_show(result: BuildResult, txn_id: str) -> str:
     """Render detailed inspection output for a single transaction."""
     event = find_event(result, txn_id)
+    if isinstance(event, BlockedEvent):
+        references = {source.sha256: source.reference for source in result.sources}
+        return "\n".join(
+            [
+                f"Blocked transaction: {event.identity.value}",
+                *(
+                    f"  {references[anchor.blob_digest]}  "
+                    f"section {anchor.section.value}  {anchor.locator.value}"
+                    for anchor in event.sources
+                ),
+            ]
+        )
     lines = [
         f"Transaction: {event.identity.value}",
         f"Date:        {event.when.isoformat()} ({event.effective_role.value})",
         f"Kind/State:  {event.kind.value} / {event.state.value}",
+        f"Review:      {event.review.value}",
     ]
     for label, value in (
         ("Payee:       ", event.payee),
@@ -582,7 +599,7 @@ def review_json(result: BuildResult) -> dict[str, object]:
     """Serialize review items into a machine-readable JSON object."""
     return {
         "uncategorized": [e.identity.value for e in result.uncategorized],
-        "blocked": [key.value for key in result.book.resolution.blocked],
+        "blocked": [event.identity.value for event in result.book.resolution.blocked],
         "stale_corrections": [s.correction_id for s in result.stale_corrections],
         "stale_transfers": [s.transfer_id for s in result.stale_transfers],
         "stale_documents": [s.doc_id for s in result.stale_documents],

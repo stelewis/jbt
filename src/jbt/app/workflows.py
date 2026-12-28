@@ -63,6 +63,7 @@ from jbt.app.vault import (
 )
 from jbt.domain.quantity import EventState
 from jbt.model.events import EventKind
+from jbt.model.resolution import BlockedEvent
 
 if TYPE_CHECKING:
     from datetime import date
@@ -108,15 +109,17 @@ def init_project(
         write_text_atomic(gitignore_path, _STARTER_GITIGNORE)
 
 
-def find_event(result: BuildResult, txn_id: str) -> Event:
+def find_event(result: BuildResult, txn_id: str) -> Event | BlockedEvent:
     """Resolve an exact or unambiguous suffix transaction ID in a BuildResult."""
     if not txn_id.strip():
         message = "missing transaction id"
         raise ValueError(message)
+    resolution = result.book.resolution
     matches = [
         e
-        for e in result.book.resolution.events
-        if e.identity.value == txn_id or e.identity.value.endswith(txn_id)
+        for group in (resolution.events, resolution.blocked)
+        for e in group
+        if e.identity.value.endswith(txn_id)
     ]
     if not matches:
         message = f"transaction {txn_id!r} not found in current build"
@@ -125,6 +128,14 @@ def find_event(result: BuildResult, txn_id: str) -> Event:
         message = f"ambiguous transaction id {txn_id!r}; pass the full id"
         raise ValueError(message)
     return matches[0]
+
+
+def _editable_event(result: BuildResult, txn_id: str) -> Event:
+    event = find_event(result, txn_id)
+    if isinstance(event, BlockedEvent):
+        message = f"cannot edit blocked transaction {event.identity.value}"
+        raise ValueError(message)  # noqa: TRY004 - the caller supplied a valid ID
+    return event
 
 
 def fix_transaction(
@@ -145,7 +156,7 @@ def fix_transaction(
             category, splits, project.config.category_map(), location="fix"
         )
         result = build_project(project, as_of=as_of)
-        target = find_event(result, txn_id)
+        target = _editable_event(result, txn_id)
         if target.kind != EventKind.TRANSACTION:
             message = f"cannot fix a {target.kind.value} event; edit its declaration"
             raise CorrectionError(message)
@@ -186,8 +197,8 @@ def link_transfer(
     with project_lock(root):
         project = load_project(root)
         result = build_project(project, as_of=as_of)
-        out_event = find_event(result, outgoing_id)
-        in_event = find_event(result, incoming_id)
+        out_event = _editable_event(result, outgoing_id)
+        in_event = _editable_event(result, incoming_id)
         validate_transfer_pair(
             out_event, in_event, accounts=project.config.account_map()
         )
@@ -248,7 +259,7 @@ def _resolve_attach_targets(
 
     if build_res is not None:
         for raw_id in request.txn_ids:
-            event = find_event(build_res, raw_id)
+            event = _editable_event(build_res, raw_id)
             targets.append(
                 TransactionTarget(
                     txn_id=event.identity.value,
