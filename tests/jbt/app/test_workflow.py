@@ -77,6 +77,8 @@ def _write_checking_card_config(root: Path) -> None:
     (root / "rules.toml").write_text(
         "[[rule]]\n"
         'id = "income-rule"\n'
+        'equals = { event_kind = "transaction", event_state = "recognized" }\n'
+        'in = { review_state = ["unreviewed"] }\n'
         'contains = { description = "Invented income" }\n'
         'set = { category = "income" }\n',
         encoding="utf-8",

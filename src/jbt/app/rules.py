@@ -21,8 +21,9 @@ from jbt.domain.assignments import (
     LegCategoryAssignment,
 )
 from jbt.domain.ids import SemanticKey
-from jbt.domain.quantity import ReviewState
+from jbt.domain.quantity import EventState, ReviewState
 from jbt.domain.rules import MatchType, MatchValue, Operator, Predicate
+from jbt.model.events import EventKind
 from jbt.model.policy import Validity
 from jbt.model.rules import Rule, RuleAssignment
 
@@ -36,9 +37,9 @@ _FIELD_ALIASES: dict[str, tuple[str, MatchType]] = {
     "description": ("transactions.description_as_stated", MatchType.TEXT),
     "payee": ("transactions.payee", MatchType.TEXT),
     "narration": ("transactions.narration", MatchType.TEXT),
-    "event_kind": ("transactions.event_kind", MatchType.TEXT),
-    "event_state": ("transactions.event_state", MatchType.TEXT),
-    "review_state": ("transactions.review_state", MatchType.TEXT),
+    "event_kind": ("transactions.event_kind", MatchType.KEY),
+    "event_state": ("transactions.event_state", MatchType.KEY),
+    "review_state": ("transactions.review_state", MatchType.KEY),
     "account": ("postings.account_id", MatchType.KEY),
     "commodity": ("postings.commodity_id", MatchType.KEY),
     "category": ("postings.category_id", MatchType.KEY),
@@ -89,6 +90,9 @@ def _parse_predicates(
                 raise ConfigError(message)
             canonical, kind = _FIELD_ALIASES[field_alias]
             location = f"rule.{rule_id}.{op_name}.{field_alias}"
+            if operator == Operator.CONTAINS and kind != MatchType.TEXT:
+                message = f"{location}: contains requires descriptive text"
+                raise ConfigError(message)
             if operator == Operator.IN:
                 if not isinstance(raw_value, list) or not raw_value:
                     message = f"{location}: expected non-empty list"
@@ -176,6 +180,9 @@ def load_rules(root: Path, config: ProjectConfig) -> tuple[Rule, ...]:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     reject_unknown_keys(data, {"rule"}, RULES_FILENAME)
     references = {
+        "transactions.event_kind": {kind.value for kind in EventKind},
+        "transactions.event_state": {state.value for state in EventState},
+        "transactions.review_state": {state.value for state in ReviewState},
         "postings.account_id": set(config.account_map()),
         "postings.category_id": set(config.category_map()),
         "postings.commodity_id": config.currencies() | set(config.instrument_map()),
