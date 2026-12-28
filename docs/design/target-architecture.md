@@ -194,9 +194,9 @@ Only recognized financial events participate in booking. Recognition does not me
 
 ### Rules, links, and booking
 
-Rules use one schema and evaluation engine. They match the merged observation view in declared order. A typed field registry defines which model fields are assignable and whether the first matching assignment wins or matching values accumulate; rules cannot change source observations or identity. Record-targeted corrections apply last. Splitting a classified movement produces explicitly identified child legs whose totals conserve the original movement.
+[Standing rules](../developer/rules.md) match the original merged facts in declaration order. They cannot change source observations or identity. Guarded corrections apply after rules. Splitting a classified movement produces child legs whose totals conserve the original movement.
 
-Field-level provenance records which source, rule, or correction supplied the final value. An explanation replays the fold to show competing matches as well as the winner. Suggestions run outside the build and become inputs only after a human accepts a rule or correction.
+Transaction inspection identifies matching rules and recorded corrections. A match does not imply that the rule supplied every field it assigned. Detailed explanations and rule diagnostics are [deferred](../developer/deferred-scope.md).
 
 Links name participants and their roles: a transfer connects outgoing and incoming legs, an action settlement connects recognition to a receipt, and an evidence link identifies the original document. Link membership alone does not move inventory; the booked allocations must preserve each transferred slice.
 
@@ -238,8 +238,6 @@ Required checks cover source and model reconciliation, expected coverage, identi
 Every finding states the check, scope, observed and expected result, input references, and applicable policy. Distinguish `ok` (pass), `fail`, and `unverified` (not evaluable—for example, an account whose activity CSV supplies no balance assertions, or a valuation lacking a price).
 
 Not every finding prevents every output. Structural corruption, missing or corrupt vault objects, ambiguous identity, and invalid arithmetic cannot be waived. Coverage gaps, stale corrections, or uncategorized records remain visible in review; downstream consumers requiring complete coverage or categorization reject incomplete records. Do not add a "skip all checks" publication path.
-
-Unused or fully shadowed rules produce warnings. Corrections that reproduce the rule-derived value produce informational findings while retaining the decision. Both checks use the rule-only result and field provenance, so they need no separate mutable review database.
 
 Every sink consumes the same resolved model and may degrade only at its boundary. It cannot select new lots, infer a missing fact, or silently drop an unsupported event. Report its fidelity limitations explicitly.
 

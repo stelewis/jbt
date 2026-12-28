@@ -155,7 +155,7 @@ Use a statement with opening 100.00, credit 20.00, debit 5.00, and closing 115.0
 | Same correction key survives but guarded source value changes | Correction is not applied blindly |
 | Importer changes row ordering or adds an unrelated field | Stable targets remain stable where evidence permits; ambiguous bindings fail visibly |
 | Two corrections conflict; later entry retracts one | Explicit journal order and retraction determine the result without deleting history |
-| Rule stops matching or correction becomes redundant | Diagnostic, not loss of the recorded decision |
+| A rule now assigns the same category as a guarded correction | The correction remains recorded and still applies if the rule later stops matching and the guard still holds |
 | An unclassified backlog remains | Working output exposes its status; a report requiring classification rejects it |
 | A source field is unsupported, or a PDF cannot be parsed | Bytes can be archived; unsupported economic content is not certified as absent |
 | Account number changes without a new economic account | Acquisition binding preserves account identity |
