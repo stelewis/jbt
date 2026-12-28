@@ -413,10 +413,8 @@ def _transaction_movement(
         payee=payload.payee,
         narration=payload.description,
         legs=legs,
-        is_transfer=False,
         dates=dates_tuple,
         times=tuple(times.items()),
-        transaction_type=None,
         movement_interval=movement_interval,
         description=payload.description,
     )

@@ -115,12 +115,10 @@ def movement(
                 role=PostingRole.CASH,
             ),
         ),
-        False,  # noqa: FBT003
         (date(2026, 1, day), None, None, None, None)
         if state == EventState.PENDING
         else (None, None, date(2026, 1, day), None, None),
         (),
-        None,
         JANUARY,
         effective_role=TimeRole.AUTHORIZED
         if state == EventState.PENDING

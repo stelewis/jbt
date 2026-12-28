@@ -188,15 +188,7 @@ def _action_step(
     positions: frozenset[SemanticKey],
 ) -> None:
     selected = event.selected_source
-    companion = event.action_movement_source
     sequence = index.sequences.get(selected) if selected is not None else None
-    alternate = index.sequences.get(companion) if companion is not None else None
-    if companion in index.inputs.invalid_sequences or (
-        sequence is not None
-        and alternate is not None
-        and replace(sequence, record=alternate.record) != alternate
-    ):
-        description.block(FindingCode.SEQUENCE_EVIDENCE, event)
     footprint = {}
     try:
         scope = action_scope(action, event.when, index.scopes)
@@ -209,7 +201,7 @@ def _action_step(
         replace(
             _step(event, OperationKind.ACTION),
             unresolved_positions=frozenset(footprint) | positions,
-            source_sequence=sequence or alternate,
+            source_sequence=sequence,
         )
     )
 

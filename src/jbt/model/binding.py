@@ -230,9 +230,7 @@ def bind(
             findings.append(Finding(leg, movement.source_record, blocking=True))
         else:
             legs.append(leg)
-    if movement.action is not None:
-        bound = tuple(legs)
-    elif is_exchange(tuple(legs)):
+    if is_exchange(tuple(legs)):
         bound = (*legs, *(c for leg in legs for c in _exchange_components(leg)))
     else:
         bound = tuple(item for leg in legs for item in (leg, _boundary(leg)))

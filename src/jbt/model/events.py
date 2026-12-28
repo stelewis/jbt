@@ -106,7 +106,6 @@ class Event:
     description: str | None = None
     rules: tuple[tuple[RuleField, tuple[RecordId, ...]], ...] = ()
     action: CorporateAction | None = None
-    action_movement_source: RecordId | None = None
     opening_offset: SemanticKey | None = None
 
     def leg_id(self, leg: Leg) -> RecordId:

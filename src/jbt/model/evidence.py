@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from datetime import date
 
-    from jbt.domain.actions import CorporateAction
     from jbt.domain.identity import AcquiredAnchor, SourceKeyAnchor
     from jbt.domain.ids import RecordId, SemanticKey
     from jbt.domain.inventory import BrokerMatch, Money, PostingRole, StatedComponent
@@ -60,14 +59,11 @@ class Movement:
     payee: str | None
     narration: str | None
     legs: tuple[SourceLeg, ...]
-    is_transfer: bool
     dates: tuple[date | None, ...]
     times: tuple[tuple[TimeRole, TimeObservation], ...]
-    transaction_type: str | None
     movement_interval: Validity | None
     description: str | None = None
     observations: tuple[tuple[SemanticKey, MatchValue], ...] = ()
-    action: CorporateAction | None = None
 
     @property
     def download(self) -> tuple[SemanticKey, str]:
