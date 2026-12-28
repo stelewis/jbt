@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from datetime import date
-
-    from jbt.domain.identity import Occurrence
     from jbt.domain.ids import RecordId, SemanticKey
     from jbt.domain.numbers import ExactDecimal
 
@@ -66,36 +63,9 @@ type Effect = UnitsEffect | CashEffect | BasisEffect
 
 
 @dataclass(frozen=True, slots=True)
-class Settlement:
-    """One named posting in a separately evidenced cash movement."""
-
-    event: Occurrence
-    posting: SemanticKey
-
-
-@dataclass(frozen=True, slots=True)
 class CorporateAction:
     """The retained terms of one provenance-bearing event."""
 
     kind: ActionKind
     commodity: SemanticKey
     effects: tuple[Effect, ...]
-    announcement: date | None
-    record: date | None
-    payment: date | None
-    settlement: Settlement | None
-
-    def facts(self) -> dict[str, object]:
-        """Return the retained terms in the canonical review value vocabulary."""
-        return {
-            **asdict(self),
-            "effects": [asdict(effect) for effect in self.effects],
-            **{
-                key: value.isoformat() if value is not None else None
-                for key, value in (
-                    ("announcement", self.announcement),
-                    ("record", self.record),
-                    ("payment", self.payment),
-                )
-            },
-        }

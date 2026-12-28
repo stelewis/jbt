@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from jbt.domain.identity import transit_pool_id
 from jbt.domain.inventory import (
     BookingMethod,
-    CarryingComponent,
     CategoryKind,
     FeeMethod,
     FeeTreatment,
@@ -19,7 +18,7 @@ from jbt.domain.inventory import (
 from jbt.model.policy import Position, PositionPurpose, Validity
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
     from datetime import date
 
     from jbt.domain.ids import RecordId, SemanticKey
@@ -123,33 +122,16 @@ class Pool:
     transfer: RecordId | None
     rounding: RoundingPolicy
     treatment: FeeTreatment
-    eligible: frozenset[RecordId]
-
-
-@dataclass(frozen=True, slots=True)
-class Quote:
-    """Component-specific rate in target units per source unit."""
-
-    source: SemanticKey
-    target: SemanticKey
-    rate: ExactDecimal
-    rounding: RoundingPolicy
-    evidence: tuple[RecordId, ...]
-
-    def convert(self, amount: ExactDecimal) -> ExactDecimal:
-        """Round once in the target component's denomination."""
-        return amount.rational().multiply(self.rate.rational()).round(self.rounding)
 
 
 @dataclass(frozen=True, slots=True)
 class PoolPolicy:
-    """A dated declaration with explicit contribution eligibility."""
+    """Bind a position to its average-cost pool."""
 
     pool: Pool
     position: SemanticKey
     booking: RecordId
     validity: Validity
-    quotes: Mapping[tuple[RecordId, CarryingComponent], Quote]
 
     def for_leg(self, leg: Leg) -> Pool:
         """Transit gets a distinct published balance per stable transfer key."""
@@ -254,7 +236,6 @@ class PolicyIndex:
         self.fees = {p.declaration: p for p in inputs.fees}
         self.scopes = {s.revision: s for s in inputs.action_scopes}
         self.sequences = {s.record: s for s in inputs.source_sequences}
-        self.pool_declarations = {p.pool.declaration: p for p in inputs.pools}
         self.positions: dict[SemanticKey, list[PositionPolicy]] = defaultdict(list)
         for policy in inputs.positions:
             self.positions[policy.position].append(policy)

@@ -249,10 +249,6 @@ def corporate_action_events_and_scopes(
             kind=cfg.action,
             commodity=SemanticKey(cfg.instrument),
             effects=tuple(effects),
-            announcement=None,
-            record=None,
-            payment=None,
-            settlement=None,
         )
         key = f"corporate-action-{cfg.id}"
         anchor = AuthoredAnchor(SemanticKey(key))

@@ -22,7 +22,6 @@ from jbt.model.booking.transfers import movements
 from jbt.model.events import EventKind, is_exchange
 from jbt.model.findings import Finding, FindingCode
 from jbt.model.policy import PositionPurpose
-from jbt.model.resolution import MemberRole
 
 if TYPE_CHECKING:
     from jbt.domain.actions import CorporateAction
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     )
     from jbt.model.booking.transfers import Movement
     from jbt.model.events import Event, Leg
-    from jbt.model.resolution import Resolution
 
 
 @dataclass(slots=True)
@@ -185,10 +183,7 @@ def _action_step(
     description: Description,
     event: Event,
     action: CorporateAction,
-    positions: frozenset[SemanticKey],
 ) -> None:
-    selected = event.selected_source
-    sequence = index.sequences.get(selected) if selected is not None else None
     footprint = {}
     try:
         scope = action_scope(action, event.when, index.scopes)
@@ -200,8 +195,7 @@ def _action_step(
     description.steps.append(
         replace(
             _step(event, OperationKind.ACTION),
-            unresolved_positions=frozenset(footprint) | positions,
-            source_sequence=sequence,
+            unresolved_positions=frozenset(footprint),
         )
     )
 
@@ -271,6 +265,9 @@ def describe(index: PolicyIndex, events: tuple[Event, ...]) -> Description:
     for event in events:
         if event.state != EventState.RECOGNIZED or event.kind == EventKind.NOTE:
             continue
+        if event.action is not None:
+            _action_step(index, description, event, event.action)
+            continue
         positions: dict[SemanticKey, list[Leg]] = defaultdict(list)
         for leg in event.legs:
             if leg.position is not None:
@@ -278,18 +275,12 @@ def describe(index: PolicyIndex, events: tuple[Event, ...]) -> Description:
         found = len(description.findings)
         if event.selected_source in index.inputs.invalid_sequences:
             description.block(FindingCode.SEQUENCE_EVIDENCE, event)
-        if event.action is not None:
-            _action_step(index, description, event, event.action, frozenset(positions))
-        else:
-            _movement_step(index, description, event, positions, found)
+        _movement_step(index, description, event, positions, found)
     return description
 
 
-def causality(
-    steps: tuple[Step, ...], resolution: Resolution
-) -> tuple[Dependency, ...]:
-    """Openings precede same-day use; transfers depart before they arrive."""
-    by_event = {step.event: step for step in steps}
+def opening_dependencies(steps: tuple[Step, ...]) -> tuple[Dependency, ...]:
+    """Openings precede same-day use of their positions."""
     positions: dict[SemanticKey, list[Step]] = defaultdict(list)
     for step in steps:
         for position in step.footprint:
@@ -302,29 +293,5 @@ def causality(
             for opening in openings
             for step in members
             if step.operation != OperationKind.OPENING and step.when == opening.when
-        )
-    posting_events = {
-        event.leg_id(leg): event.identity
-        for event in resolution.events
-        for leg in event.legs
-    }
-    for link in resolution.links:
-        sides = {MemberRole.OUTGOING: set(), MemberRole.INCOMING: set()}
-        for member in link.members:
-            if member.role not in sides:
-                continue
-            if not isinstance(member.identity, RecordId):
-                message = "transfer_posting_identity_required"
-                raise TypeError(message)
-            sides[member.role].add(posting_events[member.identity])
-        edges.update(
-            Dependency(
-                by_event[before].identity,
-                by_event[after].identity,
-                ConstraintKind.CAUSALITY,
-            )
-            for before in sides[MemberRole.OUTGOING]
-            for after in sides[MemberRole.INCOMING]
-            if before != after and before in by_event and after in by_event
         )
     return tuple(edges)

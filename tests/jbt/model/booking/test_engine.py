@@ -385,10 +385,6 @@ def test_cash_in_lieu_requires_known_released_principal_and_capitalized_fees(
             ActionKind.RETURN_OF_CAPITAL,
             shares.commodity,
             (distribution,),
-            None,
-            None,
-            None,
-            None,
         ),
     )
     reverse = replace(
@@ -409,10 +405,6 @@ def test_cash_in_lieu_requires_known_released_principal_and_capitalized_fees(
                 ),
                 replace(distribution, per_unit=ExactDecimal.parse("80")),
             ),
-            None,
-            None,
-            None,
-            None,
         ),
     )
     events = (

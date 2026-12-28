@@ -2,14 +2,12 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from jbt.domain.identity import child_id
 from jbt.domain.ids import RecordId, RecordKind, SemanticKey
 from jbt.domain.inventory import (
     ZERO,
-    CarryingComponent,
     Components,
     FeeTreatment,
     Money,
@@ -125,7 +123,6 @@ class Change[Asset: Lot | Pool = Lot]:
     components: Components
     fees: tuple[FeeChange, ...]
     transfer: RecordId | None = None
-    action: RecordId | None = None
 
 
 type BookChange = Change[Lot] | Change[Pool]
@@ -153,48 +150,6 @@ class Disposal:
         ):
             return cost, None
         return cost, total((self.proceeds.amount, negate(cost), negate(self.fees)))
-
-
-@dataclass(frozen=True, slots=True)
-class Conversion:
-    """A contribution's exact amounts under an evidenced quote."""
-
-    allocation: RecordId
-    declaration: RecordId
-    component: CarryingComponent
-    source: Money[SemanticKey]
-    target: Money[SemanticKey]
-    rate: ExactDecimal
-    evidence: tuple[RecordId, ...]
-
-
-class TargetKind(StrEnum):
-    """Address space for one applied action term."""
-
-    ALLOCATION = "inventory_allocation"
-    CHANGE = "inventory_change"
-    DISPOSAL = "disposal"
-    POSTING = "posting"
-
-
-class ApplicationRole(StrEnum):
-    """Distinguish recognition and settlement of the same cash term."""
-
-    INVENTORY = "inventory"
-    CONSIDERATION = "consideration"
-    SETTLEMENT = "settlement"
-
-
-@dataclass(frozen=True, slots=True)
-class Application:
-    """Exactly what a term determined, at the step that applied it."""
-
-    effect: RecordId
-    target: RecordId
-    kind: TargetKind
-    step: RecordId
-    role: ApplicationRole
-    declaration: RecordId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,7 +212,6 @@ class CostResult:
     result: Leg | None = None
     issues: tuple[InventoryIssue, ...] = ()
     pool_updates: tuple[Holding[Pool], ...] = ()
-    conversions: tuple[Conversion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

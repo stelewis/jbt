@@ -1,71 +1,20 @@
 """The typed context of one quantity resolution and its result."""
 
 from dataclasses import dataclass, replace
-from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from jbt.domain.quantity import EventState
-from jbt.model.events import Determination, Event, ResolutionStatus
 from jbt.model.findings import Finding, FindingCode
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from collections.abc import Set as AbstractSet
     from datetime import date
 
-    from jbt.domain.ids import EntityId, RecordId, SemanticKey
+    from jbt.domain.ids import EntityId, RecordId
+    from jbt.model.events import Determination, Event
     from jbt.model.evidence import Movement, SourceRevision
     from jbt.model.policy import Binding, Position, Symbol
     from jbt.model.rules import Evaluation, Rule
-
-
-class LinkKind(StrEnum):
-    """Reviewed quantity relations, independent of event kind."""
-
-    TRANSFER = "transfer"
-    DOCUMENT = "document"
-    LIFECYCLE = "lifecycle"
-    ACTION_SETTLEMENT = "action_settlement"
-
-
-class MemberRole(StrEnum):
-    """Participant meanings in the supported reviewed relations."""
-
-    OUTGOING = "outgoing"
-    INCOMING = "incoming"
-    SUBJECT = "subject"
-    EVIDENCE = "evidence"
-    PREDECESSOR = "predecessor"
-    FEE = "fee"
-    ACTION = "action"
-    CASH = "cash"
-
-
-class MemberKind(StrEnum):
-    """Published address spaces for supported link participants."""
-
-    TRANSACTION = "transaction"
-    POSTING = "posting"
-    BLOB = "blob"
-
-
-@dataclass(frozen=True, slots=True)
-class LinkMember:
-    """One explicitly addressed participant in a reviewed relation."""
-
-    role: MemberRole
-    kind: MemberKind
-    identity: RecordId | str
-
-
-@dataclass(frozen=True, slots=True)
-class Link:
-    """A relation with no independent participation or quantity effects."""
-
-    key: SemanticKey
-    kind: LinkKind
-    members: tuple[LinkMember, ...]
-    decision: RecordId
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +39,6 @@ class Resolution:
     determinations: tuple[Determination, ...]
     findings: tuple[Finding, ...]
     rules: tuple[Evaluation, ...] = ()
-    links: tuple[Link, ...] = ()
 
     @property
     def events(self) -> tuple[Event, ...]:
@@ -108,18 +56,6 @@ class Resolution:
             determinations=tuple(
                 replace(d, event=events[d.identity])
                 if d.event is not None and d.identity in events
-                else d
-                for d in self.determinations
-            ),
-        )
-
-    def blocking(self, identities: AbstractSet[str]) -> Resolution:
-        """Mark determinations as blocked while retaining their events."""
-        return replace(
-            self,
-            determinations=tuple(
-                replace(d, status=ResolutionStatus.BLOCKED)
-                if d.identity.value in identities
                 else d
                 for d in self.determinations
             ),

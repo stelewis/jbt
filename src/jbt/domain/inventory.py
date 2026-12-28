@@ -155,14 +155,6 @@ class Components:
     expensed_fee: ExactDecimal | None
 
 
-class CarryingComponent(StrEnum):
-    """Components of a lot or pool balance, distinct from source leg evidence."""
-
-    PRINCIPAL = "principal"
-    CAPITALIZED_FEE = "capitalized_fee"
-    EXPENSED_FEE = "expensed_fee"
-
-
 ZERO = ExactDecimal("0", 0, None)
 
 

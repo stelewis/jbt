@@ -29,7 +29,6 @@ from jbt.model.booking.records import (
     InventoryBlockedError,
     Weight,
 )
-from jbt.model.booking.settlement import settlement_application
 from jbt.model.booking.steps import shortage_code
 from jbt.model.booking.trade import trade_terms
 from jbt.model.booking.transfers import TransitLedger, transfer
@@ -46,12 +45,10 @@ if TYPE_CHECKING:
     from jbt.model.booking.ordering import Order
     from jbt.model.booking.policy import OpeningLot, PolicyIndex
     from jbt.model.booking.records import (
-        Application,
         BookChange,
         CostLeg,
         InventoryIssue,
     )
-    from jbt.model.booking.settlement import Settlements
     from jbt.model.booking.steps import Step
     from jbt.model.events import Event
 
@@ -203,14 +200,11 @@ class Replay:
         index: PolicyIndex,
         description: Description,
         events: dict[RecordId, Event],
-        settlements: Settlements,
     ) -> None:
         """Start from empty balances and the descriptors to book."""
         self.index = index
         self.description = description
         self.events = events
-        self.settlements = settlements
-        self.by_event = {step.event: step for step in description.steps}
         self.inventory = Inventory()
         self.transit = TransitLedger(description.transfers.values())
         self.openings: dict[RecordId, list[OpeningLot]] = defaultdict(list)
@@ -230,7 +224,6 @@ class Replay:
         self.changes: list[BookChange] = []
         self.results: list[CostResult] = []
         self.actions: list[ActionResult] = []
-        self.settled: list[Application] = []
 
     def run(self, ordering: Order) -> None:
         """Replay every step the ordering could serialize."""
@@ -302,8 +295,6 @@ class Replay:
         self.actions.append(applied)
 
     def _determine_action(self, step: Step, event: Event) -> ActionResult:
-        if event.identity in self.settlements.invalid:
-            raise ActionError(FindingCode.ACTION_SETTLEMENT)
         scope, footprint = self.description.actions[event.identity]
         if event.action is not None and any(
             key in self.unknown_openings
@@ -320,18 +311,6 @@ class Replay:
             for leg in applied.event.legs
         ):
             raise ActionError(FindingCode.BOOKING_POLICY)
-        if (settlement := self.settlements.targets.get(event.identity)) is not None:
-            if settlement.event not in self.by_event:
-                # A settlement needs a financial payment step.
-                raise ActionError(FindingCode.ACTION_SETTLEMENT)
-            self.settled.append(
-                settlement_application(
-                    applied.event,
-                    self.events[settlement.event],
-                    settlement,
-                    self.by_event[settlement.event],
-                )
-            )
         return applied
 
     def _move_quantity(self, position: SemanticKey, amount: ExactDecimal) -> None:
@@ -479,7 +458,7 @@ class Replay:
             return acquired
         return contribute(
             entry,
-            self.index.pool_declarations[cost.pool.declaration],
+            cost.pool,
             acquired,
             balances.pools.get(cost.location),
         )

@@ -204,7 +204,6 @@ def build_policies(
                         transfer=None,
                         rounding=_DEFAULT_ROUNDING,
                         treatment=inst.acquisition_fees,
-                        eligible=frozenset(),
                     )
                     pool_policies.append(
                         PoolPolicy(
@@ -212,7 +211,6 @@ def build_policies(
                             position=ipos,
                             booking=book_decl,
                             validity=unbounded,
-                            quotes={},
                         )
                     )
             pos_policies.append(

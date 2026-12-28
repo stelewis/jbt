@@ -4,12 +4,10 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from jbt.domain.ids import RecordId
-from jbt.model.booking.describe import causality, describe
+from jbt.model.booking.describe import describe, opening_dependencies
 from jbt.model.booking.ordering import order
 from jbt.model.booking.policy import PolicyIndex
 from jbt.model.booking.replay import Replay
-from jbt.model.booking.settlement import normalize_payments, settlement_targets
-from jbt.model.booking.steps import ConstraintKind, Dependency
 from jbt.model.events import ResolutionStatus
 from jbt.model.findings import Finding, FindingCode
 
@@ -17,9 +15,7 @@ if TYPE_CHECKING:
     from jbt.model.booking.ordering import Order
     from jbt.model.booking.policy import BookInputs
     from jbt.model.booking.records import (
-        Application,
         BookChange,
-        Conversion,
         Disposal,
         FeeAllocation,
         InventoryIssue,
@@ -40,8 +36,6 @@ class Book:
     fees: tuple[FeeAllocation, ...]
     disposals: tuple[Disposal, ...]
     issues: tuple[InventoryIssue, ...]
-    applications: tuple[Application, ...]
-    conversions: tuple[Conversion, ...]
 
 
 def _unsafe_checks(
@@ -102,37 +96,20 @@ def book(inputs: BookInputs, resolution: Resolution) -> Book:
     """Book the resolved events in proven economic order."""
     index = PolicyIndex(inputs)
     events = {event.identity: event for event in resolution.events}
-    settlements = settlement_targets(resolution, events)
-    payment_findings = normalize_payments(index, events, settlements.targets)
-    description = describe(index, tuple(events.values()))
+    description = describe(index, resolution.events)
     steps = tuple(description.steps)
-    invalid_events = {
-        f.scope for f in (*description.findings, *payment_findings) if f.blocking
-    }
-    by_event = {step.event: step for step in steps}
+    invalid_events = {f.scope for f in description.findings if f.blocking}
     ordering = order(
         steps,
-        (
-            *causality(steps, resolution),
-            *(
-                Dependency(
-                    by_event[action].identity,
-                    by_event[target.event].identity,
-                    ConstraintKind.CAUSALITY,
-                )
-                for action, target in settlements.targets.items()
-                if action in by_event and target.event in by_event
-            ),
-        ),
+        opening_dependencies(steps),
         invalid=frozenset(s.identity for s in steps if s.event in invalid_events),
     )
-    replay = Replay(index, description, events, settlements)
+    replay = Replay(index, description, events)
     replay.run(ordering)
     booked = _booked_resolution(
         resolution,
         replay,
         (
-            *payment_findings,
             *description.findings,
             *ordering.findings,
             *replay.findings,
@@ -161,9 +138,4 @@ def book(inputs: BookInputs, resolution: Resolution) -> Book:
             for disposal in result.disposals
         ),
         tuple(replay.issues),
-        (
-            *(a for action in replay.actions for a in action.applications),
-            *(a for a in replay.settled if a.step not in replay.blocked),
-        ),
-        tuple(conversion for result in results for conversion in result.conversions),
     )

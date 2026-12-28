@@ -6,17 +6,11 @@ from typing import TYPE_CHECKING
 from jbt.domain.identity import child_id
 from jbt.domain.ids import RecordKind, SemanticKey
 from jbt.domain.inventory import (
-    ZERO,
-    CarryingComponent,
-    Components,
-    FeeTreatment,
-    Money,
     OperationKind,
 )
-from jbt.domain.quantity import exceeds, negate, total
+from jbt.domain.quantity import exceeds, negate
 from jbt.model.booking.lots import realize, require_book_currency
 from jbt.model.booking.records import (
-    Conversion,
     CostResult,
     Holding,
     opposite_holding,
@@ -28,9 +22,8 @@ from jbt.model.findings import FindingCode
 
 if TYPE_CHECKING:
     from jbt.domain.ids import RecordId
-    from jbt.domain.numbers import ExactDecimal
-    from jbt.model.booking.policy import Pool, PoolPolicy
-    from jbt.model.booking.records import BookChange, Change, Entry, FeeChange
+    from jbt.model.booking.policy import Pool
+    from jbt.model.booking.records import BookChange, Change, Entry
     from jbt.model.events import Event
 
 
@@ -56,95 +49,6 @@ def require_available(entry: Entry, current: Holding[Pool] | None) -> Holding[Po
     else:
         return current
     raise entry.blocked(code, pool=current)
-
-
-def _quote_total(
-    entry: Entry, policy: PoolPolicy, root: Holding, allocation: RecordId
-) -> tuple[dict[CarryingComponent, ExactDecimal | None], list[Conversion]]:
-    """Convert each nonzero carrying component under its own quote."""
-    source, pool = root.components, policy.pool
-    components = {
-        CarryingComponent.PRINCIPAL: source.principal,
-        CarryingComponent.CAPITALIZED_FEE: source.capitalized_fee,
-        CarryingComponent.EXPENSED_FEE: source.expensed_fee,
-    }
-    conversions = []
-    for kind, amount in components.items():
-        if amount is None or not amount.rational().numerator:
-            continue
-        quote = policy.quotes.get((root.asset.identity, kind))
-        if (
-            quote is None
-            or quote.source != root.asset.currency
-            or quote.target != pool.currency
-        ):
-            raise entry.blocked(FindingCode.POOL_CONVERSION, (root,))
-        converted = quote.convert(amount)
-        components[kind] = converted
-        conversions.append(
-            Conversion(
-                allocation,
-                pool.declaration,
-                kind,
-                Money(amount, quote.source),
-                Money(converted, quote.target),
-                quote.rate,
-                quote.evidence,
-            )
-        )
-    return components, conversions
-
-
-def _converted_fees(
-    policy: PoolPolicy,
-    root: Holding,
-    components: dict[CarryingComponent, ExactDecimal | None],
-) -> list[FeeChange]:
-    """Convert fee lineage so rounded slices sum to the component rate."""
-    running: dict[CarryingComponent, ExactDecimal] = {}
-    fees = []
-    for fee in root.fees:
-        if fee.book_amount is None or not fee.book_amount.rational().numerator:
-            fees.append(fee)
-            continue
-        if fee.allocation.treatment == FeeTreatment.ATTRIBUTION_ONLY:
-            fees.append(replace(fee, book_amount=None))
-            continue
-        kind = (
-            CarryingComponent.CAPITALIZED_FEE
-            if fee.allocation.treatment == FeeTreatment.CAPITALIZED
-            else CarryingComponent.EXPENSED_FEE
-        )
-        if components[kind] is None:
-            fees.append(replace(fee, book_amount=None))
-            continue
-        quote = policy.quotes[root.asset.identity, kind]
-        prior = running.get(kind, ZERO)
-        through = total((prior, fee.book_amount))
-        running[kind] = through
-        converted = total((quote.convert(through), negate(quote.convert(prior))))
-        fees.append(replace(fee, book_amount=converted))
-    return fees
-
-
-def _converted(
-    entry: Entry, policy: PoolPolicy, root: Holding, allocation: RecordId
-) -> tuple[Holding[Pool], list[Conversion]]:
-    """Restate one root in the pool's currency."""
-    pool = policy.pool
-    if root.asset.currency == pool.currency:
-        return Holding(pool, root.units, root.components, root.fees), []
-    components, conversions = _quote_total(entry, policy, root, allocation)
-    fees = _converted_fees(policy, root, components)
-    return (
-        Holding(
-            pool,
-            root.units,
-            Components(*(components[kind] for kind in CarryingComponent)),
-            tuple(fees),
-        ),
-        conversions,
-    )
 
 
 def _pool_pair(
@@ -180,27 +84,25 @@ def _pool_pair(
 
 def contribute(
     entry: Entry,
-    policy: PoolPolicy,
+    pool: Pool,
     acquired: CostResult,
     current: Holding[Pool] | None,
 ) -> CostResult:
     """Enter every root in the pool in the same step as its creation."""
-    pool = policy.pool
     require_current(entry, current)
-    changes, conversions = [], []
+    changes = []
     for root in acquired.updates:
-        if pool.eligible and root.asset.identity not in pool.eligible:
-            raise entry.blocked(FindingCode.POOL_ELIGIBILITY, (root,))
+        if root.asset.currency != pool.currency:
+            raise entry.blocked(FindingCode.POOL_CONVERSION, (root,))
         # A second allocation contributes the root without duplicating units.
         source = entry.change(opposite_holding(root), reduction=True)
         allocation = child_id(
             source.allocation, RecordKind.ALLOCATION, SemanticKey("pool-entry")
         )
-        target, converted = _converted(entry, policy, root, allocation)
+        target = Holding(pool, root.units, root.components, root.fees)
         changes.extend(
             _pool_pair(entry, source, target, allocation=allocation, contribution=True)
         )
-        conversions.extend(converted)
         current = receive_holding(current, target)
     if current is None:
         raise entry.blocked(FindingCode.OPENING_LOTS)
@@ -209,7 +111,6 @@ def contribute(
         changes=(*acquired.changes, *changes),
         updates=(),
         pool_updates=(current,),
-        conversions=tuple(conversions),
     )
 
 
@@ -235,10 +136,6 @@ def move_pool(
         or right is None
         or left.currency != right.currency
         or left.treatment != right.treatment
-        or (
-            right.eligible
-            and (not left.eligible or not left.eligible <= right.eligible)
-        )
         or target.cost.leg.broker_lot is not None
         or target.cost.leg.matches
     ):

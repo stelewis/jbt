@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from jbt.domain.actions import ActionKind
-from jbt.domain.identity import action_id, child_id
+from jbt.domain.identity import child_id
 from jbt.domain.ids import RecordKind, SemanticKey
 from jbt.domain.inventory import (
     ZERO,
@@ -31,11 +31,8 @@ from jbt.model.booking.action_terms import (
     require,
 )
 from jbt.model.booking.records import (
-    Application,
-    ApplicationRole,
     Change,
     Disposal,
-    TargetKind,
     Weight,
     opposite_holding,
     receive_holding,
@@ -46,7 +43,7 @@ from jbt.model.findings import FindingCode
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from jbt.domain.actions import CashEffect, CorporateAction, Effect
+    from jbt.domain.actions import CashEffect, CorporateAction
     from jbt.domain.ids import RecordId
     from jbt.domain.numbers import ExactDecimal
     from jbt.model.booking.action_outputs import Output, Plan
@@ -66,7 +63,6 @@ class ActionResult:
     changes: tuple[Change, ...]
     updates: tuple[tuple[SemanticKey, Holding], ...]
     disposals: tuple[Disposal, ...]
-    applications: tuple[Application, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +79,6 @@ class _Replay:
     def __init__(self, step: Step, event: Event) -> None:
         self.step = step
         self.event = event
-        self.action = action_id(event.identity)
         self.legs: dict[SemanticKey, Leg] = {}
         self.deltas: dict[SemanticKey, list[ExactDecimal]] = defaultdict(list)
         self.weights: dict[
@@ -92,22 +87,8 @@ class _Replay:
         self.changes: list[Change] = []
         self.updates: dict[tuple[SemanticKey, RecordId], Holding] = {}
         self.disposals: list[Disposal] = []
-        self.applications: set[Application] = set()
         self.basis: dict[SemanticKey, list[ExactDecimal]] = defaultdict(list)
         self.categories: set[tuple[SemanticKey | None, RecordId]] = set()
-        self.observed: dict[SemanticKey, Leg] = {}
-        for leg in event.legs:
-            require(
-                leg.position is not None
-                and leg.position not in self.observed
-                and leg.kind == LegKind.POSITION
-                and leg.source_leg is None
-                and not leg.components
-                and leg.transfer is None,
-                FindingCode.ACTION_UNITS,
-            )
-            if leg.position is not None:
-                self.observed[leg.position] = leg
 
     def posting(
         self, position: ActionPosition, amount: ExactDecimal, role: PostingRole
@@ -115,7 +96,7 @@ class _Replay:
         key = position.location.key
         leg = self.legs.get(key)
         if leg is None:
-            leg = self.observed.get(key) or Leg(
+            leg = Leg(
                 SemanticKey(f"action:{key.value}"),
                 LegKind.POSITION,
                 position.location.commodity,
@@ -132,19 +113,6 @@ class _Replay:
         )
         self.deltas[key].append(amount)
         return self.event.leg_id(leg)
-
-    def apply(
-        self, effect: Effect, target: RecordId, kind: TargetKind, role: ApplicationRole
-    ) -> None:
-        self.applications.add(
-            Application(
-                child_id(self.action, RecordKind.EFFECT, effect.key),
-                target,
-                kind,
-                self.step.identity,
-                role,
-            )
-        )
 
     def change(
         self,
@@ -166,7 +134,6 @@ class _Replay:
             holding.units,
             holding.components,
             holding.fees,
-            action=self.action,
         )
         self.changes.append(change)
         for kind, amount in (
@@ -221,13 +188,6 @@ class _Replay:
     def _deliver(
         self, origin: _Origin, holding: Holding, output: Output, target: Holding | None
     ) -> None:
-        if output.effect is not None:
-            self.apply(
-                output.effect,
-                origin.allocation,
-                TargetKind.ALLOCATION,
-                ApplicationRole.INVENTORY,
-            )
         if target is None:
             return
         if target.asset.identity != holding.asset.identity:
@@ -256,9 +216,6 @@ class _Replay:
             )
             if output.principal is not None:
                 self.basis[basis.key].append(output.principal)
-            self.apply(
-                basis, change.identity, TargetKind.CHANGE, ApplicationRole.INVENTORY
-            )
 
     def _consideration(
         self,
@@ -293,9 +250,6 @@ class _Replay:
             ),
         )
         self.disposals.append(disposal)
-        self.apply(
-            cash, disposal.identity, TargetKind.DISPOSAL, ApplicationRole.CONSIDERATION
-        )
 
     def convert_quantity(
         self,
@@ -314,11 +268,7 @@ class _Replay:
         )
         (output,) = outputs
         self.posting(item.position, negate(item.units), PostingRole.PRINCIPAL)
-        target = self.posting(output.position, output.units, PostingRole.PRINCIPAL)
-        if output.effect is not None:
-            self.apply(
-                output.effect, target, TargetKind.POSTING, ApplicationRole.INVENTORY
-            )
+        self.posting(output.position, output.units, PostingRole.PRINCIPAL)
 
     def pay(
         self,
@@ -336,33 +286,23 @@ class _Replay:
             raise ActionError(FindingCode.ACTION_SETTLEMENT)
         posting = self.posting(position, payment, PostingRole.CASH)
         self.weights[posting, WeightKind.CONSIDERATION, cash.commodity].append(payment)
-        self.apply(cash, posting, TargetKind.POSTING, ApplicationRole.CONSIDERATION)
-
-    def _legs(self) -> list[Leg]:
-        require(self.observed.keys() <= self.legs.keys(), FindingCode.ACTION_UNITS)
-        legs = []
-        for position, leg in self.legs.items():
-            amount = total(self.deltas[position])
-            if position in self.observed:
-                require(equal(leg.amount, amount), FindingCode.ACTION_UNITS)
-                legs.append(leg)
-            else:
-                legs.append(replace(leg, amount=amount))
-        return legs
 
     def finish(self) -> ActionResult:
         """Balance weights, booking any realized residual as a book result."""
-        legs = self._legs()
+        legs = [
+            replace(leg, amount=total(self.deltas[position]))
+            for position, leg in self.legs.items()
+        ]
         weights = [
             Weight(
                 posting,
                 SemanticKey(f"{kind.value}:{currency.value}"),
                 kind,
-                total(amounts),
+                amount,
                 currency,
             )
             for (posting, kind, currency), amounts in self.weights.items()
-            if not equal(total(amounts), ZERO)
+            if not equal(amount := total(amounts), ZERO)
         ]
         by_currency: dict[SemanticKey, list[ExactDecimal]] = defaultdict(list)
         for weight in weights:
@@ -406,12 +346,6 @@ class _Replay:
                 (position, holding) for (position, _), holding in self.updates.items()
             ),
             tuple(self.disposals),
-            tuple(
-                sorted(
-                    self.applications,
-                    key=lambda row: (row.effect.value, row.target.value),
-                )
-            ),
         )
 
 

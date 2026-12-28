@@ -180,12 +180,9 @@ def child_id(parent: RecordId, kind: RecordKind, key: SemanticKey) -> RecordId:
         RecordKind.EVENT: {
             RecordKind.LEG,
             RecordKind.STEP,
-            RecordKind.ACTION,
             RecordKind.CHANGE,
         },
         RecordKind.LEG: {RecordKind.LOT, RecordKind.ORIGIN, RecordKind.LEG},
-        RecordKind.ACTION: {RecordKind.EFFECT},
-        RecordKind.EFFECT: {RecordKind.ALLOCATION, RecordKind.CHANGE},
         RecordKind.STEP: {RecordKind.ALLOCATION, RecordKind.CHANGE},
         RecordKind.ALLOCATION: {
             RecordKind.ALLOCATION,
@@ -209,11 +206,6 @@ def child_id(parent: RecordId, kind: RecordKind, key: SemanticKey) -> RecordId:
         ),
     )
     return RecordId(parent.entity, kind, digest)
-
-
-def action_id(event: RecordId) -> RecordId:
-    """Address an action separately from its transaction projection."""
-    return child_id(event, RecordKind.ACTION, SemanticKey("action"))
 
 
 def transit_pool_id(

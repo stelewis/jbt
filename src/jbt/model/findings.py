@@ -55,7 +55,6 @@ class FindingCode(StrEnum):
     SELECTION_REQUIRED = "lot_selection_required"
     TRANSFER_INVENTORY = "transfer_inventory_incompatible"
     POOL_POLICY = "pool_policy_missing_or_incompatible"
-    POOL_ELIGIBILITY = "pool_origin_ineligible"
     POOL_CONVERSION = "pool_component_conversion_invalid_or_missing"
 
 

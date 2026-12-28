@@ -120,10 +120,7 @@ def action_terms(action: CorporateAction) -> Terms:
         FindingCode.ACTION_TERMS,
     )
     terms = Terms(units, basis, cash[0] if cash else None)
-    require(
-        _valid_shape(action, terms) and (action.settlement is None or cash),
-        FindingCode.ACTION_TERMS,
-    )
+    require(_valid_shape(action, terms), FindingCode.ACTION_TERMS)
     return terms
 
 
