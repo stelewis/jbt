@@ -29,8 +29,8 @@ The declared checking account pays 5. Its position decreases by 5, but the balan
 
 ## Resolve competing assignments
 
-The first matching assignment wins for each transaction's `payee`, `narration` and `review`, and separately for each balancing leg's `category`. Assigning the original value still claims that field. `tags` accumulate across matching rules as a sorted union.
+The first matching assignment wins for each transaction's `payee`, `narration` and `review`, and separately for each balancing leg's `category`. Assigning the original value still claims that field. Supply `tags` in sorted order without duplicates. Matching rules contribute the union of their tags.
 
-For example, if two rules match the original payee and assign different categories, the first category wins. Both can contribute tags. A third rule matching only the newly assigned payee does not match. `jbt show` lists matched rules, not just those that won a field.
+For example, if two rules match the original payee and assign different categories, the first category wins. Both can contribute tags. A third rule matching only the newly assigned payee does not match. `jbt show` lists each matched rule once in declaration order, including rules that won no fields.
 
 Guarded corrections apply last. Scalar corrections override the corresponding rule values and correction tags add to existing tags. Changing a rule alone does not invalidate a guard on the original transaction. Use a reviewed split for a particular payment; standing splits and rule date ranges are [deferred](deferred-scope.md).

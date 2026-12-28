@@ -35,19 +35,19 @@ An alias for the same instrument does not transform inventory. A currency redeno
 
 A four-for-one split of 10 shares with total cost 1,000 produces 40 shares with the same origin and total cost, or 25 per share. It does not rewrite the original acquisition as 40 shares. For a spinoff with a reviewed 80:20 allocation, that 1,000 becomes 800 on the parent branch and 200 on the child; the distribution ratio alone does not supply 80:20. A cash-and-stock exchange need not conserve basis by subtracting all cash: its consideration and allocation rule determine the outcome.
 
-Original acquisition dates remain lineage facts. Whether a successor inherits a holding period for a particular tax purpose is analysis, not a claim that every merger preserves legal tax treatment. A quantity-only split preserves full lot identity; a branch-changing action can require selection review under [ADR 0004](0004-lot-selection-rebinding.md).
+Original acquisition dates remain lineage facts. Whether a successor inherits a holding period for a particular tax purpose is analysis, not a claim that every merger preserves legal tax treatment. A split of a quantity-only holding changes units without creating a cost lot.
 
-Basis applications identify exact inventory changes. A spinoff allocation can contain a source reduction, a retained-parent augmentation, and a new-child augmentation; pointing a basis term only at that allocation does not identify its beneficiary. Each declared basis amount is checked against its targeted change and book currency. This also distinguishes return-of-capital principal adjustments from unit transformations and disposals.
+A spinoff can reduce the source lot and create both a retained-parent balance and a child balance. Each declared basis term must name its output so booking can check the amount and currency against the correct branch.
 
 ### Reconcile action movements
 
-Position reconciliation includes action movements at their effective dates. The relevant equation is opening position plus evidenced ordinary movements **and actions** equals closing position; it is not an unchanged transaction-only sum with actions ignored. A split changes units by its stated ratio while retaining total economic basis when no other component changes; other actions need their own rules, not a generic numeric conservation test. Cash is recognized once: if a broker cash posting already records an action's payment, the action identifies that movement instead of creating a second receipt. The build checks supported action arithmetic and compares against independent statements or position assertions where available. Internal consistency cannot establish that the supplied ratio is true, and a statement balance alone cannot prove completeness of all intervening records.
+Position reconciliation includes action movements at their effective dates. Opening position plus ordinary movements **and actions** must equal the asserted closing position. A declared cash component books a receipt directly. It must not duplicate a separately imported payment: the build does not match the two. See the [inventory guide](../user/inventory.md) for supported declarations.
 
-Checks apply per affected origin and in aggregate: ratio arithmetic, complete successor mapping, eligible holdings, allocated totals under the chosen treatment, and cash correspondence. A missing allocation, unexplained residual, duplicate cash effect, or incompatible effective ordering blocks the affected booking. Position assertions test the resulting holdings; cash balances alone cannot certify a stock split.
+Checks apply per affected origin and in aggregate: ratio arithmetic, complete successor mapping, eligible holdings, allocated totals and cash terms. A missing allocation, unexplained residual, duplicate cash term or incompatible effective ordering blocks the affected booking. Internal consistency cannot establish that a supplied ratio is true. Cash balances alone cannot certify a stock split.
 
 ### Rendering
 
-The model owns the transformed positions and action lineage. The tabular sink separates action terms from applied inventory allocations and links each applied term to its determination. Exact applied totals survive even when a stated per-unit term is rounded. Readers replay the changes once rather than applying the ratio again. A ledger sink may render paired reductions and augmentations, carrying source acquisition information and successor lineage where the format allows it. Those entries express an already determined action; they do not authorize the sink to infer cost allocation or a new holding period.
+The declaration records the terms. Tabular outputs record the booked changes, which readers apply once without applying the ratio again. A ledger sink may render paired reductions and augmentations, carrying source acquisition information and successor lineage where the format allows it. Neither sink infers cost allocation or a new holding period.
 
 A sink that cannot represent a supported action without changing its meaning must report that limitation, not silently emit a new acquisition.
 
@@ -77,7 +77,7 @@ Rejected: splits, distributions, returns of capital, and taxable or mixed consid
 
 ### Infer a basis term's output from the transformation
 
-Rejected: several outputs can share a commodity or amount. An explicit inventory-change reference retains the reviewed selection without asking consumers to infer the intended branch from labels, totals, or ordering.
+Rejected: several outputs can share a commodity or amount. Naming the output in the declaration avoids guessing the intended branch from labels, totals or ordering.
 
 ## Related
 
