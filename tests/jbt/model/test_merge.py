@@ -2,7 +2,6 @@ from dataclasses import replace
 from datetime import date
 from hashlib import sha256
 from itertools import permutations
-from typing import TYPE_CHECKING
 
 import pytest
 
@@ -18,18 +17,12 @@ from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState
 from jbt.domain.time import TimeRole
-from jbt.model import correspondence
-from jbt.model.correspondence import overlapping_identities
-from jbt.model.enrichment import resolve
-from jbt.model.events import ResolutionStatus, SupportKind, event_dates
+from jbt.model.events import SupportKind, event_dates
 from jbt.model.evidence import Movement, RevisionAction, SourceLeg, SourceRevision
 from jbt.model.findings import FindingCode
 from jbt.model.merge import merge
 from jbt.model.policy import Binding, Position, Symbol, Validity
 from jbt.model.resolution import Inputs
-
-if TYPE_CHECKING:
-    from pytest_mock import MockerFixture
 
 ENTITY = EntityId("synthetic")
 ACCOUNT = SemanticKey("bank")
@@ -39,41 +32,12 @@ JANUARY = Validity(date(2026, 1, 1), date(2026, 2, 1))
 UNBOUNDED = Validity(None, None)
 
 
-@pytest.mark.parametrize("count", [32, 64])
-@pytest.mark.parametrize("case", ["keyed", "single_blob_keyless", "overlap"])
-def test_overlap_work_only_compares_keyless_records_from_other_downloads(
-    count: int,
-    case: str,
-    mocker: MockerFixture,
-) -> None:
-    movements = tuple(
-        movement("keyed", f"key-{index}", -5, locator=f"row-{index}")
-        for index in range(count)
-    )
-    if case != "keyed":
-        movements = (
-            *movements,
-            movement(
-                "other" if case == "overlap" else "keyed", None, -7, locator="keyless"
-            ),
-        )
-    context = inputs(movements)
-    groups = {
-        event_id(ENTITY, Occurrence(item.source_key or item.anchor, COMPONENT)): [item]
-        for item in movements
-    }
-    bindings = mocker.spy(correspondence, "resolve_binding")
-    comparisons = mocker.spy(correspondence, "_restates")
-    blocked = overlapping_identities(context, groups, set())
-    if case == "overlap":
-        assert blocked == {
-            event_id(ENTITY, Occurrence(movements[-1].anchor, COMPONENT))
-        }
-        assert bindings.call_count == len(movements)
-        assert comparisons.call_count == count
-    else:
-        assert blocked == set()
-        assert bindings.call_count == comparisons.call_count == 0
+def test_overlapping_keyless_download_cannot_displace_a_keyed_payment() -> None:
+    keyed_row = movement("first", "payment", -5)
+    unkeyed = movement("second", None, -5)
+    result = merge(inputs((unkeyed, keyed_row)))
+    assert result.blocked == (event_id(ENTITY, Occurrence(unkeyed.anchor, COMPONENT)),)
+    assert result.events[0].selected_source == keyed_row.source_record
 
 
 def digest(label: str) -> str:
@@ -126,10 +90,14 @@ def movement(
     )
 
 
-def inputs(movements: tuple[Movement, ...], **changes: object) -> Inputs:
+def inputs(
+    movements: tuple[Movement, ...],
+    *,
+    source_revisions: tuple[SourceRevision, ...] = (),
+) -> Inputs:
     scopes = {m.anchor.namespace for m in movements}
     policy = RecordId(ENTITY, RecordKind.DECLARATION_REVISION, digest("binding"))
-    context = Inputs(
+    return Inputs(
         ENTITY,
         date(2026, 2, 1),
         tuple(Binding(scope, SECTION, ACCOUNT, UNBOUNDED, policy) for scope in scopes),
@@ -149,8 +117,8 @@ def inputs(movements: tuple[Movement, ...], **changes: object) -> Inputs:
         (),
         movements,
         (),
+        source_revisions,
     )
-    return replace(context, **changes)
 
 
 def correction(
@@ -191,24 +159,6 @@ def test_causal_replacement_chain_keeps_original_id_without_date_or_arrival_orde
             }
 
 
-def test_future_source_event_retains_native_candidate_without_emitting_event() -> None:
-    source = movement("future", "A", -5)
-    source = replace(
-        source,
-        when=date(2026, 2, 20),
-        dates=(None, None, date(2026, 2, 20), None, None),
-    )
-    resolution = merge(inputs((source,)))
-    assert resolution.events == ()
-    (determination,) = resolution.determinations
-    assert determination.status == ResolutionStatus.RESOLVED
-    assert determination.event is None
-    (candidate,) = determination.candidates
-    assert candidate.identity == event_id(ENTITY, Occurrence(keyed(source), COMPONENT))
-    assert candidate.when == date(2026, 2, 20)
-    assert candidate.legs[0].amount.coefficient == "-5"
-
-
 @pytest.mark.parametrize("key", [None, "shared-id"])
 @pytest.mark.parametrize("download", ["download", "later-download"])
 def test_overlapping_activity_from_two_scopes_cannot_book_twice(
@@ -243,7 +193,7 @@ def test_deletion_retracts_original_family_not_a_later_reversal() -> None:
     original = replace(movement("first", "A", -5), dates=())
     deleted = replace(movement("second", "delete-A", -5, day=10), dates=())
     reversal = movement("third", "reversal", 5, day=20)
-    resolution = resolve(
+    resolution = merge(
         inputs(
             (reversal, deleted, original),
             source_revisions=(correction(deleted, original, RevisionAction.DELETE),),
@@ -332,13 +282,8 @@ def test_conflicting_or_cyclic_source_revision_evidence_blocks_every_affected_fa
     )
     resolution = merge(context)
     assert resolution.events == ()
-    assert all(d.status == ResolutionStatus.BLOCKED for d in resolution.determinations)
+    assert resolution.blocked
     assert any(f.code == FindingCode.SOURCE_REVISION for f in resolution.findings)
-    assert {
-        candidate.selected_source
-        for determination in resolution.determinations
-        for candidate in determination.candidates
-    } == {m.source_record for m in context.movements}
 
 
 def test_recognized_row_takes_precedence_over_pending_with_same_key() -> None:

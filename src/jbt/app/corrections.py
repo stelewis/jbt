@@ -283,4 +283,4 @@ def apply_corrections(
         changed[updated.identity] = updated
     if not changed:
         return resolution, tuple(stale)
-    return resolution.with_events(changed).reclassified(), tuple(stale)
+    return resolution.with_events(changed), tuple(stale)

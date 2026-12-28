@@ -31,16 +31,8 @@ class IdentityError(DomainError):
     """An identity or retained membership is invalid."""
 
 
-class GuardError(DomainError):
-    """A reviewed target is missing, retired, ambiguous, or changed."""
-
-
 class TemporalError(DomainError):
     """A temporal observation or required resolution is invalid."""
-
-
-class DecisionError(DomainError):
-    """A decision violates a located, payload-safe constraint."""
 
 
 class CanonicalError(DomainError):

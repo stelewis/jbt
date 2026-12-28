@@ -253,7 +253,8 @@ def parse_decimal(raw: object, *, location: str) -> ExactDecimal:
         raise ConfigError(message) from None
 
 
-def _require_str(mapping: Mapping[str, object], key: str, location: str) -> str:
+def require_str(mapping: Mapping[str, object], key: str, location: str) -> str:
+    """Read a nonblank identifier without surrounding whitespace."""
     value = mapping.get(key)
     if not isinstance(value, str) or not value.strip():
         message = f"{location}.{key}: expected non-empty string"
@@ -264,23 +265,22 @@ def _require_str(mapping: Mapping[str, object], key: str, location: str) -> str:
 def _optional_str(
     mapping: Mapping[str, object], key: str, location: str, *, default: str
 ) -> str:
-    if key not in mapping:
-        return default
-    value = mapping[key]
-    if not isinstance(value, str) or not value.strip():
-        message = f"{location}.{key}: expected non-empty string"
-        raise ConfigError(message)
-    return value.strip()
+    return require_str(mapping, key, location) if key in mapping else default
 
 
 def _nullable_str(mapping: Mapping[str, object], key: str, location: str) -> str | None:
+    return require_str(mapping, key, location) if key in mapping else None
+
+
+def optional_text(mapping: Mapping[str, object], key: str, location: str) -> str | None:
+    """Preserve literal descriptive text, including an empty string."""
     if key not in mapping:
         return None
     value = mapping[key]
-    if not isinstance(value, str) or not value.strip():
-        message = f"{location}.{key}: expected non-empty string"
+    if not isinstance(value, str):
+        message = f"{location}.{key}: expected string"
         raise ConfigError(message)
-    return value.strip()
+    return value
 
 
 def parse_date(value: object, location: str) -> date:
@@ -296,7 +296,8 @@ def parse_date(value: object, location: str) -> date:
     raise ConfigError(message)
 
 
-def _require_table(raw: object, location: str) -> Mapping[str, object]:
+def require_table(raw: object, location: str) -> Mapping[str, object]:
+    """Require a TOML table at the indicated location."""
     if not isinstance(raw, dict):
         message = f"{location}: expected table"
         raise ConfigError(message)
@@ -333,7 +334,7 @@ _OPENING_KEYS = frozenset({"date", "amount", "currency"})
 
 
 def _parse_opening(raw: object, location: str) -> OpeningConfig:
-    table = _require_table(raw, location)
+    table = require_table(raw, location)
     reject_unknown_keys(table, _OPENING_KEYS, location)
     when = parse_date(table.get("date"), f"{location}.date")
     amount = parse_decimal(table.get("amount"), location=f"{location}.amount")
@@ -354,7 +355,7 @@ def _parse_opening_lots(raw: object, location: str) -> tuple[OpeningLotConfig, .
     lots: list[OpeningLotConfig] = []
     for idx, item in enumerate(raw):
         loc = f"{location}[{idx}]"
-        table = _require_table(item, loc)
+        table = require_table(item, loc)
         reject_unknown_keys(
             table,
             {
@@ -372,7 +373,7 @@ def _parse_opening_lots(raw: object, location: str) -> tuple[OpeningLotConfig, .
         lots.append(
             OpeningLotConfig(
                 when=parse_date(table.get("date"), f"{loc}.date"),
-                instrument=_require_str(table, "instrument", loc),
+                instrument=require_str(table, "instrument", loc),
                 units=parse_decimal(table.get("units"), location=f"{loc}.units"),
                 acquired=_optional_date(table, "acquired", loc),
                 principal=_optional_decimal(table, "principal", loc),
@@ -412,7 +413,7 @@ def _parse_coverage_periods(
     periods: list[ExpectedPeriod] = []
     for idx, item in enumerate(raw):
         ploc = f"{location}[{idx}]"
-        table = _require_table(item, ploc)
+        table = require_table(item, ploc)
         reject_unknown_keys(table, frozenset({"start", "end", "due"}), ploc)
         start = parse_date(table.get("start"), f"{ploc}.start")
         end = parse_date(table.get("end"), f"{ploc}.end")
@@ -462,9 +463,9 @@ def _parse_cycle_options(
 def _parse_coverage(
     raw: object, location: str, *, opening: OpeningConfig | None
 ) -> CoverageConfig:
-    table = _require_table(raw, location)
+    table = require_table(raw, location)
     reject_unknown_keys(table, _COVERAGE_KEYS, location)
-    cadence_raw = _require_str(table, "cadence", location)
+    cadence_raw = require_str(table, "cadence", location)
     try:
         cadence = Cadence(cadence_raw)
     except ValueError:
@@ -532,7 +533,7 @@ def _parse_account(
         },
         loc,
     )
-    kind_raw = _require_str(body, "kind", loc)
+    kind_raw = require_str(body, "kind", loc)
     try:
         kind = AccountKind(kind_raw)
     except ValueError:
@@ -669,7 +670,7 @@ def _parse_instruments(raw: object) -> tuple[InstrumentConfig, ...]:
             elif isinstance(item, dict):
                 aloc = f"{loc}.aliases[{idx}]"
                 reject_unknown_keys(item, {"token", "scope"}, aloc)
-                token = _require_str(item, "token", aloc)
+                token = require_str(item, "token", aloc)
                 scope = _nullable_str(item, "scope", aloc)
                 aliases.append(InstrumentAlias(token=token, scope=scope))
             else:
@@ -730,7 +731,7 @@ def _parse_categories(raw: object) -> tuple[CategoryConfig, ...]:
             raise ConfigError(message)
         SemanticKey(key)
         reject_unknown_keys(body, {"name", "type", "beancount"}, loc)
-        kind_raw = _require_str(body, "type", loc)
+        kind_raw = require_str(body, "type", loc)
         try:
             kind = CategoryKind(kind_raw)
         except ValueError:
@@ -792,9 +793,9 @@ def _parse_action_outputs(
     allowed_ccys = set(account.all_currencies)
     for idx, item in enumerate(raw):
         oloc = f"{location}[{idx}]"
-        table = _require_table(item, oloc)
+        table = require_table(item, oloc)
         reject_unknown_keys(table, _ACTION_OUTPUT_KEYS, oloc)
-        out_id = _require_str(table, "id", oloc)
+        out_id = require_str(table, "id", oloc)
         if out_id == "cash" or out_id.startswith("basis:"):
             message = f"{oloc}.id: {out_id!r} is reserved for cash or basis effect keys"
             raise ConfigError(message)
@@ -803,7 +804,7 @@ def _parse_action_outputs(
             raise ConfigError(message)
         seen_ids.add(out_id)
         SemanticKey(out_id)
-        inst_key = _require_str(table, "instrument", oloc)
+        inst_key = require_str(table, "instrument", oloc)
         if inst_key not in instruments:
             message = f"{oloc}.instrument: unknown instrument {inst_key!r}"
             raise ConfigError(message)
@@ -861,7 +862,7 @@ def _parse_action_cash(
     *,
     account: AccountConfig,
 ) -> ActionCashConfig:
-    table = _require_table(raw, location)
+    table = require_table(raw, location)
     reject_unknown_keys(table, _ACTION_CASH_KEYS, location)
     currency = _nullable_str(table, "currency", location) or account.currency
     if currency not in set(account.all_currencies):
@@ -889,15 +890,15 @@ def _parse_corporate_action(
     account_map: Mapping[str, AccountConfig],
     instrument_map: Mapping[str, InstrumentConfig],
 ) -> CorporateActionConfig:
-    table = _require_table(entry, loc)
+    table = require_table(entry, loc)
     reject_unknown_keys(table, _ACTION_KEYS, loc)
-    action_id = _require_str(table, "id", loc)
+    action_id = require_str(table, "id", loc)
     if action_id in seen_ids:
         message = f"{loc}.id: duplicate corporate action id {action_id!r}"
         raise ConfigError(message)
     seen_ids.add(action_id)
     SemanticKey(action_id)
-    acc_key = _require_str(table, "account", loc)
+    acc_key = require_str(table, "account", loc)
     account = account_map.get(acc_key)
     if account is None:
         message = f"{loc}.account: unknown account {acc_key!r}"
@@ -908,11 +909,11 @@ def _parse_corporate_action(
             f"(got {account.kind.value!r})"
         )
         raise ConfigError(message)
-    inst_key = _require_str(table, "instrument", loc)
+    inst_key = require_str(table, "instrument", loc)
     if inst_key not in instrument_map:
         message = f"{loc}.instrument: unknown instrument {inst_key!r}"
         raise ConfigError(message)
-    kind_raw = _require_str(table, "action", loc)
+    kind_raw = require_str(table, "action", loc)
     try:
         action_kind = ActionKind(kind_raw)
     except ValueError:
@@ -1030,7 +1031,7 @@ def load_config(root: Path) -> ProjectConfig:
         },
         CONFIG_FILENAME,
     )
-    entity = EntityId(_require_str(data, "entity", CONFIG_FILENAME))
+    entity = EntityId(require_str(data, "entity", CONFIG_FILENAME))
     default_currency = _optional_str(
         data, "default_currency", CONFIG_FILENAME, default="USD"
     )
@@ -1039,7 +1040,7 @@ def load_config(root: Path) -> ProjectConfig:
     inbox_dir = resolve_inbox_dir(root, _nullable_str(data, "inbox", CONFIG_FILENAME))
     beancount_start: date | None = None
     if "beancount" in data:
-        beancount_table = _require_table(
+        beancount_table = require_table(
             data["beancount"], f"{CONFIG_FILENAME}.beancount"
         )
         reject_unknown_keys(beancount_table, {"start"}, "beancount")

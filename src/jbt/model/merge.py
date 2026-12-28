@@ -5,27 +5,24 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from jbt.domain.identity import Occurrence, event_id
-from jbt.domain.ids import SemanticKey
 from jbt.domain.inventory import ZERO
-from jbt.domain.numbers import ExactDecimal
 from jbt.domain.quantity import EventState, ReviewState
 from jbt.domain.time import DATE_ROLES, TimeRole
 from jbt.model.binding import bind
 from jbt.model.correspondence import overlapping_identities, revision_families
 from jbt.model.events import (
-    Determination,
     Event,
     EventKind,
-    ResolutionStatus,
     Support,
     SupportKind,
 )
 from jbt.model.findings import Finding, FindingCode
 from jbt.model.resolution import Resolution
+from jbt.model.rules import Field
+lazy from jbt.domain.ids import SemanticKey
 
 if TYPE_CHECKING:
     from jbt.domain.ids import RecordId
-    from jbt.domain.rules import MatchValue
     from jbt.model.evidence import Movement
     from jbt.model.resolution import Inputs
 
@@ -35,14 +32,11 @@ class _Selection:
     deleted: set[RecordId]
     conflicts: set[RecordId | SemanticKey]
     overlapping: set[RecordId]
+    compare_description: bool
 
 
-def _facts(movement: Movement, match_fields: set[SemanticKey]) -> tuple:
+def _facts(movement: Movement, *, compare_description: bool) -> tuple:
     """Every source fact two occurrences must share to confirm each other."""
-
-    def rational(value: MatchValue) -> object:
-        return value.rational() if isinstance(value, ExactDecimal) else value
-
     return (
         movement.anchor.namespace,
         movement.anchor.section,
@@ -54,32 +48,15 @@ def _facts(movement: Movement, match_fields: set[SemanticKey]) -> tuple:
         tuple(
             (
                 leg.amount.rational(),
-                rational(leg.fx_rate),
+                leg.fx_rate.rational() if leg.fx_rate is not None else None,
                 replace(leg, amount=ZERO, fx_rate=None),
             )
             for leg in movement.legs
         ),
         movement.dates,
         movement.times,
-        movement.description
-        if SemanticKey("transactions.description_as_stated") in match_fields
-        else None,
-        tuple(
-            (field, rational(value))
-            for field, value in movement.observations
-            if field in match_fields
-        ),
+        movement.description if compare_description else None,
     )
-
-
-def _disagree(inputs: Inputs, movements: list[Movement]) -> bool:
-    if len(movements) <= 1:
-        return False
-    match_fields = {
-        predicate.field for rule in inputs.rules for predicate in rule.predicates
-    }
-    first = _facts(movements[0], match_fields)
-    return any(_facts(m, match_fields) != first for m in movements[1:])
 
 
 def _source_event(
@@ -131,14 +108,20 @@ def _determine(
     occurrence: Occurrence,
     movements: list[Movement],
     selection: _Selection,
-) -> tuple[Determination, list[Finding]]:
+) -> tuple[Event | None, list[Finding]]:
     movements = sorted(movements, key=lambda m: m.source_record.value)
     live = [m for m in movements if m.source_record not in selection.deleted]
     recognized = [m for m in live if m.state == EventState.RECOGNIZED]
     preferred = recognized or live
     findings = []
-    if _disagree(inputs, preferred):
-        findings.append(Finding(FindingCode.KEY_CONFLICT, identity, blocking=True))
+    if len(preferred) > 1:
+        facts = (
+            _facts(m, compare_description=selection.compare_description)
+            for m in preferred
+        )
+        first = next(facts)
+        if any(other != first for other in facts):
+            findings.append(Finding(FindingCode.KEY_CONFLICT, identity, blocking=True))
     if identity in selection.overlapping:
         findings.append(Finding(FindingCode.OVERLAP, identity, blocking=True))
     selected = (preferred or movements)[0]
@@ -158,29 +141,7 @@ def _determine(
     )
     if live and not recognized and selected.state == EventState.PENDING:
         findings.append(Finding(FindingCode.PENDING, identity, blocking=False))
-    emitted = not blocked and (
-        inputs.horizon is None or selected.when <= inputs.horizon
-    )
-    candidates = (
-        ()
-        if emitted
-        else tuple(
-            _source_event(
-                inputs,
-                m,
-                identity,
-                occurrence,
-                (Support(m.source_record, SupportKind.SELECTED),),
-            )[0]
-            for m in movements
-        )
-    )
-    return Determination(
-        identity,
-        ResolutionStatus.BLOCKED if blocked else ResolutionStatus.RESOLVED,
-        event if emitted else None,
-        candidates,
-    ), findings
+    return None if blocked else event, findings
 
 
 def merge(inputs: Inputs) -> Resolution:
@@ -199,22 +160,29 @@ def merge(inputs: Inputs) -> Resolution:
         revisions.deleted,
         {f.scope for f in revisions.findings},
         overlapping_identities(inputs, groups, revisions.deleted),
+        compare_description=any(
+            p.field == Field.DESCRIPTION
+            for rule in inputs.rules
+            for p in rule.predicates
+        ),
     )
     findings = list(revisions.findings)
-    determinations = []
+    events = list(inputs.authored)
+    blocked = []
     for identity, movements in groups.items():
-        determination, issues = _determine(
+        event, issues = _determine(
             inputs, identity, occurrences[identity], movements, selection
         )
-        determinations.append(determination)
+        if event is None:
+            blocked.append(identity)
+        else:
+            events.append(event)
         findings.extend(issues)
-    determinations.extend(
-        Determination(event.identity, ResolutionStatus.RESOLVED, event)
-        for event in inputs.authored
-        if inputs.horizon is None or event.when <= inputs.horizon
-    )
+    if inputs.horizon is not None:
+        events = [event for event in events if event.when <= inputs.horizon]
     return Resolution(
-        tuple(sorted(determinations, key=lambda d: d.identity.value)),
+        tuple(sorted(events, key=lambda e: e.identity.value)),
+        tuple(sorted(blocked, key=lambda key: key.value)),
         tuple(
             sorted(
                 set(findings), key=lambda f: (f.code.value, f.scope.value, f.blocking)

@@ -29,10 +29,6 @@ class FindingCode(StrEnum):
     KEY_CONFLICT = "source_key_conflict"
     OVERLAP = "unresolved_overlap"
     SOURCE_REVISION = "source_revision_conflict"
-    RULE_UNUSED = "rule_unused"
-    RULE_SHADOWED = "rule_shadowed"
-    RULE_REDUNDANT = "rule_redundant"
-    UNCLASSIFIED = "unclassified"
     PENDING = "pending_unconfirmed"
     MISSING_ORDER = "missing_order"
     ORDER_CYCLE = "order_cycle"
@@ -65,13 +61,6 @@ class Finding:
     code: FindingCode
     scope: SemanticKey | RecordId
     blocking: bool
-
-    @property
-    def severity(self) -> str:
-        """Separate informational redundancy from actionable review warnings."""
-        if self.blocking:
-            return "error"
-        return "info" if self.code == FindingCode.RULE_REDUNDANT else "warning"
 
 
 def revision_conflict(scope: SemanticKey | RecordId) -> Finding:

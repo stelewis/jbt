@@ -10,9 +10,12 @@ from jbt.app.config import (
     ConfigError,
     decl_record_id,
     load_config,
+    optional_text,
     parse_date,
     parse_decimal,
     reject_unknown_keys,
+    require_str,
+    require_table,
 )
 from jbt.app.manifests import next_id
 from jbt.app.vault import project_lock, write_text_atomic
@@ -94,29 +97,14 @@ def parse_splits(raw: object, location: str) -> tuple[SplitItem, ...]:
             message = f"{sloc}: expected category and amount"
             raise ConfigError(message)
         reject_unknown_keys(sp, {"category", "amount"}, sloc)
-        scat = sp.get("category")
-        if not isinstance(scat, str) or not scat.strip():
-            message = f"{sloc}.category: expected string"
-            raise ConfigError(message)
+        scat = require_str(sp, "category", sloc)
         samt = parse_decimal(sp.get("amount"), location=f"{sloc}.amount")
-        splits.append(SplitItem(category=scat.strip(), amount=samt))
+        splits.append(SplitItem(category=scat, amount=samt))
     return tuple(splits)
 
 
-def _opt_str(entry: dict[str, object], key: str, location: str) -> str | None:
-    if key not in entry:
-        return None
-    value = entry[key]
-    if not isinstance(value, str):
-        message = f"{location}.{key}: expected string"
-        raise ConfigError(message)
-    return value
-
-
-def _parse_manual_entry(entry: object, location: str) -> tuple[str, ManualTransaction]:
-    if not isinstance(entry, dict):
-        message = f"{location}: expected table"
-        raise ConfigError(message)
+def _parse_manual_entry(raw: object, location: str) -> tuple[str, ManualTransaction]:
+    entry = require_table(raw, location)
     reject_unknown_keys(
         entry,
         {
@@ -134,18 +122,15 @@ def _parse_manual_entry(entry: object, location: str) -> tuple[str, ManualTransa
     )
     txn_id = _manual_id(entry.get("id"), f"{location}.id")
     when = parse_date(entry.get("date"), f"{location}.date")
-    account = entry.get("account")
-    if not isinstance(account, str) or not account.strip():
-        message = f"{location}.account: expected non-empty string"
-        raise ConfigError(message)
+    account = require_str(entry, "account", location)
     amount = parse_decimal(entry.get("amount"), location=f"{location}.amount")
-    currency = _opt_str(entry, "currency", location)
-    category = _opt_str(entry, "category", location)
-    payee = _opt_str(entry, "payee", location)
-    narration = _opt_str(entry, "narration", location)
+    currency = optional_text(entry, "currency", location)
+    category = optional_text(entry, "category", location)
+    payee = optional_text(entry, "payee", location)
+    narration = optional_text(entry, "narration", location)
     return txn_id, ManualTransaction(
         when=when,
-        account=account.strip(),
+        account=account,
         amount=amount,
         currency=currency.strip() if currency is not None else None,
         category=category.strip() if category is not None else None,

@@ -67,14 +67,10 @@ from jbt.checks.source import (
 from jbt.domain.ids import SemanticKey
 from jbt.domain.quantity import EventState, LegKind, total
 from jbt.model.booking.engine import Book, book
-from jbt.model.enrichment import enrich
-from jbt.model.events import (
-    Determination,
-    Event,
-    ResolutionStatus,
-)
 from jbt.model.merge import merge
 from jbt.model.resolution import Inputs
+from jbt.model.rules import enrich
+lazy from jbt.model.events import Event
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -100,7 +96,6 @@ class BuildResult:
     reconciliations: tuple[ReconciliationResult, ...]
     account_totals: dict[tuple[str, str], ExactDecimal]
     uncategorized: tuple[Event, ...]
-    blocked: tuple[Determination, ...]
     stale_corrections: tuple[StaleCorrection, ...]
     stale_transfers: tuple[StaleTransfer, ...]
     stale_documents: tuple[StaleDocument, ...]
@@ -127,7 +122,7 @@ class BuildResult:
             or has_failed_source
             or has_failed_coverage
             or self.lifecycle_violations
-            or self.blocked
+            or self.book.resolution.blocked
             or self.stale_corrections
             or self.stale_transfers
             or self.stale_documents
@@ -319,7 +314,7 @@ def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
     )
 
     merged = merge(inputs)
-    enriched = enrich(inputs, merged)
+    enriched = enrich(merged, project.rules)
     corrected, stale = apply_corrections(enriched, project.corrections, as_of=as_of)
     transferred, stale_transfers = apply_transfers(
         corrected,
@@ -348,11 +343,6 @@ def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
         for event in events
         if event.state == EventState.RECOGNIZED and event.is_unclassified
     )
-    blocked = tuple(
-        det
-        for det in booked.resolution.determinations
-        if det.status == ResolutionStatus.BLOCKED
-    )
 
     return BuildResult(
         config=config,
@@ -366,7 +356,6 @@ def build_project(project: ProjectInputs, *, as_of: date | None) -> BuildResult:
         reconciliations=reconciliations,
         account_totals=account_totals,
         uncategorized=uncategorized,
-        blocked=blocked,
         stale_corrections=stale,
         stale_transfers=stale_transfers,
         stale_documents=stale_documents,

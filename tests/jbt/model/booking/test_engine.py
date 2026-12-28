@@ -38,11 +38,9 @@ from jbt.model.booking.policy import (
 from jbt.model.booking.records import Lot
 from jbt.model.booking.steps import ConstraintKind, Dependency, ProofKind
 from jbt.model.events import (
-    Determination,
     Event,
     EventKind,
     Leg,
-    ResolutionStatus,
 )
 from jbt.model.findings import FindingCode
 from jbt.model.policy import Position, PositionPurpose, Validity
@@ -93,10 +91,7 @@ def cash_event(key: str, amount: str, kind: EventKind) -> Event:
 
 
 def resolution(events: tuple[Event, ...]) -> Resolution:
-    return Resolution(
-        tuple(Determination(e.identity, ResolutionStatus.RESOLVED, e) for e in events),
-        (),
-    )
+    return Resolution(events, (), ())
 
 
 def inputs(kind: PositionKind) -> BookInputs:
@@ -844,14 +839,11 @@ def test_only_recognized_financial_events_are_booked(state: EventState) -> None:
     assert result.ordering.steps == result.weights == ()
 
 
-def test_property_negative_quantity_blocks_its_event_but_keeps_review_candidate() -> (
-    None
-):
+def test_property_negative_quantity_blocks_its_event() -> None:
     event = cash_event("sale", "-1", EventKind.TRANSACTION)
     result = book(inputs(PositionKind.PROPERTY), resolution((event,)))
     assert result.resolution.events == ()
-    assert result.resolution.determinations[0].status == ResolutionStatus.BLOCKED
-    assert result.resolution.determinations[0].candidates == (event,)
+    assert result.resolution.blocked == (event.identity,)
     assert {f.code for f in result.resolution.findings} == {
         FindingCode.PROPERTY_NEGATIVE
     }

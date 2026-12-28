@@ -1,25 +1,23 @@
-"""The typed context of one quantity resolution and its result."""
+"""Inputs and results of a bounded quantity resolution."""
 
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
-
-from jbt.domain.quantity import EventState
-from jbt.model.findings import Finding, FindingCode
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import date
 
     from jbt.domain.ids import EntityId, RecordId
-    from jbt.model.events import Determination, Event
+    from jbt.model.events import Event
     from jbt.model.evidence import Movement, SourceRevision
+    from jbt.model.findings import Finding
     from jbt.model.policy import Binding, Position, Symbol
-    from jbt.model.rules import Evaluation, Rule
+    from jbt.model.rules import Rule
 
 
 @dataclass(frozen=True, slots=True)
 class Inputs:
-    """Complete immutable context for one bounded quantity resolution."""
+    """Rules determine whether a description affects source agreement."""
 
     entity: EntityId
     horizon: date | None
@@ -29,48 +27,21 @@ class Inputs:
     rules: tuple[Rule, ...]
     movements: tuple[Movement, ...]
     authored: tuple[Event, ...]
-    source_revisions: tuple[SourceRevision, ...] = ()
+    source_revisions: tuple[SourceRevision, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class Resolution:
-    """All canonical determinations and findings, including blocked identities."""
+    """Only in-scope, unblocked events proceed to the next stage."""
 
-    determinations: tuple[Determination, ...]
+    events: tuple[Event, ...]
+    blocked: tuple[RecordId, ...]
     findings: tuple[Finding, ...]
-    rules: tuple[Evaluation, ...] = ()
 
-    @property
-    def events(self) -> tuple[Event, ...]:
-        """Expose only resolved events inside the supplied horizon."""
-        return tuple(d.event for d in self.determinations if d.event is not None)
-
-    def with_findings(self, *findings: Finding) -> Resolution:
-        """Append findings in the order they were determined."""
-        return replace(self, findings=(*self.findings, *findings))
-
-    def with_events(self, events: Mapping[RecordId, Event]) -> Resolution:
-        """Replace emitted events without changing their determinations."""
+    def with_events(self, changes: Mapping[RecordId, Event]) -> Resolution:
+        """Apply guarded edits without changing identity or order."""
+        if not changes:
+            return self
         return replace(
-            self,
-            determinations=tuple(
-                replace(d, event=events[d.identity])
-                if d.event is not None and d.identity in events
-                else d
-                for d in self.determinations
-            ),
-        )
-
-    def reclassified(self) -> Resolution:
-        """Re-derive classification findings from recognized events."""
-        return replace(
-            self,
-            findings=(
-                *(f for f in self.findings if f.code != FindingCode.UNCLASSIFIED),
-                *(
-                    Finding(FindingCode.UNCLASSIFIED, event.identity, blocking=False)
-                    for event in self.events
-                    if event.state == EventState.RECOGNIZED and event.is_unclassified
-                ),
-            ),
+            self, events=tuple(changes.get(e.identity, e) for e in self.events)
         )

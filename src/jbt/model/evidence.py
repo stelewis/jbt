@@ -12,7 +12,6 @@ if TYPE_CHECKING:
     from jbt.domain.inventory import BrokerMatch, Money, PostingRole, StatedComponent
     from jbt.domain.numbers import ExactDecimal
     from jbt.domain.quantity import EventState
-    from jbt.domain.rules import MatchValue
     from jbt.domain.time import LegDate, TimeObservation, TimeRole
     from jbt.model.policy import Validity
 
@@ -63,7 +62,6 @@ class Movement:
     times: tuple[tuple[TimeRole, TimeObservation], ...]
     movement_interval: Validity | None
     description: str | None = None
-    observations: tuple[tuple[SemanticKey, MatchValue], ...] = ()
 
     @property
     def download(self) -> tuple[SemanticKey, str]:

@@ -11,7 +11,7 @@ from jbt.app.build import build_project, load_project
 from jbt.app.cli import cli
 from jbt.app.corrections import CorrectionError
 from jbt.app.formatters import format_show
-from jbt.app.manual import SplitItem
+from jbt.app.manual import SplitItem, manual_events
 from jbt.app.transfers import TransferError, validate_transfer_pair
 from jbt.app.workflows import (
     fix_transaction,
@@ -23,6 +23,8 @@ from jbt.domain.ids import SemanticKey
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.quantity import EventState
 from jbt.model.events import EventKind
+from jbt.model.resolution import Resolution
+from jbt.model.rules import enrich
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,6 +65,52 @@ def _setup_workspace(root: Path) -> None:
         'household = { type = "expense", beancount = "Expenses:Household" }\n',
         encoding="utf-8",
     )
+
+
+def test_rules_match_original_split_facts_and_claim_fields_in_order(
+    tmp_path: Path,
+) -> None:
+    _setup_workspace(tmp_path)
+    (tmp_path / "manual.toml").write_text(
+        """[[transaction]]
+id = "receipt"
+date = 2026-01-10
+account = "cash"
+amount = "-12"
+payee = "Market"
+splits = [{category="household", amount="5"}, {category="household", amount="7"}]
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "rules.toml").write_text(
+        """[[rule]]
+id = "seven"
+equals = {amount="7.00"}
+set = {payee="Market", category="household", tags=["first"]}
+[[rule]]
+id = "both"
+equals = {payee="Market"}
+set = {payee="Other", category="groceries", narration="Sale", tags=["first","second"]}
+[[rule]]
+id = "not-original"
+contains = {narration="Sale"}
+set = {tags=["wrong"]}
+""",
+        encoding="utf-8",
+    )
+    project = load_project(tmp_path)
+    events = manual_events(project.config, tmp_path)
+    (event,) = enrich(Resolution(events, (), ()), project.rules).events
+    assert (event.payee, event.narration, event.tags) == (
+        "Market",
+        "Sale",
+        ("first", "second"),
+    )
+    assert [key.value for key in event.matched_rules] == ["seven", "both"]
+    assert [leg.category for leg in event.legs[1:]] == [
+        SemanticKey("groceries"),
+        SemanticKey("household"),
+    ]
 
 
 def test_manual_add_conserving_split_and_show(tmp_path: Path) -> None:

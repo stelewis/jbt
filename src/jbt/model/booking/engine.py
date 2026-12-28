@@ -3,13 +3,11 @@
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from jbt.domain.ids import RecordId
 from jbt.model.booking.describe import describe, opening_dependencies
 from jbt.model.booking.ordering import order
 from jbt.model.booking.policy import PolicyIndex
 from jbt.model.booking.replay import Replay
-from jbt.model.events import ResolutionStatus
-from jbt.model.findings import Finding, FindingCode
+from jbt.model.findings import Finding
 
 if TYPE_CHECKING:
     from jbt.model.booking.ordering import Order
@@ -59,8 +57,7 @@ def _unsafe_checks(
 def _booked_resolution(
     resolution: Resolution, replay: Replay, findings: tuple[Finding, ...]
 ) -> Resolution:
-    """Withhold blocked events; classify the booked ones."""
-    events = replay.events
+    """Withhold blocked events but keep their identities for review."""
     blocked = {
         step.event
         for step in replay.description.steps
@@ -68,26 +65,10 @@ def _booked_resolution(
     }
     return replace(
         resolution,
-        findings=(
-            *(
-                finding
-                for finding in resolution.findings
-                if finding.code != FindingCode.UNCLASSIFIED
-                or not isinstance(finding.scope, RecordId)
-                or finding.scope not in events
-                or events[finding.scope].is_unclassified
-            ),
-            *findings,
-        ),
-        determinations=tuple(
-            replace(
-                d, status=ResolutionStatus.BLOCKED, event=None, candidates=(d.event,)
-            )
-            if d.identity in blocked and d.event is not None
-            else replace(d, event=events[d.identity])
-            if d.event is not None
-            else d
-            for d in resolution.determinations
+        findings=(*resolution.findings, *findings),
+        events=tuple(e for key, e in replay.events.items() if key not in blocked),
+        blocked=tuple(
+            sorted((*resolution.blocked, *blocked), key=lambda key: key.value)
         ),
     )
 

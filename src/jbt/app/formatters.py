@@ -158,7 +158,7 @@ def format_build_summary(result: BuildResult, *, styled: bool = False) -> str:
     lines.append(
         f"Events: {len(result.book.resolution.events)}  |  "
         f"Uncategorized: {len(result.uncategorized)}  |  "
-        f"Blocked: {len(result.blocked)}  |  "
+        f"Blocked: {len(result.book.resolution.blocked)}  |  "
         f"Stale fixes: {len(result.stale_corrections)}  |  "
         f"Stale transfers: {len(result.stale_transfers)}  |  "
         f"Stale docs: {len(result.stale_documents)}"
@@ -356,7 +356,7 @@ def format_review(result: BuildResult) -> str:
             ),
             (
                 "Blocked events:",
-                [f"  {det.identity.value}" for det in result.blocked],
+                [f"  {key.value}" for key in result.book.resolution.blocked],
             ),
         ),
         blank_before=False,
@@ -433,14 +433,9 @@ def format_show(result: BuildResult, txn_id: str) -> str:
             f"{format_decimal(leg.amount):>10} {leg.commodity.value}{w_str}"
         )
 
-    matched_rules = [
-        ev
-        for ev in result.book.resolution.rules
-        if ev.event == event.identity and ev.matched
-    ]
-    if matched_rules:
+    if event.matched_rules:
         lines.extend(["", "Matched rules:"])
-        lines.extend(f"  {ev.rule.key.value}" for ev in matched_rules)
+        lines.extend(f"  {key.value}" for key in event.matched_rules)
     if event.corrections:
         lines.extend(["", "Applied corrections:"])
         lines.extend(f"  {name}" for name, _ in event.corrections)
@@ -561,7 +556,7 @@ def build_json(result: BuildResult) -> dict[str, object]:
         ],
         "source_checks": [_serialize_source_check(c) for c in result.source_checks],
         "uncategorized_count": len(result.uncategorized),
-        "blocked_count": len(result.blocked),
+        "blocked_count": len(result.book.resolution.blocked),
         "stale_corrections": [
             {"id": s.correction_id, "txn_id": s.txn_id, "reason": s.reason}
             for s in result.stale_corrections
@@ -587,7 +582,7 @@ def review_json(result: BuildResult) -> dict[str, object]:
     """Serialize review items into a machine-readable JSON object."""
     return {
         "uncategorized": [e.identity.value for e in result.uncategorized],
-        "blocked": [d.identity.value for d in result.blocked],
+        "blocked": [key.value for key in result.book.resolution.blocked],
         "stale_corrections": [s.correction_id for s in result.stale_corrections],
         "stale_transfers": [s.transfer_id for s in result.stale_transfers],
         "stale_documents": [s.doc_id for s in result.stale_documents],

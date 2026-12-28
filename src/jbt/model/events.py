@@ -1,4 +1,4 @@
-"""Resolved events, their legs, and canonical determinations."""
+"""Resolved events, their legs and supporting observations."""
 
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -15,7 +15,6 @@ if TYPE_CHECKING:
 
     from jbt.domain.actions import CorporateAction
     from jbt.domain.numbers import ExactDecimal
-    from jbt.domain.rules import RuleField
 
 
 class EventKind(StrEnum):
@@ -36,13 +35,6 @@ class SupportKind(StrEnum):
     REPLACED = "replaced"
 
 
-class ResolutionStatus(StrEnum):
-    """Resolution outcome; blocking is never an economic event state."""
-
-    RESOLVED = "resolved"
-    BLOCKED = "blocked"
-
-
 @dataclass(frozen=True, slots=True)
 class Leg:
     """Resolved signed units; boundary legs need not be classified."""
@@ -59,8 +51,6 @@ class Leg:
     role: PostingRole = field(kw_only=True)
     corrections: tuple[tuple[str, RecordId], ...] = ()
     dates: tuple[LegDate, ...] = ()
-    rules: tuple[RecordId, ...] = ()
-    rule_basis: RecordId | None = None
     source_leg: SemanticKey | None = None
     transfer: RecordId | None = None
     transfer_key: SemanticKey | None = None
@@ -104,7 +94,7 @@ class Event:
     tags: tuple[str, ...] = ()
     times: tuple[tuple[TimeRole, TimeObservation], ...] = ()
     description: str | None = None
-    rules: tuple[tuple[RuleField, tuple[RecordId, ...]], ...] = ()
+    matched_rules: tuple[SemanticKey, ...] = ()
     action: CorporateAction | None = None
     opening_offset: SemanticKey | None = None
 
@@ -158,13 +148,3 @@ def is_exchange(legs: tuple[Leg, ...]) -> bool:
         for role in (PostingRole.PRINCIPAL, PostingRole.CASH)
     )
     return bool(principal and cash and len(principal | cash) > 1)
-
-
-@dataclass(frozen=True, slots=True)
-class Determination:
-    """Canonical identity survives blocking even when no event can be emitted."""
-
-    identity: RecordId
-    status: ResolutionStatus
-    event: Event | None
-    candidates: tuple[Event, ...] = ()
