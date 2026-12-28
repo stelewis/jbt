@@ -583,22 +583,26 @@ def _source_intervals_for_extract(
             for locator in part.locators
             if (pair := transactions.get((sec_id, locator))) is not None
         ]
+        # A correction reusing its target ID is not its own predecessor.
         interval_keys = {
             record.source_key
             for record, _ in interval_records
             if record.source_key is not None
+            and (
+                record.correction is None
+                or record.correction.target != record.source_key
+            )
         }
         superseded = {
             record.correction.target
             for record, _ in interval_records
             if record.correction is not None
         }
-        has_unresolved_revisions = any(
-            target not in interval_keys for target in superseded
-        )
+        has_unresolved_revisions = not superseded <= interval_keys
+        superseded.intersection_update(interval_keys)
         sec_movements: list[SourceMovement] = []
         for record, movement in interval_records:
-            if record.source_key is not None and record.source_key in superseded:
+            if record.source_key in superseded:
                 continue
             is_delete = (
                 record.correction is not None and record.correction.action == "delete"

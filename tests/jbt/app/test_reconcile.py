@@ -436,7 +436,10 @@ def test_intra_extract_replace_and_delete_exclude_superseded_targets() -> None:
     assert outcomes[0].observed == ExactDecimal("85", 0, None)
 
 
-def test_cross_extract_revision_marks_source_check_not_evaluable() -> None:
+@pytest.mark.parametrize("correcting_id", ["rev-1", "orig-1"])
+def test_cross_extract_revision_marks_source_check_not_evaluable(
+    correcting_id: str,
+) -> None:
     jan_body = (
         "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260110</DTPOSTED>"
         "<TRNAMT>-10.00</TRNAMT><FITID>orig-1</FITID><NAME>A</NAME></STMTTRN>"
@@ -444,7 +447,8 @@ def test_cross_extract_revision_marks_source_check_not_evaluable() -> None:
     # Feb revises orig-1 from Jan (-10 -> -15), so Feb balance is 85, not 90-15=75.
     feb_body = (
         "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260205</DTPOSTED>"
-        "<TRNAMT>-15.00</TRNAMT><FITID>rev-1</FITID><CORRECTFITID>orig-1</CORRECTFITID>"
+        f"<TRNAMT>-15.00</TRNAMT><FITID>{correcting_id}</FITID>"
+        "<CORRECTFITID>orig-1</CORRECTFITID>"
         "<CORRECTACTION>REPLACE</CORRECTACTION><NAME>A</NAME></STMTTRN>"
     )
     jan = _source(
