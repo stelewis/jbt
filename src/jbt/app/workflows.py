@@ -18,9 +18,9 @@ from jbt.app.corrections import (
     CORRECTIONS_FILENAME,
     Correction,
     CorrectionError,
+    classification_targets,
     save_corrections,
     validate_categories,
-    validate_splits,
 )
 from jbt.app.documents import (
     AccountTarget,
@@ -169,8 +169,7 @@ def fix_transaction(
             splits=splits,
         )
         validate_transfer_decisions((correction,), project.transfers)
-        if splits:
-            validate_splits(target, splits, location=correction.id)
+        classification_targets(target, correction)
         save_corrections(root, (*existing, correction))
         return correction
 

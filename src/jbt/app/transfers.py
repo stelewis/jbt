@@ -247,6 +247,4 @@ def apply_transfers(
         changed[out_event.identity] = _mark_transfer(out_event, link.id)
         changed[in_event.identity] = _mark_transfer(in_event, link.id)
 
-    if not changed:
-        return resolution, tuple(stale)
     return resolution.with_events(changed), tuple(stale)

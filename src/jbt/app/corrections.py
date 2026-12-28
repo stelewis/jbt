@@ -16,6 +16,7 @@ from jbt.app.manifests import optional_str, record, records, required_str
 from jbt.app.manual import SplitItem, parse_splits
 from jbt.app.vault import write_json_atomic
 from jbt.domain.ids import RecordId, SemanticKey
+from jbt.domain.inventory import PostingRole
 from jbt.domain.numbers import format_decimal
 from jbt.domain.quantity import EventState, LegKind, equal, total
 
@@ -170,59 +171,60 @@ def save_corrections(root: Path, existing: tuple[Correction, ...]) -> None:
     write_json_atomic(root / CORRECTIONS_FILENAME, payload)
 
 
-def validate_splits(
-    event: Event,
-    splits: tuple[SplitItem, ...],
-    *,
-    location: str,
-) -> Leg:
-    """Validate that splits conserve the event's single boundary leg."""
-    boundary_legs = [leg for leg in event.legs if leg.kind == LegKind.BOUNDARY]
-    if len(boundary_legs) != 1:
-        message = f"{location}: splits require a transaction with one boundary leg"
+def classification_targets(event: Event, correction: Correction) -> tuple[Leg, ...]:
+    """Use only legs present before booking, both at write and replay."""
+    if correction.category is None and not correction.splits:
+        return ()
+    boundary_legs = tuple(
+        leg
+        for leg in event.legs
+        if leg.kind == LegKind.BOUNDARY and leg.role != PostingRole.BOOK_RESULT
+    )
+    if not boundary_legs:
+        message = f"{correction.id}: transaction has no editable boundary leg"
         raise CorrectionError(message)
-    target_leg = boundary_legs[0]
-    split_sum = total(sp.amount for sp in splits)
+    if not correction.splits:
+        return boundary_legs
+    if len(boundary_legs) != 1:
+        message = f"{correction.id}: splits require a transaction with one boundary leg"
+        raise CorrectionError(message)
+    (target_leg,) = boundary_legs
+    split_sum = total(sp.amount for sp in correction.splits)
     if not equal(split_sum, target_leg.amount):
         message = (
-            f"{location}: splits sum to {format_decimal(split_sum)} but boundary leg "
-            f"is {format_decimal(target_leg.amount)}"
+            f"{correction.id}: splits sum to {format_decimal(split_sum)} "
+            f"but boundary leg is {format_decimal(target_leg.amount)}"
         )
         raise CorrectionError(message)
-    return target_leg
+    return boundary_legs
 
 
 def _apply_to_event(event: Event, correction: Correction) -> Event:
     corr_ref = decl_record_id(event.identity.entity, f"correction-{correction.id}")
+    targets = classification_targets(event, correction)
     updated_legs: list[Leg] = []
-    if correction.splits:
-        target_leg = validate_splits(event, correction.splits, location=correction.id)
-        for leg in event.legs:
-            if leg is target_leg:
-                updated_legs.extend(
-                    replace(
-                        leg,
-                        key=SemanticKey(f"split-{idx}"),
-                        amount=sp.amount,
-                        category=SemanticKey(sp.category),
-                        corrections=(*leg.corrections, ("split", corr_ref)),
-                    )
-                    for idx, sp in enumerate(correction.splits, start=1)
+    for leg in event.legs:
+        if leg not in targets:
+            updated_legs.append(leg)
+        elif correction.category is not None:
+            updated_legs.append(
+                replace(
+                    leg,
+                    category=SemanticKey(correction.category),
+                    corrections=(*leg.corrections, ("category_id", corr_ref)),
                 )
-            else:
-                updated_legs.append(leg)
-    else:
-        for leg in event.legs:
-            if correction.category is not None and leg.kind == LegKind.BOUNDARY:
-                updated_legs.append(
-                    replace(
-                        leg,
-                        category=SemanticKey(correction.category),
-                        corrections=(*leg.corrections, ("category_id", corr_ref)),
-                    )
+            )
+        else:
+            updated_legs.extend(
+                replace(
+                    leg,
+                    key=SemanticKey(f"split-{idx}"),
+                    amount=sp.amount,
+                    category=SemanticKey(sp.category),
+                    corrections=(*leg.corrections, ("split", corr_ref)),
                 )
-            else:
-                updated_legs.append(leg)
+                for idx, sp in enumerate(correction.splits, start=1)
+            )
     tags = tuple(dict.fromkeys((*event.tags, *correction.tags)))
     return replace(
         event,
@@ -281,6 +283,4 @@ def apply_corrections(
             continue
         by_id[correction.txn_id] = updated
         changed[updated.identity] = updated
-    if not changed:
-        return resolution, tuple(stale)
     return resolution.with_events(changed), tuple(stale)

@@ -16,6 +16,7 @@ from jbt.app.config import ConfigError, load_config
 from jbt.app.corrections import CorrectionError
 from jbt.app.formatters import format_show
 from jbt.app.imports import ArchivedItem, import_paths
+from jbt.app.manual import SplitItem
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.workflows import fix_transaction, init_project, publish_build
 from jbt.domain.ids import SemanticKey
@@ -244,6 +245,36 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     assert disp_proceeds == Decimal("60.0000000000")
 
     _check_disposal_projection(result)
+
+
+def test_calculated_gain_is_not_a_correction_target(tmp_path: Path) -> None:
+    init_project(tmp_path)
+    _write_ibkr_config(tmp_path, inventory="individual")
+    activity = (BROKERAGE_EXAMPLES / "flex-activity.xml").read_text(encoding="utf-8")
+    path = tmp_path / "no-fees.xml"
+    path.write_text(
+        activity.replace('endingCash="114.00"', 'endingCash="115.00"')
+        .replace('netCash="59.00"', 'netCash="60.00"')
+        .replace('ibCommission="-1.00"', 'ibCommission="0.00"'),
+        encoding="utf-8",
+    )
+    import_paths(
+        tmp_path,
+        (BROKERAGE_EXAMPLES / "flex-opening.xml", path),
+        bindings={"1": "ibkr"},
+    )
+    result = build_project(load_project(tmp_path), as_of=None)
+    assert result.ok
+    (sale,) = (e for e in result.book.resolution.events if e.when == date(2026, 1, 12))
+    with pytest.raises(CorrectionError, match="no editable boundary"):
+        fix_transaction(tmp_path, sale.identity.value, category="commission")
+    with pytest.raises(CorrectionError, match="no editable boundary"):
+        fix_transaction(
+            tmp_path,
+            sale.identity.value,
+            splits=(SplitItem("commission", ExactDecimal.parse("-23")),),
+        )
+    assert not load_project(tmp_path).corrections
 
 
 def test_ibkr_flex_average_cost_pool_and_beancount_rejection(tmp_path: Path) -> None:
