@@ -43,7 +43,7 @@ repos:
         stages: [manual]
 
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: 8e12cbd6699989c4697de4b10e1fea59b783e97e  # frozen: v4.20.5
+    rev: e20a1c55c1d0d094b631dc7977d78464a3aad5b9  # frozen: v4.21.1
     hooks:
       - id: commitizen
         stages: [commit-msg]
