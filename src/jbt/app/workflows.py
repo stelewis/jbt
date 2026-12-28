@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -64,7 +65,6 @@ from jbt.domain.quantity import EventState
 from jbt.model.events import EventKind
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
     from datetime import date
     from pathlib import Path
 
@@ -241,18 +241,14 @@ class AttachResult:
 def _resolve_attach_targets(
     build_res: BuildResult | None,
     config: ProjectConfig,
-    *,
-    txn_ids: Sequence[str],
-    accounts: Sequence[str],
-    entity: bool,
+    request: AttachRequest,
 ) -> tuple[tuple[DocumentTarget, ...], Event | None]:
     known_accounts = config.account_map()
     targets: list[DocumentTarget] = []
     single_event: Event | None = None
 
     if build_res is not None:
-        resolved_events: list[Event] = []
-        for raw_id in txn_ids:
+        for raw_id in request.txn_ids:
             event = find_event(build_res, raw_id)
             targets.append(
                 TransactionTarget(
@@ -260,18 +256,21 @@ def _resolve_attach_targets(
                     expected=snapshot_document_expected(event),
                 )
             )
-            resolved_events.append(event)
-        if len(resolved_events) == 1 and not accounts and not entity:
-            single_event = resolved_events[0]
+            if (
+                len(request.txn_ids) == 1
+                and not request.accounts
+                and not request.entity
+            ):
+                single_event = event
 
-    for acc_key in accounts:
+    for acc_key in request.accounts:
         if acc_key not in known_accounts:
             declared = ", ".join(sorted(known_accounts))
             message = f"unknown account {acc_key!r}; declared accounts: {declared}"
             raise ConfigError(message)
         targets.append(AccountTarget(account=acc_key))
 
-    if entity:
+    if request.entity:
         targets.append(EntityTarget())
 
     if not targets:
@@ -324,15 +323,9 @@ def attach_document(
     data = source_path.read_bytes()
     digest = sha256_bytes(data)
 
-    def _run() -> AttachResult:
+    with nullcontext() if request.dry_run else project_lock(root):
         config, existing, result = _attachment_inputs(root, request)
-        targets, single_event = _resolve_attach_targets(
-            result,
-            config,
-            txn_ids=request.txn_ids,
-            accounts=request.accounts,
-            entity=request.entity,
-        )
+        targets, single_event = _resolve_attach_targets(result, config, request)
         resolved_date = request.when
         if resolved_date is None and request.period is not None:
             resolved_date = request.period.end
@@ -346,67 +339,43 @@ def attach_document(
             raise DocumentError(message)
 
         resolved_slug = _resolve_attach_slug(request.slug, single_event=single_event)
-        for item in existing:
+        for entry in existing:
             if (
-                item.sha256 == digest
-                and item.kind == request.kind
-                and item.when == resolved_date
-                and item.period == request.period
-                and item.slug == resolved_slug
-                and item.targets == targets
+                entry.sha256 == digest
+                and entry.kind == request.kind
+                and entry.when == resolved_date
+                and entry.period == request.period
+                and entry.slug == resolved_slug
+                and entry.targets == targets
             ):
-                cleaned = (
-                    clean_archived_source(
-                        source_path,
-                        vault_dir=config.vault_dir,
-                        digest=digest,
-                        dry_run=request.dry_run,
-                        already_in_vault=True,
-                    )
-                    if request.clean
-                    else False
-                )
-                return AttachResult(
-                    entry=item,
-                    already_attached=True,
-                    cleaned=cleaned,
-                )
-
-        entry = DocumentEntry(
-            id=next_id("doc", (item.id for item in existing)),
-            sha256=digest,
-            original_name=source_path.name,
-            kind=request.kind,
-            when=resolved_date,
-            period=request.period,
-            slug=resolved_slug,
-            attached_at=now_utc_iso(),
-            targets=targets,
-        )
-        if not request.dry_run:
-            store_bytes(config.vault_dir, data)
-            save_documents(root, (*existing, entry))
-        cleaned = (
-            clean_archived_source(
-                source_path,
-                vault_dir=config.vault_dir,
-                digest=digest,
-                dry_run=request.dry_run,
-                already_in_vault=False,
+                already_attached = True
+                break
+        else:
+            already_attached = False
+            entry = DocumentEntry(
+                id=next_id("doc", (item.id for item in existing)),
+                sha256=digest,
+                original_name=source_path.name,
+                kind=request.kind,
+                when=resolved_date,
+                period=request.period,
+                slug=resolved_slug,
+                attached_at=now_utc_iso(),
+                targets=targets,
             )
-            if request.clean
-            else False
+            if not request.dry_run:
+                store_bytes(config.vault_dir, data)
+                save_documents(root, (*existing, entry))
+        cleaned = request.clean and clean_archived_source(
+            source_path,
+            vault_dir=config.vault_dir,
+            digest=digest,
+            dry_run=request.dry_run,
+            already_in_vault=already_attached,
         )
         return AttachResult(
-            entry=entry,
-            already_attached=False,
-            cleaned=cleaned,
+            entry=entry, already_attached=already_attached, cleaned=cleaned
         )
-
-    if request.dry_run:
-        return _run()
-    with project_lock(root):
-        return _run()
 
 
 class BuildBlockedError(ValueError):

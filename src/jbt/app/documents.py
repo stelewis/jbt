@@ -355,11 +355,7 @@ def _check_transaction_target(
             target=target.txn_id,
             reason="target transaction was retracted by a source revision",
         )
-    try:
-        actual = snapshot_document_expected(event)
-    except DocumentError as exc:
-        return StaleDocument(doc_id=doc_id, target=target.txn_id, reason=str(exc))
-    if reason := target.expected.mismatch(actual):
+    if reason := target.expected.mismatch(snapshot_expected(event)):
         return StaleDocument(doc_id=doc_id, target=target.txn_id, reason=reason)
     return None
 

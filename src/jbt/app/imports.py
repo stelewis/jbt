@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from enum import StrEnum
@@ -119,6 +120,23 @@ class _ImportContext:
     prompter: BindPrompter | None
     dry_run: bool
     clean: bool
+
+    def archived(
+        self,
+        path: Path,
+        status: ArchiveStatus,
+        entry: SourceEntry,
+        notes: tuple[str, ...],
+    ) -> ArchivedItem:
+        """Clean only after the manifest write or a confirmed duplicate."""
+        cleaned = self.clean and clean_archived_source(
+            path,
+            vault_dir=self.config.vault_dir,
+            digest=entry.sha256,
+            dry_run=self.dry_run,
+            already_in_vault=status != ArchiveStatus.IMPORTED,
+        )
+        return ArchivedItem(path, status, entry, notes, cleaned)
 
 
 def _section_hint(section: Section) -> str:
@@ -420,27 +438,6 @@ def _read_candidate(
     return _Candidate(importer, adapter, data)
 
 
-def _clean_if_requested(
-    ctx: _ImportContext,
-    source_path: Path,
-    entries: Sequence[SourceEntry],
-    digest: str,
-    *,
-    already_in_vault: bool,
-) -> bool:
-    if not ctx.clean:
-        return False
-    if not ctx.dry_run and not any(entry.sha256 == digest for entry in entries):
-        return False
-    return clean_archived_source(
-        source_path,
-        vault_dir=ctx.config.vault_dir,
-        digest=digest,
-        dry_run=ctx.dry_run,
-        already_in_vault=already_in_vault,
-    )
-
-
 def _process_existing_candidate(
     ctx: _ImportContext,
     entries: list[SourceEntry],
@@ -449,17 +446,12 @@ def _process_existing_candidate(
     candidate: _Candidate,
 ) -> ImportItem:
     existing = entries[idx]
-    digest = existing.sha256
     if not ctx.provided:
-        cleaned = _clean_if_requested(
-            ctx, source_path, entries, digest, already_in_vault=True
-        )
-        return ArchivedItem(
+        return ctx.archived(
             path=source_path,
             status=ArchiveStatus.ALREADY_ARCHIVED,
             entry=existing,
             notes=(f"already imported as {existing.reference!r}",),
-            cleaned=cleaned,
         )
 
     active_importer = existing.importer
@@ -491,16 +483,7 @@ def _process_existing_candidate(
     if not ctx.dry_run:
         entries[idx] = updated
         save_sources(ctx.root, tuple(entries))
-    cleaned = _clean_if_requested(
-        ctx, source_path, entries, digest, already_in_vault=True
-    )
-    return ArchivedItem(
-        path=source_path,
-        status=ArchiveStatus.REBOUND,
-        entry=updated,
-        notes=bound.notes,
-        cleaned=cleaned,
-    )
+    return ctx.archived(source_path, ArchiveStatus.REBOUND, updated, bound.notes)
 
 
 def _process_candidate(
@@ -562,16 +545,7 @@ def _process_candidate(
         store_bytes(ctx.config.vault_dir, loaded.data)
         entries.append(entry)
         save_sources(ctx.root, tuple(entries))
-    cleaned = _clean_if_requested(
-        ctx, source_path, entries, digest, already_in_vault=False
-    )
-    return ArchivedItem(
-        path=source_path,
-        status=ArchiveStatus.IMPORTED,
-        entry=entry,
-        notes=bound.notes,
-        cleaned=cleaned,
-    )
+    return ctx.archived(source_path, ArchiveStatus.IMPORTED, entry, bound.notes)
 
 
 def import_paths(
@@ -611,7 +585,7 @@ def import_paths(
         clean=clean,
     )
 
-    def _run() -> ImportBatchResult:
+    with nullcontext() if dry_run else project_lock(root):
         entries = list(load_sources(root))
         results: list[ImportItem] = []
         for source_path, explicit in candidates:
@@ -625,8 +599,3 @@ def import_paths(
         return ImportBatchResult(
             items=tuple(results), dry_run=dry_run, source_label=source_label
         )
-
-    if dry_run:
-        return _run()
-    with project_lock(root):
-        return _run()
