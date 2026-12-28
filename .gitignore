@@ -219,7 +219,3 @@ __marimo__/
 # Temporary files
 tmp/
 *.tmp
-
-# Copier answers
-# Uncomment if you want to ignore the file where copier stores answers to template questions for future updates.
-# .copier-answers.yml

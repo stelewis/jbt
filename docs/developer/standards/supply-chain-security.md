@@ -37,7 +37,7 @@ If the trust case is weak, do not add it.
 
 - Keep dependency updates automated and reviewable.
 - Keep Actions and local actions covered by Dependabot.
-- Keep secret scanning, dependency auditing, and security linting enabled in local hooks and CI.
+- Keep secret scanning and security linting enabled in local hooks and CI. Audit locked dependencies in CI.
 - Keep static analysis and security checks early in the workflow so issues are found before release.
 - Keep workflow permissions minimal and explicit.
 - Prefer explicit version pinning, immutable references where available, and small, auditable workflow graphs.
@@ -52,9 +52,7 @@ If the trust case is weak, do not add it.
 ## Existing enforcement
 
 - Dependabot covers Python dependencies, pre-commit hooks, GitHub workflows, and local composite actions.
-{% if enable_codeql -%}
-- Dependency review runs on pull requests that change package manifests, lockfiles, or workflow dependencies.
-{% endif -%}
+- GitHub manages CodeQL through the repository's default setup. It scans Python and GitHub Actions workflows with the default query suite.
 - Betterleaks scans staged changes before commit and repository history in CI. GitHub secret scanning and push protection should also be enabled where available: their remote history scanning, provider validation, and revocation workflows complement rather than replace the local and CI controls.
 - uv checks the locked resolution for known malware before every dependency sync. Bandit and lock-native `uv audit` checks run in CI.
 - Lockfiles and minimal workflow permissions are part of the review surface.
