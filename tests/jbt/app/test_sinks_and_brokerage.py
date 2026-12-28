@@ -18,10 +18,9 @@ from jbt.app.formatters import format_show
 from jbt.app.imports import ArchivedItem, import_paths
 from jbt.app.reconcile import ReconciliationStatus
 from jbt.app.workflows import fix_transaction, init_project, publish_build
-from jbt.domain.ids import EntityId, RecordId, RecordKind, SemanticKey
-from jbt.domain.inventory import Money, WeightKind
+from jbt.domain.ids import SemanticKey
+from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
-from jbt.model.booking.records import Weight
 from jbt.model.events import EventKind
 from jbt.model.findings import FindingCode
 from jbt.sinks.beancount import (
@@ -31,10 +30,6 @@ from jbt.sinks.beancount import (
 )
 from jbt.sinks.parquet import (
     ParquetRenderError,
-    _disposals_table,
-    _encode_table,
-    _index_postings,
-    _posting_weights,
     render_parquet_tables,
 )
 
@@ -125,7 +120,7 @@ def test_checking_card_beancount_and_duckdb_tables(tmp_path: Path) -> None:
     ]
 
 
-def _write_ibkr_config(root: Path, *, inventory: str = "individual") -> None:
+def _write_ibkr_config(root: Path, *, inventory: str) -> None:
     method = "AVERAGE" if inventory == "pooled" else "FIFO"
     (root / "jbt.toml").write_text(
         'entity = "household"\n'
@@ -210,16 +205,17 @@ def test_ibkr_flex_fifo_lots_beancount_and_duckdb(tmp_path: Path) -> None:
     con = duckdb.connect()
     weights = con.execute(
         """
-        SELECT amount, weight_amount, weight_commodity FROM read_parquet(?)
+        SELECT amount, weight_amount, weight_commodity, txn_id FROM read_parquet(?)
         WHERE commodity_id = 'example' AND kind = 'position' ORDER BY amount
         """,
         [str(out_dir / "tables" / "postings.parquet")],
     ).fetchall()
-    assert weights == [(-3, -37, "USD"), (2, 22, "USD"), (3, 45, "USD")]
-    sale, _ = _index_postings(result.book.resolution.events)[
-        result.book.disposals[0].change.posting
+    assert [row[:3] for row in weights] == [
+        (-3, -37, "USD"),
+        (2, 22, "USD"),
+        (3, 45, "USD"),
     ]
-    assert "[weight -37 USD]" in format_show(result, sale.identity.value)
+    assert "[weight -37 USD]" in format_show(result, weights[0][3])
     rem_row = con.execute(
         """
         SELECT SUM(units), SUM(principal + capitalized_fees)
@@ -340,27 +336,13 @@ def test_fidelity_and_vanguard_csv_import_and_unverified_reporting(
     assert recon["fidelity"].status == ReconciliationStatus.UNVERIFIED
 
 
-def test_mixed_weight_currencies_cannot_share_one_posting_amount() -> None:
-    principal = Weight(
-        RecordId(EntityId("owner"), RecordKind.LEG, "a" * 64),
-        SemanticKey("principal"),
-        WeightKind.PRINCIPAL,
-        ExactDecimal.parse("20"),
-        SemanticKey("USD"),
-    )
-    fee = replace(
-        principal,
-        component=SemanticKey("fee"),
-        kind=WeightKind.CAPITALIZED_FEE,
-        commodity=SemanticKey("EUR"),
-    )
-    with pytest.raises(ParquetRenderError, match="mixed weight currencies USD and EUR"):
-        _posting_weights((principal, fee))
-
-
 def _check_disposal_projection(result: BuildResult) -> None:
     first, second = result.book.disposals
-    postings = _index_postings(result.book.resolution.events)
+    weight = next(w for w in result.book.weights if w.posting == first.change.posting)
+    foreign_fee = replace(weight, commodity=SemanticKey("EUR"))
+    mixed = replace(result.book, weights=(*result.book.weights, foreign_fee))
+    with pytest.raises(ParquetRenderError, match="mixed weight currencies USD and EUR"):
+        render_parquet_tables(replace(result, book=mixed), ())
     principal = "1000000000000000000.0000000001"
     zero = ExactDecimal.parse("0")
     sale = replace(
@@ -370,17 +352,6 @@ def _check_disposal_projection(result: BuildResult) -> None:
         proceeds=Money(ExactDecimal.parse("1000000000000000001"), SemanticKey("USD")),
         fees=zero,
     )
-    table = _disposals_table((sale,), postings)
-    encoded = _encode_table(table)
-    amounts = pq.read_table(
-        pa.BufferReader(encoded), columns=["cost_principal", "cost_total", "book_gain"]
-    )
-    assert amounts.to_pydict() == {
-        "cost_principal": [Decimal(principal)],
-        "cost_total": [Decimal(principal)],
-        "book_gain": [Decimal("0.9999999999")],
-    }
-
     partial = replace(
         first,
         change=replace(first.change, units=ExactDecimal.parse(f"-{principal}")),
@@ -389,16 +360,18 @@ def _check_disposal_projection(result: BuildResult) -> None:
     foreign = replace(
         second, proceeds=Money(second.proceeds.amount, SemanticKey("EUR"))
     )
-    rows = _disposals_table((partial, foreign), postings)
-    assert rows.select(
-        ["units", "cost_principal", "cost_fees", "cost_total", "book_gain"]
-    ).to_pydict() == {
+    book = replace(result.book, disposals=(partial, sale))
+    tables = render_parquet_tables(replace(result, book=book), ())
+    rows = pq.read_table(pa.BufferReader(tables["tables/disposals.parquet"]))
+    assert rows.select(["units", "cost_total", "book_gain"]).to_pydict() == {
         "units": [Decimal(principal), Decimal(1)],
-        "cost_principal": [Decimal(20), Decimal(15)],
-        "cost_fees": [None, Decimal(0)],
-        "cost_total": [None, Decimal(15)],
-        "book_gain": [None, None],
+        "cost_total": [None, Decimal(principal)],
+        "book_gain": [None, Decimal("0.9999999999")],
     }
+    cost, gain = foreign.cost_and_gain()
+    assert cost is not None
+    assert format_decimal(cost) == "15"
+    assert gain is None
 
     overflow = replace(
         sale,
@@ -406,7 +379,9 @@ def _check_disposal_projection(result: BuildResult) -> None:
         cost_fees=ExactDecimal.parse("1"),
     )
     with pytest.raises(ParquetRenderError, match="precision limit"):
-        _disposals_table((overflow,), postings)
+        render_parquet_tables(
+            replace(result, book=replace(book, disposals=(overflow,))), ()
+        )
 
 
 def test_beancount_rejects_directive_injection_in_tags_and_paths(

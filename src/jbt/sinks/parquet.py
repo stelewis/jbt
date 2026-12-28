@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from jbt.domain.inventory import Money
 from jbt.domain.numbers import ExactDecimal, format_decimal
 from jbt.domain.quantity import absolute
 from jbt.domain.time import DATE_ROLES, TimeRole
@@ -19,8 +18,8 @@ from jbt.model.events import event_dates
 if TYPE_CHECKING:
     from jbt.app.build import BuildResult
     from jbt.app.documents import ProjectedDocument
-    from jbt.domain.ids import RecordId, SemanticKey
-    from jbt.model.booking.records import Disposal, Weight
+    from jbt.domain.ids import RecordId
+    from jbt.model.booking.records import Disposal
     from jbt.model.events import Event, Leg
 
     type _Postings = dict[RecordId, tuple[Event, Leg]]
@@ -170,33 +169,26 @@ def _index_postings(events: tuple[Event, ...]) -> _Postings:
         for leg in event.legs:
             pid = event.leg_id(leg)
             if pid in postings:
-                message = f"duplicate posting {pid.value} "
-                f"in transaction {event.identity.value}"
+                message = (
+                    f"duplicate posting {pid.value} "
+                    f"in transaction {event.identity.value}"
+                )
                 raise ParquetRenderError(message)
             postings[pid] = event, leg
     return postings
 
 
-def _posting_weights(
-    weights: tuple[Weight, ...],
-) -> dict[RecordId, Money[SemanticKey]]:
-    amounts: dict[RecordId, Money[SemanticKey]] = {}
-    for pid, currencies in posting_weights(weights).items():
+def _postings_table(result: BuildResult, postings: _Postings) -> pa.Table:
+    entity = result.config.entity.value
+    weights = posting_weights(result.book.weights)
+    rows = []
+    for pid, (event, leg) in postings.items():
+        currencies = weights.get(pid, {})
         if len(currencies) > 1:
             names = " and ".join(key.value for key in currencies)
             message = f"posting {pid.value} has mixed weight currencies {names}"
             raise ParquetRenderError(message)
-        ((currency, amount),) = currencies.items()
-        amounts[pid] = Money(amount, currency)
-    return amounts
-
-
-def _postings_table(result: BuildResult, postings: _Postings) -> pa.Table:
-    entity = result.config.entity.value
-    weight_by_posting = _posting_weights(result.book.weights)
-    rows = []
-    for pid, (event, leg) in postings.items():
-        weight = weight_by_posting.get(pid)
+        currency, amount = next(iter(currencies.items()), (None, None))
         rows.append(
             {
                 "entity_id": entity,
@@ -211,8 +203,8 @@ def _postings_table(result: BuildResult, postings: _Postings) -> pa.Table:
                 "commodity_id": leg.commodity.value,
                 "amount": _dec(leg.amount),
                 "amount_scale": leg.amount.scale,
-                "weight_amount": _dec(weight.amount) if weight else None,
-                "weight_commodity": weight.commodity.value if weight else None,
+                "weight_amount": _dec(amount),
+                "weight_commodity": currency.value if currency else None,
             }
         )
     schema = pa.schema(
