@@ -1,70 +1,34 @@
 # Pin Maintenance
 
-Maintain frozen external refs as an explicit supply-chain workflow, not as incidental cleanup.
+Dependabot proposes updates for GitHub Actions and pre-commit hooks. Before merging an update or rotating a pin manually, review the upstream release notes and confirm the proposed commit belongs to that release. Apply the [supply-chain review criteria](../standards/supply-chain-security.md#evaluating-new-additions) if the change introduces new code sources or permissions.
 
-This guide covers:
+## GitHub Actions
 
-- external GitHub Action refs in `.github/workflows/**` and `.github/actions/**`
-- frozen pre-commit hook revs in `.pre-commit-config.yaml`
-- scheduled drift reporting for those pinned refs
+Update the full commit SHA and release comment together in workflows and composite actions. For annotated tags, use the commit the tag points to, not the tag object.
 
-## Enforcement and visibility
+```yaml
+uses: owner/repo@0123456789abcdef0123456789abcdef01234567 # v1.2.3
+```
 
-This project uses three separate controls so frozen refs stay both strict and maintainable:
+When adding a composite action, check that its directory is covered by [Dependabot](../../../.github/dependabot.yml).
 
-- `pinned-actions-policy.yml` fails if an external `uses:` ref is not pinned to a full commit SHA
-- `frozen-pre-commit-policy.yml` fails if an external pre-commit hook `rev:` is not a full commit SHA
-- `pinned-external-dependency-drift.yml` runs on a schedule, reports when pinned GitHub Action or pre-commit refs lag the latest upstream SemVer release tag, opens or refreshes a tracking issue on scheduled runs, and fails so drift stays visible
+## Pre-commit hooks
 
-Dependabot remains the default update path for both GitHub Actions and pre-commit surfaces. Use manual rotation when you need an urgent update or when the drift issue reports a stale frozen ref.
+Run `uv run --locked prek update --freeze` for manual updates. Review the changed revisions and run `uv run --locked prek run -a`. Keep the generated comment so reviewers can identify the release:
 
-## GitHub Actions rotation
+```yaml
+rev: 0123456789abcdef0123456789abcdef01234567  # frozen: v1.2.3
+```
 
-Review the upstream release first. Frozen SHAs are only useful when the release behind the SHA is acceptable.
+## Beancount build tools
 
-1. Read the release notes and confirm the source repository still meets the project trust bar.
-2. Resolve the exact release tag to a commit SHA.
-3. Update the `uses:` ref and the trailing version comment together.
-4. If `.github/dependabot.yml` changed, keep the GitHub Actions coverage contract intact.
-5. Let the pinned-actions workflow and CI validate the result.
+The [weekly build review](../../../.github/workflows/beancount-build.yml) audits the constrained build tools, checks for updates and reports compatible Beancount wheels. Scheduled runs maintain one issue. Manual runs only report findings.
 
-Preferred edit shape:
+To reproduce the review without installing project dependencies:
 
-- `uses: owner/repo@0123456789abcdef0123456789abcdef01234567 # v1.2.3`
+```bash
+uv lock --check
+uv run --no-project python .github/scripts/review_beancount.py
+```
 
-Do not pin to moving tags such as `@v4` or branch names. Keep the human-readable version comment so later reviews do not need to reverse-resolve the SHA by hand.
-
-## Pre-commit rotation
-
-Use a frozen autoupdate flow so the file stays commit pinned.
-
-1. Update the hook revs with `uv run --locked prek autoupdate --freeze`.
-2. Review the hook changes and upstream release notes.
-3. Run the relevant hooks locally with `uv run --locked prek run -a`.
-4. Let the frozen-pre-commit policy workflow validate that every external hook remains commit pinned.
-
-Preferred edit shape:
-
-- `rev: 0123456789abcdef0123456789abcdef01234567  # frozen: v1.2.3`
-
-Do not replace the frozen SHA with a tag. The version comment is documentation only; the SHA is the actual control.
-
-## Responding to drift issues
-
-The scheduled drift workflow opens or refreshes a single tracking issue titled `chore: review frozen external pins` when it detects lagging action or pre-commit refs.
-
-When that issue appears:
-
-1. Prefer the existing Dependabot PR if it already covers the reported dependency.
-2. Rotate remaining stale refs manually using the steps above.
-3. Re-run or wait for the drift workflow after merge so it can close the issue automatically.
-
-If the workflow cannot resolve an upstream SemVer release tag, or cannot derive a supported GitHub remote for a pre-commit repo entry, treat that as a manual review task. Either update the dependency source, or document why the upstream release surface does not fit the repository's frozen-pin maintenance model.
-
-## Review checklist
-
-- Was the source repository reviewed as a dependency admission decision, not just as a version bump?
-- Is the new ref pinned to a full 40-character commit SHA?
-- Does the human-readable version comment match the intended upstream release?
-- If `.github/dependabot.yml` changed, does the Dependabot coverage contract still hold?
-- If `.pre-commit-config.yaml` changed, does every external hook still use the frozen `rev:` line shape filtered by `.betterleaks.toml`?
+Findings go to standard output and audit details to standard error. A failed lookup is not a clear report. For build-tool updates, [refresh the constraints and verify a clean build](./local-workflows.md#updating-python-dependencies).

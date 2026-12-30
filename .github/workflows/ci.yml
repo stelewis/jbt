@@ -136,7 +136,7 @@ jobs:
       - name: Setup Python + uv + deps
         uses: ./.github/actions/setup-python-uv
 
-      - name: Scan repository history for secrets
+      - name: Scan checked-out history including merges for secrets
         run: uv run --locked prek run betterleaks-history --hook-stage manual
 
       - name: Bandit

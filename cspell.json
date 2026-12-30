@@ -104,6 +104,7 @@
     "ORIGCURRENCY",
     "overengineered",
     "overengineering",
+    "patchelf",
     "pathlib",
     "PAYEEID",
     "pdfplumber",
@@ -158,6 +159,7 @@
     "unvalidated",
     "unzoned",
     "venv",
+    "winflexbison",
     "XFER",
     "zipf"
   ]

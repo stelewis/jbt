@@ -41,41 +41,9 @@ Why this matters:
 - keeps hook execution reproducible across contributor machines and CI
 - aligns hook trust with the same supply-chain bar as GitHub Actions
 
-## Dependabot coverage policy
+## Dependency updates
 
-GitHub Actions dependency updates must cover both workflow files and local composite actions.
-
-Required coverage:
-
-- `directory: "/"` or `directories: ["/"]` to cover `.github/workflows`
-- `directory: "/.github/actions/*"` or an equivalent `directories` entry to cover local composite actions
-- a single `github-actions` update block that owns the whole GitHub Actions surface
-
-Enforcement:
-
-- CI tests verify the Dependabot coverage contract
-
-Why this matters:
-
-- prevents local actions from drifting outside automated updates
-- keeps workflow and composite-action maintenance in one explicit policy surface
-
-## Frozen pin drift visibility
-
-Policy file: `.github/workflows/pinned-external-dependency-drift.yml`
-
-Pinned GitHub Action refs and frozen pre-commit hook revs must be reviewed for upstream drift on a schedule, even when they are already commit pinned.
-
-Enforcement:
-
-- the scheduled workflow writes a summary, opens or refreshes one tracking issue when drift is detected, and fails so stale pins stay visible
-- read-only drift inspection and issue mutation run in separate jobs so `issues: write` is not present during checkout or upstream release lookups
-
-Why this matters:
-
-- commit pinning prevents mutable ref drift but does not keep versions current
-- scheduled review catches stale frozen refs that live outside lockfiles
-- one tracking issue keeps maintenance visible without scattering ad hoc reminders
+[Dependabot](../../.github/dependabot.yml) covers Python dependencies, pre-commit hooks and GitHub Actions in both workflows and local composite actions. The [Beancount build review](./tools/pin-maintenance.md#beancount-build-tools) covers isolated build dependencies outside the project audit.
 
 ## Security disclosure policy
 

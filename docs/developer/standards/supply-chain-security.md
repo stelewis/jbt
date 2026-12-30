@@ -40,6 +40,7 @@ Reject additions with a weak trust case. Prefer mainstream, well-maintained tool
 
 - Keep dependency changes reviewable in the lockfile. Pin external Actions and hooks to immutable revisions. A pin fixes which code runs, not whether it is safe.
 - Before syncing, uv checks the locked resolution for known malware. CI runs `uv audit --locked` against the full Python resolution, including unchanged packages. A newly published advisory can therefore fail an unrelated pull request.
+- Require hashes for dependencies uv downloads into isolated builds. Beancount has no Python 3.15 wheel, so disabling source builds would block clean installs. [Review its build tools separately](../tools/local-workflows.md#updating-python-dependencies). This control does not verify system tools, previously built wheels or the `uv_build` backend bundled with uv.
 - Betterleaks scans staged changes before commit and repository history in CI. Bandit checks Python code in local hooks and CI.
 
 ## GitHub highlights changes and known risks

@@ -15,7 +15,7 @@ repos:
     rev: 511d45e2dfb5339e0f29567751f0e5aca69336ae  # frozen: v10.7.0
     hooks:
       - id: cspell
-        language_version: 22.18.0
+        language_version: 22.24.0
         files: ".*\\.md$"
 
   - repo: https://github.com/astral-sh/uv-pre-commit
@@ -36,23 +36,29 @@ repos:
     rev: bc75d2b1c15aa90276023ec7fd4c61ef5853af76  # frozen: v2.0.3
     hooks:
       - id: betterleaks
+        args: [--config=.betterleaks.toml]
       - id: betterleaks
         alias: betterleaks-history
         name: Betterleaks History Scan
-        args: [--pre-commit=false, --staged=false, .]
+        entry: betterleaks git
+        args: [--revision=HEAD, --include=merges, --config=.betterleaks.toml, --redact, .]
+        always_run: true
         stages: [manual]
 
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: 8e12cbd6699989c4697de4b10e1fea59b783e97e  # frozen: v4.20.5
+    rev: 592d19e7655e98d0976e9a0c3b0cbd842034870d  # frozen: v4.21.2
     hooks:
       - id: commitizen
         stages: [commit-msg]
 
-  - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: f9a43c7988c5e69c3889462b567eafc3524a8f23  # frozen: v1.5.0
+  - repo: local
     hooks:
       - id: ty
-        args: [--locked]
+        name: ty
+        language: system
+        entry: uv check --locked
+        pass_filenames: false
+        always_run: true
 
   - repo: https://github.com/PyCQA/bandit
     rev: 92ae8b82fb422a639f0ed8d99e96cea769594e08  # frozen: 1.9.4

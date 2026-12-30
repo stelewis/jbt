@@ -1,0 +1,96 @@
+name: Beancount build review
+
+on:
+  schedule:
+    - cron: "15 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Audit build tools and check for wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      report: ${{ steps.review.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Review Beancount without installing dependencies
+        id: review
+        run: |
+          uv lock --check
+          uv run --no-project python .github/scripts/review_beancount.py > review.md
+          if [[ -s review.md ]]; then
+            echo >> review.md
+            echo "Detected by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> review.md
+            {
+              echo 'report<<END_REPORT'
+              cat review.md
+              echo 'END_REPORT'
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo 'No Beancount build changes need review.' > review.md
+          fi
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
+
+  issue:
+    name: Update Beancount build issue
+    if: github.event_name == 'schedule'
+    needs: review
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Keep the checklist separate from the latest findings
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_TITLE: "chore: review Beancount source builds"
+          REPORT: ${{ needs.review.outputs.report }}
+        run: |
+          number=$(gh issue list --state open --search "$ISSUE_TITLE in:title" \
+            --json number,title --jq '[.[] | select(.title == env.ISSUE_TITLE)][0].number // empty')
+          if [[ -z "$REPORT" ]]; then
+            if [[ -n "$number" ]]; then
+              gh issue close "$number" --comment 'The scheduled Beancount review is clear.'
+            fi
+            exit 0
+          fi
+          if [[ -z "$number" ]]; then
+            number=$(gh issue create --title "$ISSUE_TITLE" --body-file - <<'BODY'
+          See the bot comment for the latest findings. For build-tool updates or advisories, [review the pins and refresh hashes](https://github.com/stelewis/jbt/blob/main/docs/developer/tools/local-workflows.md#updating-python-dependencies).
+
+          ### When a Beancount wheel is available
+
+          One platform is a signal to investigate, not permission to disable source builds. Keep the build tools current until all required targets pass.
+
+          - [ ] Lock the candidate release and run `uv sync --locked --no-cache --no-build --reinstall --dry-run` on Linux x86-64, Intel macOS and Apple Silicon. Check any other supported targets too.
+          - [ ] In one PR, set `no-build = true`, keep `require-build-hashes = true`, remove the Beancount build constraints and regenerate `uv.lock`.
+          - [ ] Remove `.github/workflows/beancount-build.yml`, `.github/scripts/review_beancount.py`, `tests/integration/test_beancount_build.py` and the corresponding maintenance guidance. Keep Dependabot and SHA enforcement.
+          - [ ] Verify uncached installs, the full quality gate and the [installed-wheel smoke test](https://github.com/stelewis/jbt/blob/main/docs/developer/standards/releases.md#build-and-smoke-test-the-release). Link the PR to close this issue when merged.
+          BODY
+            )
+          fi
+          gh issue comment "$number" --edit-last --create-if-none --body "$REPORT"
+
+  fail-on-findings:
+    name: Require review
+    if: needs.review.outputs.report != ''
+    needs: review
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: |
+          echo "Beancount build changes need review. See the workflow summary."
+          exit 1
