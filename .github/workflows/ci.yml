@@ -122,7 +122,8 @@ jobs:
   security:
     name: Security checks
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    # Fresh runners build the Go-based Betterleaks hook before scanning history.
+    timeout-minutes: 3
     permissions:
       contents: read
       pull-requests: read
@@ -137,7 +138,7 @@ jobs:
         uses: ./.github/actions/setup-python-uv
 
       - name: Scan checked-out history including merges for secrets
-        run: uv run --locked prek run betterleaks-history --hook-stage manual
+        run: uv run --locked prek run betterleaks-history --hook-stage manual --verbose
 
       - name: Bandit
         run: uv run --locked bandit --configfile pyproject.toml -r src
